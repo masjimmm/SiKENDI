@@ -6,6 +6,7 @@ import {
   CalendarClock,
   CheckSquare,
   ClipboardCheck,
+  Database,
   FilePlus2,
   FileText,
   FolderKanban,
@@ -22,6 +23,7 @@ import { useAppStore } from '../context/AppStore';
 import {
   analyzeDocumentHealth,
   canAccessModule,
+  canCreateRegulation,
   searchGlobalEntities,
 } from '../utils/documentLogic';
 import type { MainModule } from '../types/qr';
@@ -53,7 +55,7 @@ const ROLE_LABELS: Record<string, string> = {
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, onClose }) => {
   const {
     currentUser,
-    documents,
+    visibleDocuments: documents,
     accreditation,
     umands,
     trainings,
@@ -136,18 +138,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
       {
         id: 'nav-doc-input',
         module: 'documents',
-        title: 'Input Dokumen Baru / Migrasi',
-        subtitle: 'Unggah PDF/DOCX dan kirim ke antrean Tinjauan QR',
-        keywords: 'input tambah dokumen baru migrasi upload',
+        title: 'Input Dokumen & Buat SPO Langsung',
+        subtitle: 'Buat SPO template resmi (.docx/.pdf) atau unggah pasangan Word + PDF',
+        keywords: 'input tambah dokumen baru migrasi upload spo docx pdf',
         icon: FilePlus2,
         onSelect: () => jumpToDocuments('input'),
       },
       {
         id: 'nav-doc-approvals',
         module: 'documents',
-        title: 'Waiting for Approval & Tinjauan QR',
-        subtitle: 'Antrean review QR, TTD manual Kanit, dan Barcode QR Direktur',
-        keywords: 'approval ttd direktur kanit review tinjauan distribusi',
+        title: 'Waiting for Approval & Verifikasi 3 TTD Manual',
+        subtitle: 'Alur 6 tahap: Approver KADEPT/KADIV, Review QR, Siap Dicetak & Verifikasi Scan',
+        keywords: 'approval ttd manual kanit kadept kadiv direktur review tinjauan distribusi',
         icon: CheckSquare,
         onSelect: () => jumpToDocuments('approvals'),
       },
@@ -172,9 +174,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
       {
         id: 'nav-proj-umand',
         module: 'project',
-        title: 'Project · Acara & Input UMAND',
-        subtitle: 'Undangan, Materi, Absensi, Notulen, dan Dokumentasi sosialisasi',
-        keywords: 'project umand sosialisasi rapat notulen absensi',
+        title: 'Project · Portal UMAN',
+        subtitle: 'Undangan, Materi, Absensi, Notulen, dan Dokumentasi Foto (Opsional)',
+        keywords: 'project uman portal sosialisasi rapat notulen absensi',
         icon: FolderKanban,
         onSelect: () => jumpToProject('umand'),
       },
@@ -200,7 +202,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
         id: 'nav-accounts',
         module: 'accounts',
         title: 'Daftar Akun & Hak Akses RBAC',
-        subtitle: 'Kelola akun Admin QR, Approver, dan Kepala Unit',
+        subtitle: 'Kelola akun Admin QR, Approver (KADEPT/KADIV), dan User Unit',
         keywords: 'akun user karyawan rbac role login',
         icon: Users,
         onSelect: () => setActiveModule('accounts'),
@@ -214,11 +216,21 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
         icon: ScrollText,
         onSelect: () => setActiveModule('audit_log'),
       },
+      {
+        id: 'nav-sync-db',
+        module: 'sync_db',
+        title: 'Sinkronisasi Database (Google Apps Script)',
+        subtitle: 'Sinkronkan 7 tabel ke Google Sheets serta unduh Code.gs & Index.html',
+        keywords: 'sinkronisasi database google sheets apps script code.gs index.html sync',
+        icon: Database,
+        onSelect: () => setActiveModule('sync_db'),
+      },
     ];
 
     const q = query.trim().toLowerCase();
     return candidates
       .filter((item) => canAccessModule(currentUser, item.module))
+      .filter((item) => item.id !== 'nav-doc-input' || canCreateRegulation(currentUser))
       .filter((item) => {
         if (!q) return true;
         return `${item.title} ${item.subtitle} ${item.keywords}`.toLowerCase().includes(q);
@@ -315,7 +327,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
       if (docItems.length > 0) sections.push({ key: 'documents', label: 'Dokumen Rumah Sakit', items: docItems });
     }
     if (scope === 'all' || scope === 'projects') {
-      if (projectItems.length > 0) sections.push({ key: 'projects', label: 'Project, Akreditasi & UMAND', items: projectItems });
+      if (projectItems.length > 0) sections.push({ key: 'projects', label: 'Project, Akreditasi & Portal UMAN', items: projectItems });
     }
     if (scope === 'all' || scope === 'users') {
       if (userItems.length > 0) sections.push({ key: 'users', label: 'Pengguna & Kepala Unit', items: userItems });
@@ -416,7 +428,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Cari dokumen MHKN, nomor SPO, proyek akreditasi, UMAND, pengguna, atau menu..."
+            placeholder="Cari dokumen MHKN, nomor SPO, proyek akreditasi, Portal UMAN, pengguna, atau menu..."
             aria-label="Kata kunci pencarian global"
             className="flex-1 bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
           />

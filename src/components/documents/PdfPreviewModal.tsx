@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronLeft,
   ChevronRight,
   Download,
   FileText,
   Loader2,
+  Stamp,
   X,
   ZoomIn,
   ZoomOut,
@@ -14,7 +16,9 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { motion } from 'motion/react';
 import { useAppStore } from '../../context/AppStore';
 import type { HospitalDocument } from '../../types/qr';
+import { base64ToUint8Array } from '../../utils/ccStampService';
 import { buildDocumentPreviewPdfBytes } from '../../utils/pdfService';
+import { generateSpoPdfDataUri } from '../../utils/spoGenerator';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -27,7 +31,13 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
   document: doc,
   onClose,
 }) => {
-  const { umands, recordDocumentAccess, addToast } = useAppStore();
+  const {
+    umands,
+    recordDocumentAccess,
+    resolveDocBinary,
+    downloadUncontrolledCopyPdf,
+    addToast,
+  } = useAppStore();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -40,6 +50,17 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
   const [pageNumber, setPageNumber] = useState(1);
   const [numPages, setNumPages] = useState(1);
   const [scale, setScale] = useState(1.15);
+  const [downloadingUc, setDownloadingUc] = useState(false);
+
+  // Close modal with Escape key
+  useEffect(() => {
+    if (!doc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [doc, onClose]);
 
   // Load PDF document via pdfjs-dist whenever selected document changes
   useEffect(() => {
@@ -55,7 +76,26 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
         const linkedUmand = doc.linkedUmandId
           ? umands.find((u) => u.id === doc.linkedUmandId)
           : undefined;
-        const bytes = buildDocumentPreviewPdfBytes(doc, linkedUmand);
+
+        const storedBase64 =
+          doc.postCcPdfBase64 ||
+          (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_pdf') : null) ||
+          doc.signedPdfBase64 ||
+          (await resolveDocBinary(doc.id, 'signed_pdf')) ||
+          doc.pdfFileBase64 ||
+          doc.uploadedPdfBase64 ||
+          (await resolveDocBinary(doc.id, 'draft_pdf'));
+
+        let bytes: Uint8Array;
+        if (storedBase64) {
+          bytes = base64ToUint8Array(storedBase64);
+        } else if (doc.spoData) {
+          const spoDataUri = await generateSpoPdfDataUri(doc.spoData);
+          bytes = base64ToUint8Array(spoDataUri);
+        } else {
+          bytes = buildDocumentPreviewPdfBytes(doc, linkedUmand);
+        }
+        if (cancelled) return;
         pdfBytesRef.current = bytes;
 
         if (loadingTaskRef.current) {
@@ -108,7 +148,17 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
         loadingTaskRef.current = null;
       }
     };
-  }, [doc?.id]);
+  }, [
+    doc?.id,
+    doc?.docNumber,
+    doc?.ccCompleted,
+    doc?.postCcPdfBase64,
+    doc?.signedPdfBase64,
+    doc?.pdfFileBase64,
+    doc?.uploadedPdfBase64,
+    doc?.spoData,
+    resolveDocBinary,
+  ]);
 
   // Render active page onto canvas when pageNumber, scale, or loaded document changes
   useEffect(() => {
@@ -171,7 +221,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
     };
   }, [doc?.id, loading, errorMsg, pageNumber, scale, numPages]);
 
-  if (!doc) return null;
+  if (!doc || typeof window === 'undefined') return null;
 
   const handleDownloadPdf = () => {
     const bytes = pdfBytesRef.current ?? buildDocumentPreviewPdfBytes(doc);
@@ -195,7 +245,16 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
     });
   };
 
-  return (
+  const handleDownloadUc = async () => {
+    setDownloadingUc(true);
+    try {
+      await downloadUncontrolledCopyPdf(doc.id);
+    } finally {
+      setDownloadingUc(false);
+    }
+  };
+
+  return createPortal(
     <motion.div
       role="dialog"
       aria-modal="true"
@@ -203,7 +262,10 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.18 }}
-      className="fixed inset-0 z-50 bg-[#003254]/25 backdrop-blur-md flex items-center justify-center p-2 sm:p-5"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-[60] bg-[#003254]/30 backdrop-blur-md flex items-center justify-center p-2 sm:p-5"
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.94, y: 12 }}
@@ -272,7 +334,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
           </div>
 
           {/* Zoom + Download Controls */}
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={scale <= 0.7 || loading}
@@ -295,7 +357,21 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
 
-            <span className="h-4 w-px bg-slate-300 mx-1" aria-hidden="true" />
+            <span className="h-4 w-px bg-slate-300 mx-1 hidden sm:inline" aria-hidden="true" />
+
+            <button
+              type="button"
+              disabled={downloadingUc || loading}
+              onClick={() => void handleDownloadUc()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
+            >
+              {downloadingUc ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
+              )}
+              <span>Uncontrolled Copy</span>
+            </button>
 
             <button
               type="button"
@@ -332,6 +408,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
           )}
         </div>
       </motion.div>
-    </motion.div>
+    </motion.div>,
+    window.document.body
   );
 };

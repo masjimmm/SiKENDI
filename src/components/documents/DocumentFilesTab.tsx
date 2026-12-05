@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   BookOpen,
+  ClipboardCheck,
   Compass,
   Eye,
+  FileBarChart2,
   FilePlus2,
   FileSearch,
   FileSpreadsheet,
@@ -26,8 +28,10 @@ import {
 } from '../../types/qr';
 import {
   analyzeDocumentHealth,
+  canCreateRegulation,
   canEditUnit,
   canViewControlCopyAnalytics,
+  hasCompleteDraftFilePair,
 } from '../../utils/documentLogic';
 import { exportDocumentsToExcel } from '../../utils/excelService';
 import { DocumentDetailModal } from './DocumentDetailModal';
@@ -42,11 +46,13 @@ const CATEGORY_SQUIRCLE: Record<
   Pedoman: { gradient: 'from-amber-400 to-orange-500 shadow-amber-500/25', icon: BookOpen },
   Panduan: { gradient: 'from-[#00A63E] to-[#16A34A] shadow-[#00A63E]/25', icon: Compass },
   SK: { gradient: 'from-rose-500 to-pink-600 shadow-rose-500/25', icon: ScrollText },
+  'Program Kerja': { gradient: 'from-cyan-500 to-teal-600 shadow-cyan-500/25', icon: ClipboardCheck },
+  'Laporan Evaluasi': { gradient: 'from-violet-500 to-purple-600 shadow-violet-500/25', icon: FileBarChart2 },
 };
 
 export const DocumentFilesTab: React.FC = () => {
   const {
-    documents,
+    visibleDocuments,
     currentUser,
     filesPreset,
     setFilesPreset,
@@ -87,26 +93,26 @@ export const DocumentFilesTab: React.FC = () => {
   }, [focusedDocId, clearFocusedDoc]);
 
   const selectedDoc = useMemo(
-    () => documents.find((d) => d.id === selectedDocId) ?? null,
-    [documents, selectedDocId]
+    () => visibleDocuments.find((d) => d.id === selectedDocId) ?? null,
+    [visibleDocuments, selectedDocId]
   );
 
   const previewDoc = useMemo(
-    () => documents.find((d) => d.id === previewDocId) ?? null,
-    [documents, previewDocId]
+    () => visibleDocuments.find((d) => d.id === previewDocId) ?? null,
+    [visibleDocuments, previewDocId]
   );
 
   const unitCounts = useMemo(() => {
-    const map: Record<string, number> = { ALL: documents.length };
+    const map: Record<string, number> = { ALL: visibleDocuments.length };
     for (const unit of HOSPITAL_UNITS) {
-      map[unit] = documents.filter((d) => d.unit === unit).length;
+      map[unit] = visibleDocuments.filter((d) => d.unit === unit).length;
     }
     return map;
-  }, [documents]);
+  }, [visibleDocuments]);
 
   const filteredDocs = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return documents
+    return visibleDocuments
       .map((doc) => ({ doc, health: analyzeDocumentHealth(doc) }))
       .filter(({ doc, health }) => {
         if (selectedUnit !== 'ALL' && doc.unit !== selectedUnit) return false;
@@ -135,7 +141,7 @@ export const DocumentFilesTab: React.FC = () => {
         }
         return true;
       });
-  }, [documents, selectedUnit, selectedCategory, statusFilter, searchTerm]);
+  }, [visibleDocuments, selectedUnit, selectedCategory, statusFilter, searchTerm]);
 
   const handleOpenDoc = (doc: HospitalDocument) => {
     recordDocumentAccess(doc.id, 'view');
@@ -169,14 +175,9 @@ export const DocumentFilesTab: React.FC = () => {
   };
 
   const canAdminAnalytics = currentUser ? canViewControlCopyAnalytics(currentUser) : false;
-  const activeUnitEditable =
-    currentUser && selectedUnit !== 'ALL'
-      ? canEditUnit(currentUser, selectedUnit)
-      : currentUser?.role === 'admin_qr';
+  const canCreate = canCreateRegulation(currentUser);
 
-  const renderStatusBadge = (
-    health: ReturnType<typeof analyzeDocumentHealth>
-  ) => {
+  const renderStatusBadge = (health: ReturnType<typeof analyzeDocumentHealth>) => {
     const isNearExpiry = health.status === 'mendekati_expired';
     const isReviewOrExpired =
       health.status === 'perlu_review' ||
@@ -227,7 +228,7 @@ export const DocumentFilesTab: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      {/* Apple Liquid Glass Unit Directory Strip (Hidden Scrollbar) */}
+      {/* Apple Liquid Glass Unit Directory Strip */}
       <div className="ios-glass p-4 sm:p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-slate-900">Direktori Folder per Unit</h2>
@@ -235,13 +236,19 @@ export const DocumentFilesTab: React.FC = () => {
             <span className="text-xs text-slate-600">
               Hak akses Anda:{' '}
               {currentUser.role === 'admin_qr' ? (
-                <strong className="text-[#0065A4]">Full Edit &amp; Control Copy (Semua Unit)</strong>
-              ) : (
+                <strong className="text-[#0065A4]">Review, Verifikasi &amp; Control Copy (Semua Unit)</strong>
+              ) : canCreate ? (
                 <span>
-                  <strong className="text-[#0065A4]">Edit &amp; Input ({currentUser.unit})</strong>
+                  <strong className="text-[#0065A4]">Buat &amp; Ajukan ({currentUser.unit})</strong>
                   {' · '}
                   <span className="text-slate-500">View Only (Unit Lain)</span>
                 </span>
+              ) : currentUser.role === 'approver' ? (
+                <strong className="text-[#008532]">
+                  Approver Unit: {(currentUser.managedUnits ?? [currentUser.unit]).join(', ')}
+                </strong>
+              ) : (
+                <span className="text-slate-500">View Only (Dokumen Rilis)</span>
               )}
             </span>
           )}
@@ -309,7 +316,7 @@ export const DocumentFilesTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Liquid Glass Filter & Excel Export Bar */}
+      {/* Filter & Excel Export Bar */}
       <div className="ios-glass p-4 space-y-3">
         <div className="flex flex-col lg:flex-row lg:items-center gap-3">
           <div className="relative flex-1">
@@ -371,7 +378,7 @@ export const DocumentFilesTab: React.FC = () => {
               <span>Ekspor Excel (.xlsx)</span>
             </button>
 
-            {activeUnitEditable && (
+            {canCreate && (
               <button
                 type="button"
                 onClick={() => jumpToDocuments('input')}
@@ -383,20 +390,6 @@ export const DocumentFilesTab: React.FC = () => {
             )}
           </div>
         </div>
-
-        {selectedUnit !== 'ALL' && currentUser && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-200/60 text-xs">
-            <span className="text-slate-600">
-              Folder <strong className="text-slate-900">Unit {selectedUnit}</strong> ·{' '}
-              {canEditUnit(currentUser, selectedUnit)
-                ? 'Mode Akses: View & Edit / Input Dokumen'
-                : 'Mode Akses: View Only (Hanya Lihat — Unit Lain)'}
-            </span>
-            <span className="font-mono text-slate-500 tabular-nums">
-              Menampilkan {filteredDocs.length} dokumen
-            </span>
-          </div>
-        )}
       </div>
 
       {/* Floating Glass Table (Desktop) + Spaced Glass Cards (Mobile) */}
@@ -424,9 +417,8 @@ export const DocumentFilesTab: React.FC = () => {
           </div>
         ) : (
           <>
-            {/* Desktop Floating Glass Row Cards */}
-            <div className="hidden md:block overflow-x-auto no-scrollbar">
-              <table className="w-full text-left border-separate border-spacing-y-2.5">
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full min-w-[780px] text-left border-separate border-spacing-y-2.5">
                 <thead className="text-xs text-slate-500">
                   <tr>
                     <th className="py-2 px-4 font-semibold">Nama &amp; Nomor Dokumen</th>
@@ -438,9 +430,9 @@ export const DocumentFilesTab: React.FC = () => {
                 </thead>
                 <tbody key={`${selectedUnit}-${selectedCategory}-${statusFilter}`} className="text-sm">
                   {filteredDocs.map(({ doc, health }, idx) => {
-                    const editable = currentUser ? canEditUnit(currentUser, doc.unit) : false;
-                    const squircle = CATEGORY_SQUIRCLE[doc.category];
+                    const squircle = CATEGORY_SQUIRCLE[doc.category] ?? CATEGORY_SQUIRCLE.SPO;
                     const CatIcon = squircle.icon;
+                    const hasPair = hasCompleteDraftFilePair(doc);
 
                     return (
                       <motion.tr
@@ -465,18 +457,22 @@ export const DocumentFilesTab: React.FC = () => {
                               <p className="font-semibold text-slate-900 group-hover:text-[#0065A4] transition-colors leading-snug line-clamp-1">
                                 {doc.title}
                               </p>
-                              <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500">
+                              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
                                 <span className="font-mono font-medium text-slate-700">
                                   {doc.docNumber}
                                 </span>
                                 <span aria-hidden="true">·</span>
                                 <span className="font-mono">{doc.version}</span>
-                                {!editable && (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span>View Only</span>
-                                  </>
-                                )}
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                                    hasPair
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : 'bg-amber-50 text-amber-700'
+                                  }`}
+                                >
+                                  {hasPair ? 'Word + PDF' : 'Berkas Parsial'}
+                                </span>
                               </div>
                             </div>
                           </button>
@@ -537,10 +533,9 @@ export const DocumentFilesTab: React.FC = () => {
               </table>
             </div>
 
-            {/* Mobile Floating Glass Cards */}
             <div className="md:hidden space-y-3">
               {filteredDocs.map(({ doc, health }, idx) => {
-                const squircle = CATEGORY_SQUIRCLE[doc.category];
+                const squircle = CATEGORY_SQUIRCLE[doc.category] ?? CATEGORY_SQUIRCLE.SPO;
                 const CatIcon = squircle.icon;
                 return (
                   <motion.div

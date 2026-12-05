@@ -3,6 +3,7 @@ import {
   Bell,
   CalendarClock,
   ChevronRight,
+  Database,
   FileStack,
   FolderKanban,
   LayoutDashboard,
@@ -30,23 +31,24 @@ const MODULE_META: Record<
 > = {
   dashboard: { label: 'Dashboard', shortLabel: 'Dashboard', icon: LayoutDashboard },
   documents: { label: 'Document Management', shortLabel: 'Dokumen', icon: FileStack },
-  project: { label: 'Project & UMAND', shortLabel: 'Project', icon: FolderKanban },
+  project: { label: 'Project', shortLabel: 'Project', icon: FolderKanban },
   accounts: { label: 'Daftar Akun', shortLabel: 'Akun', icon: Users },
   timesheets: { label: 'Timesheets', shortLabel: 'Jadwal', icon: CalendarClock },
   audit_log: { label: 'Document Audit Log', shortLabel: 'Audit', icon: ScrollText },
+  sync_db: { label: 'Sinkronisasi Database', shortLabel: 'Sync DB', icon: Database },
 };
 
 const DOC_TAB_LABELS: Record<string, string> = {
   files: 'Files per Unit',
   'smart-search': 'Smart Document Search',
   input: 'Input Dokumen',
-  approvals: 'Waiting for Approval',
+  approvals: 'Alur Persetujuan',
   analytics: 'Analitik & Tren',
 };
 
 const PROJECT_TAB_LABELS: Record<string, string> = {
   akreditasi: 'Akreditasi',
-  umand: 'Acara & Input UMAND',
+  umand: 'Portal UMAN',
   training: 'Training dari QR',
 };
 
@@ -60,14 +62,14 @@ const ROLE_BADGE_META: Record<UserRole, { label: string; classes: string }> = {
     classes: 'bg-[#00A63E]/12 text-[#008532] border-[#00A63E]/25',
   },
   user_unit: {
-    label: 'User Unit',
+    label: 'User',
     classes: 'bg-sky-500/12 text-sky-800 border-sky-500/25',
   },
 };
 
 function getInitials(name: string): string {
   const cleaned = name
-    .replace(/\b(dr\.|Ns\.|apt\.|S\.Kep|MARS|Sp\.PD|S\.Farm|SKM|M\.Kes)\b/gi, '')
+    .replace(/\b(dr\.|Ns\.|apt\.|Ir\.|S\.Kep|MARS|Sp\.PD|S\.Farm|SKM|M\.Kes|M\.Kep|MT)\b/gi, '')
     .replace(/,/g, ' ')
     .trim();
   const parts = cleaned.split(/\s+/).filter(Boolean);
@@ -83,10 +85,10 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
     docSubTab,
     projectSubTab,
     setActiveModule,
-    quickLoginRole,
     logout,
     resetDemoData,
-    documents,
+    visibleDocuments,
+    workflowNotifications,
     dismissedNotificationIds,
     readNotificationIds,
   } = useAppStore();
@@ -108,8 +110,10 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
   const activeNotifications = useMemo(() => {
     const dismissedSet = new Set(dismissedNotificationIds);
-    return buildPortalNotifications(documents).filter((n) => !dismissedSet.has(n.id));
-  }, [documents, dismissedNotificationIds]);
+    return buildPortalNotifications(visibleDocuments, new Date(), workflowNotifications).filter(
+      (n) => !dismissedSet.has(n.id)
+    );
+  }, [visibleDocuments, workflowNotifications, dismissedNotificationIds]);
 
   const unreadNotificationCount = useMemo(() => {
     const readSet = new Set(readNotificationIds);
@@ -119,11 +123,25 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
   if (!currentUser) return null;
 
   const navItems: MainModule[] = (
-    ['dashboard', 'documents', 'project', 'accounts', 'timesheets', 'audit_log'] as MainModule[]
+    [
+      'dashboard',
+      'documents',
+      'project',
+      'accounts',
+      'timesheets',
+      'audit_log',
+      'sync_db',
+    ] as MainModule[]
   ).filter((m) => canAccessModule(currentUser, m));
 
-  const pendingWorkflowCount = documents.filter(
-    (d) => d.stage === 'review' || d.stage === 'approval' || d.stage === 'release'
+  const pendingWorkflowCount = visibleDocuments.filter(
+    (d) =>
+      d.stage === 'approver_review' ||
+      d.stage === 'qr_review' ||
+      d.stage === 'ready_to_print' ||
+      d.stage === 'pending_verification' ||
+      (d.stage === 'draft' &&
+        (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr'))
   ).length;
 
   const breadcrumbTail =
@@ -138,7 +156,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
   return (
     <div className="min-h-screen bg-[#F0F6FC] relative flex flex-col lg:flex-row overflow-x-clip">
-      {/* iOS Luminous Mesh Wallpaper — Bright Mayapada Blue, Mint Green & Ice Blue Soft Blobs */}
+      {/* iOS Luminous Mesh Wallpaper */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-[#F0F6FC]"
@@ -161,14 +179,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
         />
       </div>
 
-      {/* Desktop Floating Light Frosted Glass Sidebar (Detached m-3 rounded-[28px]) */}
+      {/* Desktop Floating Light Frosted Glass Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-[272px] lg:fixed lg:inset-y-3 lg:left-3 z-30 ios-glass rounded-[28px] overflow-hidden">
-        {/* Official Mayapada Hospital Kuningan Brand Header */}
         <div className="px-4 py-4 border-b border-white/70 shrink-0 bg-white/30">
           <MayapadaLogo variant="sidebar" />
         </div>
 
-        {/* Navigation Items */}
         <nav aria-label="Menu Utama" className="flex-1 px-3 py-4 space-y-1.5 overflow-y-auto no-scrollbar">
           <p className="px-3.5 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
             Portal Quality &amp; Risk
@@ -213,7 +229,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
           })}
         </nav>
 
-        {/* Bottom-Left Bright Glass Profile & Quick Role Switcher Card */}
+        {/* Bottom-Left Authenticated Profile Card (NO Quick Role Switcher!) */}
         <div className="p-3 shrink-0 border-t border-white/70">
           <div className="rounded-[20px] bg-white/55 border border-white/85 p-3.5 space-y-3 shadow-[inset_0_1px_1px_rgba(255,255,255,0.95)]">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -228,36 +244,33 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
               </div>
             </div>
 
-            <div className="space-y-1">
-              <label
-                htmlFor="sidebar-role-switch"
-                className="block text-[11px] font-semibold text-slate-500"
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold ${roleBadge.classes}`}
               >
-                Simulasi Cepat Peran
-              </label>
-              <select
-                id="sidebar-role-switch"
-                value={currentUser.role}
-                onChange={(e) =>
-                  quickLoginRole(e.target.value as 'admin_qr' | 'approver' | 'user_unit')
-                }
-                className="w-full rounded-full border border-white/90 bg-white/85 px-3 py-1.5 text-xs font-medium text-slate-800 shadow-2xs focus:border-[#0065A4] focus:outline-none focus:ring-2 focus:ring-[#0065A4]/15"
-              >
-                <option value="admin_qr">Admin QR (All Access)</option>
-                <option value="approver">Approver (Direktur / Kanit)</option>
-                <option value="user_unit">User Unit (Kanit IGD)</option>
-              </select>
+                <ShieldCheck className="w-3 h-3 shrink-0" />
+                <span>{roleBadge.label}</span>
+              </span>
+              {currentUser.role === 'approver' && currentUser.managedUnits && (
+                <span className="text-slate-500 truncate">
+                  {currentUser.managedUnits.length} unit binaan
+                </span>
+              )}
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-slate-200/70">
-              <button
-                type="button"
-                onClick={resetDemoData}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-[#0065A4] transition-colors whitespace-nowrap"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset Data</span>
-              </button>
+              {currentUser.role === 'admin_qr' ? (
+                <button
+                  type="button"
+                  onClick={resetDemoData}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-[#0065A4] transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset Data</span>
+                </button>
+              ) : (
+                <span className="text-[11px] text-slate-400">Sesi Aktif</span>
+              )}
               <button
                 type="button"
                 onClick={logout}
@@ -275,7 +288,6 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
       <div className="relative z-10 flex-1 lg:pl-[288px] flex flex-col min-w-0">
         {/* Floating Frosted Glass Top Header Bar */}
         <header className="sticky top-2.5 lg:top-3 z-20 mx-3 sm:mx-4 lg:mx-6 mt-2.5 lg:mt-3 h-12 lg:h-[62px] rounded-2xl ios-glass px-3.5 lg:px-5 flex items-center justify-between gap-3">
-          {/* Modern Breadcrumb with Icon */}
           <div className="flex items-center gap-2 min-w-0">
             <span className="lg:hidden inline-flex items-center gap-1.5 font-extrabold text-sm text-[#0065A4] whitespace-nowrap shrink-0">
               <span className="w-7 h-7 rounded-[11px] bg-white/95 border border-white flex items-center justify-center shadow-xs">
@@ -307,7 +319,6 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
             </nav>
           </div>
 
-          {/* Right Header Controls: iOS Spotlight Search + Role Pill + Notification Bell */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <button
               type="button"
@@ -339,7 +350,6 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
               </span>
             </div>
 
-            {/* Notification Center Drawer Trigger */}
             <button
               type="button"
               onClick={() => {
@@ -357,19 +367,6 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
                 </span>
               )}
             </button>
-
-            <select
-              aria-label="Ganti peran demo"
-              value={currentUser.role}
-              onChange={(e) =>
-                quickLoginRole(e.target.value as 'admin_qr' | 'approver' | 'user_unit')
-              }
-              className="lg:hidden rounded-full border border-white/90 bg-white/85 px-2.5 py-1 text-xs font-medium text-slate-700 max-w-[106px]"
-            >
-              <option value="admin_qr">Admin QR</option>
-              <option value="approver">Approver</option>
-              <option value="user_unit">Unit IGD</option>
-            </select>
 
             <button
               type="button"
@@ -391,7 +388,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
       {/* Mobile Light Frosted Bottom Navigation */}
       <nav
         aria-label="Navigasi Bawah"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white/80 backdrop-blur-2xl border-t border-white/90 shadow-[0_-6px_24px_rgba(0,101,164,0.08)] flex items-center justify-between px-1.5"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white/80 backdrop-blur-2xl border-t border-white/90 shadow-[0_-6px_24px_rgba(0,101,164,0.08)] flex items-center justify-between px-1.5 overflow-x-auto no-scrollbar"
       >
         {navItems.map((mod) => {
           const meta = MODULE_META[mod];
@@ -403,7 +400,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
               type="button"
               onClick={() => setActiveModule(mod)}
               aria-current={isActive ? 'page' : undefined}
-              className={`flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-1 rounded-2xl text-[10px] font-medium transition-all ${
+              className={`flex-1 min-w-[54px] flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-1 rounded-2xl text-[10px] font-medium transition-all ${
                 isActive
                   ? 'text-[#0065A4] font-bold bg-[#0065A4]/10'
                   : 'text-slate-500 hover:text-slate-800'
@@ -416,7 +413,6 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
         })}
       </nav>
 
-      {/* Global Cmd+K / Ctrl+K Command Palette & Notification Center Drawer */}
       <CommandPaletteModal open={cmdOpen} onClose={() => setCmdOpen(false)} />
       <NotificationCenterDrawer open={notifOpen} onClose={() => setNotifOpen(false)} />
     </div>

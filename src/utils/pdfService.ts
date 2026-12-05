@@ -6,6 +6,7 @@ import {
   type DocumentAuditEntry,
   type DocumentCategory,
   type HospitalDocument,
+  type ManualSignatureStatus,
   type UmandRecord,
 } from '../types/qr';
 import {
@@ -13,6 +14,12 @@ import {
   buildDepartmentActivity12m,
   buildMonthlyUsageTrends,
 } from './documentLogic';
+
+function formatManualSigStatus(status?: ManualSignatureStatus): string {
+  if (status === 'sudah_ditandatangani') return 'Sudah Ditandatangani (Scan PDF Terverifikasi)';
+  if (status === 'menunggu_ttd') return 'Menunggu Tanda Tangan Manual (Dokumen Cetak)';
+  return 'Belum Diproses';
+}
 
 function base64ToUint8Array(base64: string): Uint8Array {
   const clean = base64.includes(',') ? base64.split(',')[1] : base64;
@@ -86,11 +93,11 @@ const SECTION_BODIES: Record<DocumentCategory, Array<{ heading: string; body: st
     },
     {
       heading: '2. ALUR TINDAKAN PRAKTIS & ESKALASI',
-      body: 'Ikuti urutan prioritas keselamatan jiwa/pasien, aktivasi kode darurat unit apabila relevan, koordinasi antar-unit terkait, serta dokumentasi bukti sosialisasi (UMAND).',
+      body: 'Ikuti urutan prioritas keselamatan jiwa/pasien, aktivasi kode darurat unit apabila relevan, koordinasi antar-unit terkait, serta dokumentasi bukti sosialisasi (Portal UMAN).',
     },
     {
       heading: '3. DOKUMENTASI & SOSIALISASI',
-      body: 'Setiap perubahan panduan wajib disosialisasikan kepada seluruh staf unit terdampak dengan kelengkapan Undangan, Materi, Absensi, Notulen, dan Dokumentasi (UMAND).',
+      body: 'Setiap perubahan panduan wajib disosialisasikan kepada seluruh staf unit terdampak dengan kelengkapan Undangan, Materi, Absensi, dan Notulen di Portal UMAN (Dokumentasi Foto bersifat opsional).',
     },
   ],
   SK: [
@@ -103,19 +110,48 @@ const SECTION_BODIES: Record<DocumentCategory, Array<{ heading: string; body: st
       body: 'Kesatu: Memberlakukan ketentuan dan penugasan sebagaimana tercantum dalam ruang lingkup dokumen resmi ini.\nKedua: Segala pelaksanaan dievaluasi secara berkala oleh Departemen Quality & Risk.\nKetiga: Keputusan ini berlaku sejak tanggal ditetapkan hingga masa berlaku berakhir atau dilakukan revisi resmi.',
     },
   ],
+  'Program Kerja': [
+    {
+      heading: '1. LATAR BELAKANG & TUJUAN PROGRAM',
+      body: 'Program Kerja unit disusun sebagai rencana operasional tahunan untuk pencapaian indikator mutu, keselamatan pasien, dan target akreditasi STARKES di Mayapada Hospital Kuningan (MHKN).',
+    },
+    {
+      heading: '2. KEGIATAN POKOK, JADWAL & ANGGARAN',
+      body: 'Seluruh kegiatan dijadwalkan per triwulan dengan penanggung jawab unit, sasaran terukur, serta pemantauan pencapaian berkala oleh Kepala Unit dan Kepala Departemen/Divisi.',
+    },
+    {
+      heading: '3. EVALUASI & PELAPORAN',
+      body: 'Capaian program kerja dievaluasi setiap triwulan dan dilaporkan secara resmi kepada Departemen Quality & Risk serta Direktur Rumah Sakit.',
+    },
+  ],
+  'Laporan Evaluasi': [
+    {
+      heading: '1. RINGKASAN PELAKSANAAN & INDIKATOR MUTU',
+      body: 'Laporan Evaluasi ini merangkum capaian implementasi program kerja, tren kepatuhan prosedur, serta analisis insiden keselamatan pasien pada periode berjalan.',
+    },
+    {
+      heading: '2. ANALISIS AKAR MASALAH & RENCANA TINDAK LANJUT (RTL)',
+      body: 'Setiap deviasi dari target standar dianalisis menggunakan metode PDSA/RCA dan dilengkapi Rencana Tindak Lanjut (RTL) dengan batas waktu perbaikan yang jelas.',
+    },
+    {
+      heading: '3. REKOMENDASI MANAJEMEN',
+      body: 'Hasil evaluasi disampaikan kepada Kepala Departemen/Divisi, Departemen Quality & Risk, dan Direktur Rumah Sakit untuk penetapan perbaikan berkelanjutan.',
+    },
+  ],
 };
 
 /**
  * Generates an authentic multi-page hospital PDF binary (Uint8Array) for in-browser preview
- * using pdfjs-dist, or returns the uploaded PDF bytes if the user uploaded a real PDF file.
+ * using pdfjs-dist, prioritizing uploaded signed PDF scan or draft PDF if available.
  */
 export function buildDocumentPreviewPdfBytes(
   doc: HospitalDocument,
   linkedUmand?: UmandRecord
 ): Uint8Array {
-  if (doc.uploadedPdfBase64) {
+  const existingPdfBase64 = doc.signedPdfBase64 || doc.pdfFileBase64 || doc.uploadedPdfBase64;
+  if (existingPdfBase64 && typeof window !== 'undefined') {
     try {
-      return base64ToUint8Array(doc.uploadedPdfBase64);
+      return base64ToUint8Array(existingPdfBase64);
     } catch {
       // Fallback to generated PDF preview
     }
@@ -200,7 +236,7 @@ export function buildDocumentPreviewPdfBytes(
     cursorY += lines.length * 4.5 + 5.5;
   }
 
-  // Page 2: Verification, Signatures, CC Distribution & UMAND
+  // Page 2: Verification, 3 Manual Signatures, CC Distribution & Portal UMAN
   pdf.addPage();
   pdf.setFillColor(248, 250, 252);
   pdf.rect(14, 14, 182, 14, 'F');
@@ -209,33 +245,35 @@ export function buildDocumentPreviewPdfBytes(
   pdf.setTextColor(15, 23, 42);
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(10.5);
-  pdf.text('LEMBAR PENGESAHAN, DISTRIBUSI & KEPATUHAN UMAND', 18, 22.5);
+  pdf.text('LEMBAR PENGESAHAN (3 TTD MANUAL), DISTRIBUSI & PORTAL UMAN', 18, 22.5);
 
   autoTable(pdf, {
     startY: 34,
     margin: { left: 14, right: 14 },
     theme: 'grid',
-    head: [['Peran Pengesahan', 'Pejabat / Verifikator', 'Status & Bukti Digital']],
+    head: [['Persyaratan Tanda Tangan Manual', 'Pejabat Penandatangan', 'Status Verifikasi Scan PDF']],
     headStyles: { fillColor: [0, 101, 164], textColor: [255, 255, 255], fontSize: 9 },
     styles: { fontSize: 8.5, cellPadding: 3 },
     body: [
-      ['Penyusun Dokumen', `${doc.createdBy} (${doc.unit})`, `Dibuat pada ${doc.createdAt}`],
-      ['Peninjau Departemen QR', doc.assignedReviewer, doc.stage === 'draft' ? 'Perlu Perbaikan' : 'Lolos Verifikasi QR'],
       [
-        'Approver Unit (Kanit/Kadept)',
-        doc.kanitSignedBy ?? doc.assignedApproverUnit,
-        doc.kanitSigned
-          ? `Terverifikasi (${doc.kanitSignatureFile ?? 'Scan TTD Manual'})`
-          : 'Menunggu Scan TTD Manual',
+        '1. Tanda Tangan Kepala Unit (KANIT)',
+        `${doc.manualSignatures?.kanit?.signerName ?? doc.createdBy} (${doc.manualSignatures?.kanit?.signerTitle ?? `Kanit ${doc.unit}`})`,
+        formatManualSigStatus(doc.manualSignatures?.kanit?.status),
       ],
       [
-        'Pengesahan Direktur RS',
-        doc.directorSignedBy ?? 'Direktur Mayapada Hospital Kuningan',
-        doc.directorQrSigned
-          ? `TTD Barcode QR Sah (${doc.directorQrPayload ?? 'QR Verified'})`
-          : doc.requiresDirectorQr
-          ? 'Menunggu TTD Barcode QR'
-          : 'Opsional (Internal Unit)',
+        '2. Tanda Tangan KADEPT / KADIV',
+        `${doc.manualSignatures?.kadeptKadiv?.signerName ?? doc.assignedApproverUnit} (${doc.manualSignatures?.kadeptKadiv?.signerTitle ?? 'KADEPT / KADIV'})`,
+        formatManualSigStatus(doc.manualSignatures?.kadeptKadiv?.status),
+      ],
+      [
+        '3. Tanda Tangan Direktur Rumah Sakit',
+        `${doc.manualSignatures?.direktur?.signerName ?? 'Direktur Mayapada Hospital Kuningan'} (${doc.manualSignatures?.direktur?.signerTitle ?? 'Direktur RS'})`,
+        formatManualSigStatus(doc.manualSignatures?.direktur?.status),
+      ],
+      [
+        'Review Departemen QR',
+        doc.qrReviewedBy ?? doc.assignedReviewer,
+        doc.qrReviewedAt ? `Direview QR pada ${doc.qrReviewedAt}` : 'Menunggu Review QR',
       ],
     ],
   });
@@ -253,15 +291,16 @@ export function buildDocumentPreviewPdfBytes(
       ['Kode Stempel Control Copy', doc.controlCopyStampCode ?? 'Belum Diterbitkan'],
       ['Unit Penerima Distribusi (CC)', doc.ccUnits.join(', ')],
       [
-        'Bukti Sosialisasi UMAND',
+        'Bukti Sosialisasi (Portal UMAN)',
         linkedUmand
           ? `${linkedUmand.eventTitle} (${linkedUmand.eventDate} · ${linkedUmand.participantCount} peserta)`
           : doc.socialized
           ? `Tersosialisasi pada ${doc.socializedAt ?? '-'}`
-          : 'Belum tertaut bukti UMAND',
+          : 'Belum tertaut bukti Portal UMAN',
       ],
+      ['Pasangan Berkas Word (.docx)', doc.finalWordFileName ?? doc.wordFileName ?? '-'],
+      ['Pasangan Berkas PDF (.pdf)', doc.signedPdfFileName ?? doc.pdfFileName ?? doc.fileName],
       ['Kata Kunci Insiden (Smart Search)', doc.tags.join(', ') || '-'],
-      ['Nama Berkas Arsip', `${doc.fileName} (${doc.fileType})`],
     ],
   });
 
@@ -314,7 +353,11 @@ export function exportDashboardSummaryPdf(params: {
     (a) => a.doc.stage === 'evaluation' && a.health.annualReviewDue
   );
   const waitingApproval = documents.filter(
-    (d) => d.stage === 'review' || d.stage === 'approval' || d.stage === 'release'
+    (d) =>
+      d.stage === 'approver_review' ||
+      d.stage === 'qr_review' ||
+      d.stage === 'ready_to_print' ||
+      d.stage === 'pending_verification'
   );
   const activeCount = analyzed.filter((a) => a.health.status === 'berlaku').length;
 
@@ -358,7 +401,7 @@ export function exportDashboardSummaryPdf(params: {
       ).length
     ),
   ]);
-  categoryRows.push(['UMAND (Kegiatan & Sosialisasi)', String(umands.length), String(umands.length), '0']);
+  categoryRows.push(['Portal UMAN (Kegiatan & Sosialisasi)', String(umands.length), String(umands.length), '0']);
 
   autoTable(pdf, {
     startY: 50,
@@ -585,7 +628,11 @@ export function buildMonthlyReportJson(params: {
     (a) => a.doc.stage === 'evaluation' && a.health.annualReviewDue
   ).length;
   const waitingApproval = documents.filter(
-    (d) => d.stage === 'review' || d.stage === 'approval' || d.stage === 'release'
+    (d) =>
+      d.stage === 'approver_review' ||
+      d.stage === 'qr_review' ||
+      d.stage === 'ready_to_print' ||
+      d.stage === 'pending_verification'
   ).length;
   const obsoleteDocuments = documents.filter((d) => d.stage === 'archived').length;
   const nonArchived = Math.max(1, documents.length - obsoleteDocuments);
@@ -605,7 +652,7 @@ export function buildMonthlyReportJson(params: {
     ).length,
   }));
   categories.push({
-    category: 'UMAND',
+    category: 'Portal UMAN',
     total: umands.length,
     active: umands.length,
     attention: 0,

@@ -7,12 +7,17 @@ import type {
   ExpiryAlertWindow,
   HospitalDocument,
   HospitalUnit,
+  LifecycleStage,
   MainModule,
+  ManualSignatureBundle,
+  ManualSignatureStatus,
   PortalNotification,
   QrTraining,
+  ReleaseMilestoneItem,
   SmartSearchResponse,
   UmandRecord,
   UserAccount,
+  WorkflowEventNotification,
 } from '../types/qr';
 import { HOSPITAL_UNITS } from '../types/qr';
 
@@ -24,6 +29,8 @@ export const CATEGORY_CODES: Record<DocumentCategory, string> = {
   Panduan: 'PAN',
   SPO: 'SPO',
   SK: 'SK',
+  'Program Kerja': 'PRK',
+  'Laporan Evaluasi': 'LEV',
 };
 
 export const UNIT_CODES: Record<HospitalUnit, string> = {
@@ -36,6 +43,50 @@ export const UNIT_CODES: Record<HospitalUnit, string> = {
   Laboratorium: 'LAB',
   QR: 'QR',
 };
+
+export const MANUAL_SIGNATURE_STATUS_LABELS: Record<ManualSignatureStatus, string> = {
+  belum_diproses: 'Belum Diproses',
+  menunggu_ttd: 'Menunggu Tanda Tangan',
+  sudah_ditandatangani: 'Sudah Ditandatangani',
+};
+
+export function createDefaultManualSignatures(
+  unit: HospitalUnit,
+  kanitName?: string,
+  kadeptKadivName?: string,
+  direkturName = 'dr. Sari Kusumawardani, Sp.PD, MARS',
+  initialStatus: ManualSignatureStatus = 'belum_diproses'
+): ManualSignatureBundle {
+  return {
+    kanit: {
+      roleLabel: 'Kepala Unit (KANIT)',
+      signerName: kanitName || `Kepala Unit ${unit}`,
+      signerTitle: `Kepala Unit ${unit}`,
+      status: initialStatus,
+    },
+    kadeptKadiv: {
+      roleLabel: 'Kepala Departemen / Divisi (KADEPT / KADIV)',
+      signerName: kadeptKadivName || `Kadept / Kadiv Pembina ${unit}`,
+      signerTitle: 'Kepala Departemen / Kepala Divisi',
+      status: initialStatus,
+    },
+    direktur: {
+      roleLabel: 'Direktur Rumah Sakit',
+      signerName: direkturName,
+      signerTitle: 'Direktur Mayapada Hospital Kuningan',
+      status: initialStatus,
+    },
+  };
+}
+
+export function areAllManualSignaturesVerified(bundle?: ManualSignatureBundle): boolean {
+  if (!bundle) return false;
+  return (
+    bundle.kanit.status === 'sudah_ditandatangani' &&
+    bundle.kadeptKadiv.status === 'sudah_ditandatangani' &&
+    bundle.direktur.status === 'sudah_ditandatangani'
+  );
+}
 
 export function diffInDays(targetIso: string, referenceDate: Date = new Date()): number {
   const target = new Date(targetIso);
@@ -53,6 +104,21 @@ export interface DocumentHealthAnalysis {
   daysSinceLastReview: number;
   expiryWindow: ExpiryAlertWindow;
   annualReviewDue: boolean;
+}
+
+export function getWorkflowStageLabel(doc: Pick<HospitalDocument, 'stage' | 'workflowSubStatus'>): string {
+  if (doc.stage === 'archived') return 'Obsolete / Arsip';
+  if (doc.stage === 'evaluation') return 'Berlaku (Aktif)';
+  if (doc.stage === 'draft') {
+    if (doc.workflowSubStatus === 'revisi_qr') return 'Revisi QR';
+    if (doc.workflowSubStatus === 'perlu_revisi') return 'Perlu Revisi';
+    return 'Draft Unit';
+  }
+  if (doc.stage === 'approver_review') return 'Menunggu Persetujuan';
+  if (doc.stage === 'qr_review') return 'Review QR';
+  if (doc.stage === 'ready_to_print') return 'Disetujui QR – Siap Dicetak';
+  if (doc.stage === 'pending_verification') return 'Menunggu Verifikasi Dokumen Bertanda Tangan';
+  return 'Dalam Proses';
 }
 
 export function analyzeDocumentHealth(
@@ -74,17 +140,14 @@ export function analyzeDocumentHealth(
     };
   }
 
-  if (doc.stage === 'draft' || doc.stage === 'review' || doc.stage === 'approval' || doc.stage === 'release') {
-    const stageLabels: Record<string, string> = {
-      draft: 'Draft',
-      review: 'Tinjauan QR',
-      approval: 'Menunggu Approval',
-      release: 'Distribusi & Sosialisasi',
-    };
+  if (doc.stage !== 'evaluation') {
+    const label = getWorkflowStageLabel(doc);
+    const isNeedsRevision =
+      doc.workflowSubStatus === 'perlu_revisi' || doc.workflowSubStatus === 'revisi_qr';
     return {
       status: 'dalam_proses',
-      colorTone: 'blue',
-      statusLabel: stageLabels[doc.stage] ?? 'Dalam Proses',
+      colorTone: isNeedsRevision ? 'amber' : 'blue',
+      statusLabel: label,
       daysUntilExpiry,
       daysSinceLastReview,
       expiryWindow: null,
@@ -92,7 +155,7 @@ export function analyzeDocumentHealth(
     };
   }
 
-  // Stage 5: evaluation (live / released documents)
+  // Stage 6: evaluation (live / released documents)
   if (daysUntilExpiry < 0) {
     return {
       status: 'expired',
@@ -163,8 +226,6 @@ export function extractSequenceFromDocNumber(docNumber: string): number | null {
 
 /**
  * Generates the next sequential document number for a category + unit.
- * If a previous document was manually numbered (e.g., 045/SPO/IGD/MHKN/2025),
- * the sequence continues automatically from 046.
  */
 export function getNextDocumentNumber(
   documents: HospitalDocument[],
@@ -208,18 +269,92 @@ export function incrementVersion(version: string): string {
   return `v${major + 1}.0`;
 }
 
+// ---------------------------------------------------------------------------
+// Role-Based Access Control (RBAC) Rules — MHKN Regulation Governance
+// ---------------------------------------------------------------------------
+
 export function canAccessModule(user: UserAccount, module: MainModule): boolean {
   if (user.role === 'admin_qr') return true;
-  if (module === 'accounts' || module === 'timesheets' || module === 'audit_log') {
+  if (
+    module === 'accounts' ||
+    module === 'timesheets' ||
+    module === 'audit_log' ||
+    module === 'sync_db'
+  ) {
     return false;
   }
   return true;
 }
 
+/**
+ * ONLY User accounts with jabatan KANIT may create/submit new regulations for their unit.
+ * Admin QR reviews, monitors, controls, and verifies — Admin QR does NOT create unit regulations.
+ */
+export function canCreateRegulation(user: UserAccount | null | undefined): boolean {
+  if (!user || !user.active) return false;
+  if (user.role !== 'user_unit') return false;
+  return (
+    user.positionLevel === 'kanit' ||
+    user.title.toLowerCase().includes('kanit') ||
+    user.title.toLowerCase().includes('kepala unit')
+  );
+}
+
+/**
+ * Approver (KADEPT / KADIV) can only approve/return regulations belonging to their managed units.
+ */
+export function getApproverManagedUnits(user: UserAccount | null | undefined): HospitalUnit[] {
+  if (!user || user.role !== 'approver') return [];
+  if (Array.isArray(user.managedUnits) && user.managedUnits.length > 0) {
+    return user.managedUnits;
+  }
+  return [user.unit];
+}
+
+export function canApproveForUnit(user: UserAccount | null | undefined, unit: HospitalUnit): boolean {
+  if (!user || !user.active) return false;
+  if (user.role !== 'approver') return false;
+  return getApproverManagedUnits(user).includes(unit);
+}
+
 export function canEditUnit(user: UserAccount, unit: HospitalUnit): boolean {
   if (user.role === 'admin_qr') return true;
-  if (user.role === 'user_unit') return user.unit === unit;
-  if (user.role === 'approver') return user.unit === unit;
+  if (canCreateRegulation(user)) return user.unit === unit;
+  return false;
+}
+
+/**
+ * Enforces visibility rules across all 6 workflow stages:
+ * - Released ('evaluation') and archived documents are visible across units (read-only for other units).
+ * - In-progress & reviewed ('ready_to_print' / "Disetujui QR – Siap Dicetak") documents:
+ *   - Admin QR: can view all.
+ *   - Owner-unit KANIT: can view their own unit's in-progress & ready_to_print documents.
+ *   - Approver (KADEPT/KADIV): can view in-progress documents in their managedUnits (except ready_to_print if strictly owner/QR, wait: Approver can monitor managed units during approver_review/qr_review/pending_verification, while 'ready_to_print' is strictly Admin QR + owner-unit KANIT per requirement 5!).
+ *   - Other units' Users / non-KANIT staff: CANNOT view unpublished/in-progress/ready_to_print documents.
+ */
+export function canViewDocument(user: UserAccount | null | undefined, doc: HospitalDocument): boolean {
+  if (!user) return false;
+  if (user.role === 'admin_qr') return true;
+
+  // Released & Archived documents are accessible hospital-wide
+  if (doc.stage === 'evaluation' || doc.stage === 'archived') {
+    return true;
+  }
+
+  // Stage 4: Disetujui QR – Siap Dicetak -> Strictly Admin QR & owner-unit KANIT only
+  if (doc.stage === 'ready_to_print') {
+    return canCreateRegulation(user) && user.unit === doc.unit;
+  }
+
+  // Other pre-release stages (draft, approver_review, qr_review, pending_verification)
+  if (canCreateRegulation(user) && user.unit === doc.unit) {
+    return true;
+  }
+
+  if (user.role === 'approver' && canApproveForUnit(user, doc.unit)) {
+    return doc.stage !== 'draft';
+  }
+
   return false;
 }
 
@@ -235,6 +370,243 @@ export function canApproveDocument(user: UserAccount): boolean {
   return user.role === 'approver' || user.role === 'admin_qr';
 }
 
+export function hasCompleteDraftFilePair(doc: Pick<HospitalDocument, 'wordFileName' | 'pdfFileName'>): boolean {
+  return Boolean(doc.wordFileName?.trim()) && Boolean(doc.pdfFileName?.trim());
+}
+
+export function hasCompleteSignedReleasePackage(
+  doc: Pick<
+    HospitalDocument,
+    'finalWordFileName' | 'wordFileName' | 'signedPdfFileName' | 'manualSignatures'
+  >
+): boolean {
+  const hasWordFinal = Boolean((doc.finalWordFileName ?? doc.wordFileName)?.trim());
+  const hasSignedPdf = Boolean(doc.signedPdfFileName?.trim());
+  const allThreeSigned = areAllManualSignaturesVerified(doc.manualSignatures);
+  return hasWordFinal && hasSignedPdf && allThreeSigned;
+}
+
+/**
+ * Enforces strict stage progression & role authority so no stage can be skipped
+ * or altered by unauthorized accounts.
+ */
+export function validateStageTransition(
+  doc: HospitalDocument,
+  targetStage: LifecycleStage,
+  actor: UserAccount | null | undefined
+): { ok: boolean; error?: string } {
+  if (!actor || !actor.active) {
+    return { ok: false, error: 'Akun pengguna tidak aktif atau belum terautentikasi.' };
+  }
+
+  const from = doc.stage;
+  if (from === targetStage) {
+    return { ok: true };
+  }
+
+  if (from === 'draft' && targetStage === 'approver_review') {
+    if (!canCreateRegulation(actor) || actor.unit !== doc.unit) {
+      return {
+        ok: false,
+        error: 'Hanya KANIT unit pemilik yang dapat mengajukan dokumen dari Draft ke Approver.',
+      };
+    }
+    if (!hasCompleteDraftFilePair(doc)) {
+      return {
+        ok: false,
+        error: 'Pasangan berkas Word (.docx) dan PDF (.pdf) wajib lengkap sebelum pengajuan.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (from === 'approver_review' && (targetStage === 'qr_review' || targetStage === 'draft')) {
+    if (!canApproveForUnit(actor, doc.unit)) {
+      return {
+        ok: false,
+        error: 'Hanya Approver (KADEPT/KADIV) unit terkait yang berwenang memproses tahap ini.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (from === 'qr_review' && (targetStage === 'ready_to_print' || targetStage === 'draft')) {
+    if (actor.role !== 'admin_qr') {
+      return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang memproses Review QR.' };
+    }
+    return { ok: true };
+  }
+
+  if (from === 'ready_to_print' && targetStage === 'pending_verification') {
+    if (!canCreateRegulation(actor) || actor.unit !== doc.unit) {
+      return {
+        ok: false,
+        error: 'Hanya KANIT unit pemilik yang dapat mengunggah dokumen hasil tanda tangan manual.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (from === 'pending_verification' && targetStage === 'evaluation') {
+    if (actor.role !== 'admin_qr') {
+      return { ok: false, error: 'Hanya Admin QR yang dapat memverifikasi dan merilis dokumen.' };
+    }
+    if (!hasCompleteSignedReleasePackage(doc)) {
+      return {
+        ok: false,
+        error: 'Verifikasi 3 tanda tangan manual, Scan PDF bertanda tangan, dan Word final wajib lengkap sebelum rilis.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (from === 'evaluation' && (targetStage === 'draft' || targetStage === 'archived')) {
+    if (actor.role !== 'admin_qr' && !(canCreateRegulation(actor) && actor.unit === doc.unit)) {
+      return {
+        ok: false,
+        error: 'Hanya Admin QR atau KANIT pemilik yang dapat melakukan evaluasi berkala/obsolete.',
+      };
+    }
+    return { ok: true };
+  }
+
+  return {
+    ok: false,
+    error: `Transisi tahap dari "${from}" ke "${targetStage}" tidak diizinkan (tahap alur kerja tidak boleh dilewati).`,
+  };
+}
+
+/**
+ * Computes the 5 official final-stage release milestones with Date, PIC, and Status:
+ * 1. Tanda Tangan Lengkap
+ * 2. Verifikasi QR Selesai
+ * 3. CC Selesai
+ * 4. UMAN Tercatat
+ * 5. Dokumen Rilis
+ */
+export function getReleaseMilestones(
+  doc: HospitalDocument,
+  linkedUmand?: UmandRecord
+): ReleaseMilestoneItem[] {
+  const allThreeSigned = areAllManualSignaturesVerified(doc.manualSignatures);
+  const hasSignedPackage = Boolean(doc.signedPdfFileName) && Boolean(doc.finalWordFileName || doc.wordFileName);
+  const signaturesDone = hasSignedPackage && allThreeSigned;
+
+  const qrVerifiedDone =
+    signaturesDone &&
+    (Boolean(doc.qrVerifiedAt) ||
+      Boolean(doc.manualSignatures.direktur.verifiedAt) ||
+      doc.stage === 'evaluation');
+
+  const ccDone =
+    Boolean(doc.ccCompleted) ||
+    (doc.stage === 'evaluation' && Boolean(doc.distributed && doc.controlCopyStampCode));
+
+  const activeLinkedUmand = linkedUmand && !linkedUmand.cancelledAt ? linkedUmand : undefined;
+  const umanDone =
+    Boolean(activeLinkedUmand) ||
+    Boolean(doc.socialized && doc.linkedUmandId) ||
+    (doc.stage === 'evaluation' && Boolean(doc.socialized));
+
+  const releasedDone = doc.stage === 'evaluation' && doc.workflowSubStatus === 'rilis';
+
+  return [
+    {
+      key: 'signatures',
+      label: 'Tanda Tangan Lengkap',
+      completed: signaturesDone,
+      statusLabel: signaturesDone
+        ? 'Selesai (3/3 TTD Manual)'
+        : hasSignedPackage
+        ? 'Menunggu Verifikasi 3 TTD'
+        : 'Belum Unggah Scan TTD',
+      date:
+        doc.manualSignatures.direktur.verifiedAt ||
+        doc.signedPackageUploadedAt ||
+        '-',
+      pic:
+        doc.signedPackageUploadedBy ||
+        doc.manualSignatures.kanit.signerName ||
+        doc.createdBy,
+    },
+    {
+      key: 'qr_verified',
+      label: 'Verifikasi QR Selesai',
+      completed: qrVerifiedDone,
+      statusLabel: qrVerifiedDone ? 'Terverifikasi QR' : 'Menunggu Verifikasi QR',
+      date:
+        doc.qrVerifiedAt ||
+        doc.manualSignatures.direktur.verifiedAt ||
+        doc.qrReviewedAt ||
+        '-',
+      pic:
+        doc.qrVerifiedBy ||
+        doc.manualSignatures.direktur.verifiedBy ||
+        doc.qrReviewedBy ||
+        doc.assignedReviewer,
+    },
+    {
+      key: 'cc_done',
+      label: 'CC Selesai',
+      completed: ccDone,
+      statusLabel: ccDone
+        ? `CC Terpasang (${doc.controlCopyStampCode || 'Resmi'})`
+        : 'Belum Proses CC',
+      date: doc.ccAppliedAt || doc.distributedAt || '-',
+      pic: doc.ccAppliedBy || (ccDone ? doc.assignedReviewer : '-'),
+    },
+    {
+      key: 'uman_recorded',
+      label: 'UMAN Tercatat',
+      completed: umanDone,
+      statusLabel: umanDone
+        ? activeLinkedUmand?.inputMode === 'upload'
+          ? 'Tercatat (Upload UMAN)'
+          : 'Tercatat di Portal UMAN'
+        : 'Belum Input/Upload UMAN',
+      date: activeLinkedUmand?.eventDate || doc.socializedAt || '-',
+      pic: activeLinkedUmand?.submittedBy || doc.socializedBy || '-',
+    },
+    {
+      key: 'released',
+      label: 'Dokumen Rilis',
+      completed: releasedDone,
+      statusLabel: releasedDone ? 'Rilis & Berlaku Aktif' : 'Belum Dirilis',
+      date: doc.releasedAt || (releasedDone ? doc.distributedAt || doc.effectiveDate : '-'),
+      pic: doc.releasedBy || (releasedDone ? doc.assignedReviewer : '-'),
+    },
+  ];
+}
+
+/**
+ * Hard release gate:
+ * Installing CC alone does NOT release the document.
+ * ALL 4 prior milestones (3 verified manual signatures + QR verification + CC completed on Word & PDF + UMAN recorded)
+ * must be satisfied before Admin QR can release the document.
+ */
+export function canFinalizeDocumentRelease(
+  doc: HospitalDocument,
+  linkedUmand?: UmandRecord
+): { ok: boolean; missing: string[] } {
+  const missing: string[] = [];
+
+  if (!doc.signedPdfFileName?.trim() || !(doc.finalWordFileName || doc.wordFileName)?.trim()) {
+    missing.push('Scan PDF bertanda tangan manual & berkas Word final (.docx) belum lengkap.');
+  }
+  if (!areAllManualSignaturesVerified(doc.manualSignatures)) {
+    missing.push('Ketiga tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) belum seluruhnya terverifikasi.');
+  }
+  if (!doc.ccCompleted || !doc.postCcPdfFileName || !doc.postCcWordFileName) {
+    missing.push('Proses CC resmi pada berkas Word (.docx) dan PDF (.pdf) belum diselesaikan.');
+  }
+  const activeUmand = linkedUmand && !linkedUmand.cancelledAt ? linkedUmand : undefined;
+  if (!activeUmand && !doc.linkedUmandId) {
+    missing.push('Input UMAN / Upload UMAN belum tercatat dan terhubung ke Portal UMAN.');
+  }
+
+  return { ok: missing.length === 0, missing };
+}
+
 export function applyEvaluationDecision(
   doc: HospitalDocument,
   decision: 'revision' | 'obsolete',
@@ -246,7 +618,9 @@ export function applyEvaluationDecision(
     return {
       ...doc,
       stage: 'archived',
-      obsoleteReason: reason.trim() || 'Digantikan atau tidak lagi sesuai standar operasional rumah sakit.',
+      workflowSubStatus: 'obsolete',
+      obsoleteReason:
+        reason.trim() || 'Digantikan atau tidak lagi sesuai standar operasional rumah sakit.',
       history: [
         ...doc.history,
         {
@@ -269,28 +643,35 @@ export function applyEvaluationDecision(
   return {
     ...doc,
     version: nextVersion,
-    stage: 'review',
+    stage: 'draft',
+    workflowSubStatus: 'draft_unit',
     effectiveDate: newEffective,
     expiryDate: newExpiry,
     lastReviewedAt: newEffective,
-    kanitSigned: false,
-    kanitSignedAt: undefined,
-    kanitSignedBy: undefined,
-    kanitSignatureFile: undefined,
-    directorQrSigned: false,
-    directorSignedAt: undefined,
-    directorSignedBy: undefined,
-    directorQrPayload: undefined,
+    approverWorkflowApproved: false,
+    approverWorkflowBy: undefined,
+    approverWorkflowAt: undefined,
+    signedPdfFileName: undefined,
+    signedPdfBase64: undefined,
+    finalWordFileName: undefined,
+    finalWordBase64: undefined,
+    manualSignatures: createDefaultManualSignatures(
+      doc.unit,
+      doc.manualSignatures?.kanit.signerName,
+      doc.manualSignatures?.kadeptKadiv.signerName,
+      doc.manualSignatures?.direktur.signerName,
+      'belum_diproses'
+    ),
     distributed: false,
     socialized: false,
     history: [
       ...doc.history,
       {
-        stage: 'review',
+        stage: 'draft',
         actorName: actor.name,
         actorRole: actor.title,
         timestamp: nowIso,
-        note: `Evaluasi Berkala: Revisi / Renewal naik ke ${nextVersion}. Catatan: ${reason.trim() || 'Pembaruan berkala sesuai regulasi.'}`,
+        note: `Evaluasi Berkala: Revisi / Renewal naik ke ${nextVersion} (Draft Unit untuk diajukan ulang). Catatan: ${reason.trim() || 'Pembaruan berkala sesuai regulasi.'}`,
       },
     ],
   };
@@ -388,9 +769,18 @@ export function semanticIncidentSearch(
 
   const scored = activeDocs
     .map((doc) => {
-      const haystack = `${doc.title} ${doc.description} ${doc.category} ${doc.unit} ${doc.tags.join(' ')}`.toLowerCase();
+      const spoText = doc.spoData
+        ? `${doc.spoData.definition} ${doc.spoData.purpose} ${doc.spoData.policy} ${doc.spoData.procedure} ${doc.spoData.relatedUnits} ${doc.spoData.references}`
+        : '';
+      const haystack =
+        `${doc.docNumber} ${doc.title} ${doc.description} ${doc.category} ${doc.unit} ${doc.tags.join(' ')} ${spoText}`.toLowerCase();
       let score = 0;
       const matchedTerms: string[] = [];
+
+      if (doc.docNumber.toLowerCase().includes(normalized) && normalized.length >= 2) {
+        score += 65;
+        matchedTerms.push(doc.docNumber);
+      }
 
       if (haystack.includes(normalized) && normalized.length >= 3) {
         score += 45;
@@ -398,19 +788,24 @@ export function semanticIncidentSearch(
       }
 
       for (const token of tokens) {
-        if (doc.tags.some((tag) => tag.toLowerCase().includes(token))) {
+        if (doc.docNumber.toLowerCase().includes(token)) {
+          score += 24;
+          matchedTerms.push(token);
+        } else if (doc.tags.some((tag) => tag.toLowerCase().includes(token))) {
           score += 22;
           matchedTerms.push(token);
         } else if (doc.title.toLowerCase().includes(token)) {
           score += 18;
           matchedTerms.push(token);
         } else if (doc.description.toLowerCase().includes(token)) {
-          score += 10;
+          score += 11;
+          matchedTerms.push(token);
+        } else if (spoText.toLowerCase().includes(token)) {
+          score += 9;
           matchedTerms.push(token);
         }
       }
 
-      // Playbook keyword boost
       if (matchedPlaybook) {
         for (const kw of matchedPlaybook.keywords) {
           if (haystack.includes(kw)) {
@@ -429,9 +824,9 @@ export function semanticIncidentSearch(
             : `Terkait standar keselamatan & prosedur operasional unit ${doc.unit}.`,
       };
     })
-    .filter((item) => item.score >= 15)
+    .filter((item) => item.score >= 12)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 5);
+    .slice(0, 8);
 
   if (matchedPlaybook) {
     return {
@@ -471,59 +866,6 @@ export function semanticIncidentSearch(
   };
 }
 
-/**
- * Generates a deterministic 21x21 QR-style boolean matrix for vector Director QR signature rendering.
- */
-export function generateQrMatrix(payload: string): boolean[][] {
-  const size = 21;
-  const grid: boolean[][] = Array.from({ length: size }, () => Array(size).fill(false));
-
-  const placeFinder = (r0: number, c0: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const isBorder = r === 0 || r === 6 || c === 0 || c === 6;
-        const isCenter = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = isBorder || isCenter;
-      }
-    }
-  };
-
-  placeFinder(0, 0);
-  placeFinder(0, size - 7);
-  placeFinder(size - 7, 0);
-
-  // Timing patterns
-  for (let i = 8; i < size - 8; i++) {
-    grid[6][i] = i % 2 === 0;
-    grid[i][6] = i % 2 === 0;
-  }
-
-  // Deterministic PRNG seeded by payload
-  let seed = 2166136261;
-  for (let i = 0; i < payload.length; i++) {
-    seed ^= payload.charCodeAt(i);
-    seed = Math.imul(seed, 16777619);
-  }
-
-  const isReserved = (r: number, c: number) => {
-    const topLeft = r < 8 && c < 8;
-    const topRight = r < 8 && c >= size - 8;
-    const bottomLeft = r >= size - 8 && c < 8;
-    const timing = r === 6 || c === 6;
-    return topLeft || topRight || bottomLeft || timing;
-  };
-
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      if (isReserved(r, c)) continue;
-      seed = Math.imul(seed ^ (r * 31 + c * 17), 1664525) + 1013904223;
-      grid[r][c] = ((seed >>> 24) & 1) === 1;
-    }
-  }
-
-  return grid;
-}
-
 export function generateTemplateDocumentHtml(
   category: DocumentCategory,
   docNumber: string,
@@ -538,39 +880,41 @@ export function generateTemplateDocumentHtml(
   });
 
   const sectionsByCategory: Record<DocumentCategory, string[]> = {
-    SPO: ['1. Pengertian', '2. Tujuan', '3. Kebijakan Terkait', '4. Prosedur Pelaksanaan', '5. Unit Terkait'],
+    SPO: ['1. Definisi', '2. Tujuan', '3. Kebijakan', '4. Prosedur', '5. Unit Terkait', '6. Referensi', '7. Dokumen Terkait'],
     Kebijakan: ['1. Latar Belakang', '2. Dasar Hukum & Regulasi', '3. Pernyataan Kebijakan', '4. Ruang Lingkup', '5. Pengawasan & Evaluasi'],
     Pedoman: ['1. Pendahuluan', '2. Standar Ketenagaan & Fasilitas', '3. Tata Laksana Pelayanan', '4. Keselamatan Pasien & Pengendalian Mutu', '5. Penutup'],
     Panduan: ['1. Definisi', '2. Ruang Lingkup', '3. Tata Laksana & Alur Praktis', '4. Dokumentasi & Pelaporan'],
     SK: ['Menimbang', 'Mengingat', 'MEMUTUSKAN / Menetapkan', 'Lampiran & Tanggal Berlaku'],
+    'Program Kerja': ['1. Pendahuluan & Latar Belakang', '2. Tujuan Umum & Khusus', '3. Kegiatan Pokok & Rincian Kegiatan', '4. Jadwal & Sasaran', '5. Evaluasi & Pelaporan'],
+    'Laporan Evaluasi': ['1. Ringkasan Eksekutif', '2. Capaian Indikator & Realisasi', '3. Analisis Kendala', '4. Rencana Tindak Lanjut (RTL)'],
   };
 
   const sectionHtml = sectionsByCategory[category]
     .map(
       (sec) =>
-        `<h3>${sec}</h3><p style="color:#475569;">[Lengkapi uraian ${sec} sesuai standar Departemen Quality &amp; Risk Mayapada Hospital Kuningan (MHKN)...]</p>`
+        `<h3>${sec}</h3><p style="color:#475569;text-align:justify;">[Lengkapi uraian ${sec} sesuai standar Departemen Quality &amp; Risk Mayapada Hospital Kuningan (MHKN)...]</p>`
     )
     .join('\n');
 
   return `<!DOCTYPE html>
 <html lang="id">
 <head><meta charset="utf-8"><title>Template ${category} - ${docNumber}</title></head>
-<body style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.5;">
-  <table border="1" cellspacing="0" cellpadding="8" width="100%" style="border-collapse: collapse; border-color: #cbd5e1;">
+<body style="font-family: 'Times New Roman', serif; font-size: 12pt; color: #0f172a; line-height: 1.15;">
+  <table border="1" cellspacing="0" cellpadding="8" width="100%" style="border-collapse: collapse; border-color: #334155;">
     <tr>
-      <td width="25%" align="center"><strong style="color:#0065A4;">MAYAPADA HOSPITAL KUNINGAN</strong><br/><span style="color:#00A63E;font-size:11px;">Experience Better Care</span><br/>Departemen Quality &amp; Risk</td>
-      <td width="50%" align="center"><strong>${category.toUpperCase()}</strong><br/>${safeTitle}</td>
-      <td width="25%"><strong>No. Dokumen:</strong><br/>${docNumber}<br/><strong>Unit:</strong> ${unit}<br/><strong>Tgl:</strong> ${today}</td>
+      <td width="28%" align="center"><strong style="color:#0065A4;">MAYAPADA HOSPITAL KUNINGAN</strong><br/><span style="color:#00A63E;font-size:10pt;">Experience Better Care</span><br/>Departemen Quality &amp; Risk</td>
+      <td width="44%" align="center"><strong>${category.toUpperCase()}</strong><br/>${safeTitle}</td>
+      <td width="28%"><strong>No. Dokumen:</strong><br/>${docNumber}<br/><strong>Unit:</strong> ${unit}<br/><strong>Tgl:</strong> ${today}</td>
     </tr>
   </table>
   <br/>
   ${sectionHtml}
   <br/>
-  <table border="1" cellspacing="0" cellpadding="10" width="100%" style="border-collapse: collapse; border-color: #cbd5e1;">
+  <table border="1" cellspacing="0" cellpadding="10" width="100%" style="border-collapse: collapse; border-color: #334155;">
     <tr>
-      <td width="33%" align="center">Disusun Oleh,<br/><br/><br/>(Kepala Unit ${unit})</td>
-      <td width="33%" align="center">Ditinjau Oleh,<br/><br/><br/>(Tim Quality &amp; Risk)</td>
-      <td width="34%" align="center">Disetujui Oleh,<br/><br/><br/>(Direktur Mayapada Hospital Kuningan)</td>
+      <td width="33%" align="center">Disiapkan Oleh,<br/><br/><br/>(Kepala Unit / KANIT ${unit})</td>
+      <td width="33%" align="center">Disetujui Oleh,<br/><br/><br/>(KADEPT / KADIV)</td>
+      <td width="34%" align="center">Ditetapkan Oleh,<br/><br/><br/>(Direktur Mayapada Hospital Kuningan)</td>
     </tr>
   </table>
 </body>
@@ -578,8 +922,8 @@ export function generateTemplateDocumentHtml(
 }
 
 export interface MonthlyUsagePoint {
-  monthKey: string; // YYYY-MM
-  monthLabel: string; // e.g. "Des 25"
+  monthKey: string;
+  monthLabel: string;
   views: number;
   downloads: number;
   updates: number;
@@ -623,10 +967,6 @@ const SHORT_UNIT_MAP: Record<HospitalUnit, string> = {
   QR: 'QR',
 };
 
-/**
- * Computes a 12-month document usage trend ending in referenceDate's month,
- * blending historical baseline traffic with real-time audit logs and document access counters.
- */
 export function buildMonthlyUsageTrends(
   documents: HospitalDocument[],
   auditLogs: DocumentAuditEntry[],
@@ -638,7 +978,8 @@ export function buildMonthlyUsageTrends(
   const filteredLogs =
     unitFilter === 'ALL' ? auditLogs : auditLogs.filter((l) => l.docUnit === unitFilter);
 
-  const unitScale = unitFilter === 'ALL' ? 1 : Math.max(0.14, filteredDocs.length / Math.max(1, documents.length));
+  const unitScale =
+    unitFilter === 'ALL' ? 1 : Math.max(0.14, filteredDocs.length / Math.max(1, documents.length));
   const points: MonthlyUsagePoint[] = [];
 
   for (let i = 11; i >= 0; i--) {
@@ -648,7 +989,6 @@ export function buildMonthlyUsageTrends(
     const monthKey = `${yyyy}-${mm}`;
     const monthLabel = `${MONTH_SHORT_ID[d.getMonth()]} ${String(yyyy).slice(-2)}`;
 
-    // Deterministic clinical seasonal curve (accreditation prep peaks mid-year & Q4)
     const wave = Math.sin((11 - i) * 0.55) * 14 + (11 - i) * 2.4;
     const baseViews = Math.round((72 + wave) * unitScale);
     const baseDownloads = Math.round((24 + wave * 0.45) * unitScale);
@@ -682,9 +1022,6 @@ export function buildMonthlyUsageTrends(
   return points;
 }
 
-/**
- * Aggregates department-specific document activity over the last 12 months across all 8 hospital units.
- */
 export function buildDepartmentActivity12m(
   documents: HospitalDocument[],
   auditLogs: DocumentAuditEntry[]
@@ -710,7 +1047,9 @@ export function buildDepartmentActivity12m(
 
     const views = visitorSum + logViews;
     const downloads = Math.max(docDownloadSum, Math.round(visitorSum * 0.28)) + logDownloads;
-    const approvals = unitDocs.filter((d) => d.kanitSigned || d.directorQrSigned).length * 2 + logApprovals;
+    const approvals =
+      unitDocs.filter((d) => areAllManualSignaturesVerified(d.manualSignatures)).length * 2 +
+      logApprovals;
     const edits = unitDocs.length * 2 + logEdits;
 
     return {
@@ -764,48 +1103,63 @@ function addDaysIso(baseIso: string, days: number): string {
 }
 
 /**
- * Generates actionable expiration, annual review, and approval/workflow deadline notifications
- * directly from live document state.
+ * Generates actionable notifications for all 6 regulation workflow stages + expiry/annual review,
+ * scoped cleanly to the currently visible documents.
  */
 export function buildPortalNotifications(
   documents: HospitalDocument[],
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  workflowEvents: WorkflowEventNotification[] = []
 ): PortalNotification[] {
   const alerts: PortalNotification[] = [];
+  const visibleDocIds = new Set(documents.map((d) => d.id));
+
+  for (const evt of workflowEvents) {
+    if (!visibleDocIds.has(evt.docId)) continue;
+    alerts.push({
+      id: evt.id,
+      docId: evt.docId,
+      docNumber: evt.docNumber,
+      docTitle: evt.docTitle,
+      unit: evt.unit,
+      category: 'workflow',
+      severity: evt.severity,
+      badgeLabel: evt.badgeLabel,
+      title: evt.title,
+      description: `${evt.description} (Oleh: ${evt.actorName})`,
+      deadlineDate: evt.createdAt,
+      daysRemaining: 0,
+      targetAction: evt.targetAction,
+      eventType: evt.eventType,
+      createdAt: evt.createdAt,
+      isEventLog: true,
+    });
+  }
 
   for (const doc of documents) {
     if (doc.stage === 'archived') continue;
 
-    // 1. Approval, Review, and Release Deadline Alerts
-    if (doc.stage === 'approval') {
-      const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
-      const deadlineDate = addDaysIso(lastTs, 7);
+    // Stage 1 returned to KANIT for revision
+    if (
+      doc.stage === 'draft' &&
+      (doc.workflowSubStatus === 'perlu_revisi' || doc.workflowSubStatus === 'revisi_qr')
+    ) {
+      const lastTs = doc.reviewFeedback?.date ?? doc.createdAt;
+      const deadlineDate = addDaysIso(lastTs, 5);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
-
-      const pendingParts: string[] = [];
-      if (!doc.kanitSigned) pendingParts.push('TTD Manual Kanit/Kadept');
-      if (doc.requiresDirectorQr && !doc.directorQrSigned) {
-        pendingParts.push('TTD Barcode QR Direktur');
-      }
-      const pendingText =
-        pendingParts.length > 0 ? pendingParts.join(' & ') : 'Finalisasi Persetujuan';
-
       alerts.push({
-        id: `notif-approval-${doc.id}`,
+        id: `notif-revision-${doc.id}`,
         docId: doc.id,
         docNumber: doc.docNumber,
         docTitle: doc.title,
         unit: doc.unit,
         category: 'approval',
-        severity: daysRemaining <= 2 ? 'critical' : 'warning',
-        badgeLabel:
-          daysRemaining < 0
-            ? `Terlambat Approval (${Math.abs(daysRemaining)} hari)`
-            : daysRemaining === 0
-            ? 'Batas Approval Hari Ini'
-            : `Batas Approval H-${daysRemaining}`,
-        title: `Waiting for Approval: ${doc.title}`,
-        description: `Menunggu ${pendingText} (${doc.assignedApproverUnit}).`,
+        severity: 'warning',
+        badgeLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi QR' : 'Perlu Revisi Approver',
+        title: `Perbaikan Diperlukan: ${doc.title}`,
+        description:
+          doc.reviewFeedback?.note ||
+          `Dikembalikan ke KANIT Unit ${doc.unit} untuk perbaikan sebelum diajukan kembali.`,
         deadlineDate,
         daysRemaining,
         targetAction: 'approval_queue',
@@ -813,12 +1167,13 @@ export function buildPortalNotifications(
       continue;
     }
 
-    if (doc.stage === 'review') {
+    // Stage 2: Waiting Approver (KADEPT / KADIV)
+    if (doc.stage === 'approver_review') {
       const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
       const deadlineDate = addDaysIso(lastTs, 5);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
       alerts.push({
-        id: `notif-review-${doc.id}`,
+        id: `notif-approver-${doc.id}`,
         docId: doc.id,
         docNumber: doc.docNumber,
         docTitle: doc.title,
@@ -827,10 +1182,10 @@ export function buildPortalNotifications(
         severity: daysRemaining <= 1 ? 'critical' : 'warning',
         badgeLabel:
           daysRemaining < 0
-            ? `SLA Tinjauan Terlewati (${Math.abs(daysRemaining)} hari)`
-            : `Tinjauan QR · H-${Math.max(0, daysRemaining)}`,
-        title: `Menunggu Tinjauan QR: ${doc.title}`,
-        description: `Dokumen ${doc.category} Unit ${doc.unit} menunggu verifikasi Tim QR sebelum naik ke Approver.`,
+            ? `Terlambat Approval (${Math.abs(daysRemaining)} hari)`
+            : `Menunggu Persetujuan · H-${Math.max(0, daysRemaining)}`,
+        title: `Menunggu Persetujuan KADEPT/KADIV: ${doc.title}`,
+        description: `Dokumen ${doc.category} Unit ${doc.unit} menunggu persetujuan alur kerja dari ${doc.assignedApproverUnit}.`,
         deadlineDate,
         daysRemaining,
         targetAction: 'approval_queue',
@@ -838,24 +1193,25 @@ export function buildPortalNotifications(
       continue;
     }
 
-    if (doc.stage === 'release') {
+    // Stage 3: QR Review
+    if (doc.stage === 'qr_review') {
       const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
-      const deadlineDate = addDaysIso(lastTs, 7);
+      const deadlineDate = addDaysIso(lastTs, 5);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
-      const missingRelease: string[] = [];
-      if (!doc.distributed) missingRelease.push('Stempel Control Copy & Distribusi');
-      if (!doc.socialized) missingRelease.push('Sosialisasi UMAND');
       alerts.push({
-        id: `notif-release-${doc.id}`,
+        id: `notif-qr-review-${doc.id}`,
         docId: doc.id,
         docNumber: doc.docNumber,
         docTitle: doc.title,
         unit: doc.unit,
         category: 'approval',
-        severity: daysRemaining <= 1 ? 'warning' : 'info',
-        badgeLabel: 'Rilis & Sosialisasi',
-        title: `Siap Rilis & Distribusi: ${doc.title}`,
-        description: `Lengkapi ${missingRelease.join(' & ') || 'aktivasi dokumen'} agar dokumen resmi berlaku.`,
+        severity: daysRemaining <= 1 ? 'critical' : 'warning',
+        badgeLabel:
+          daysRemaining < 0
+            ? `SLA Review QR Terlewati (${Math.abs(daysRemaining)} hari)`
+            : `Review QR · H-${Math.max(0, daysRemaining)}`,
+        title: `Menunggu Review Departemen QR: ${doc.title}`,
+        description: `Dokumen ${doc.category} Unit ${doc.unit} telah disetujui KADEPT/KADIV dan menunggu review QR.`,
         deadlineDate,
         daysRemaining,
         targetAction: 'approval_queue',
@@ -863,7 +1219,54 @@ export function buildPortalNotifications(
       continue;
     }
 
-    // 2. Document Expiration & Periodic Annual Review Alerts
+    // Stage 4: Disetujui QR – Siap Dicetak (auto-returned to owner KANIT)
+    if (doc.stage === 'ready_to_print') {
+      const lastTs = doc.qrReviewedAt ?? doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
+      const deadlineDate = addDaysIso(lastTs, 7);
+      const daysRemaining = diffInDays(deadlineDate, referenceDate);
+      alerts.push({
+        id: `notif-ready-print-${doc.id}`,
+        docId: doc.id,
+        docNumber: doc.docNumber,
+        docTitle: doc.title,
+        unit: doc.unit,
+        category: 'approval',
+        severity: 'info',
+        badgeLabel: 'Disetujui QR – Siap Dicetak',
+        title: `Siap Dicetak & TTD Manual: ${doc.title}`,
+        description: `Review QR selesai! Unduh Word & PDF, cetak untuk TTD manual (KANIT, KADEPT/KADIV, DIREKTUR), lalu unggah hasil scan PDF bertanda tangan.`,
+        deadlineDate,
+        daysRemaining,
+        targetAction: 'approval_queue',
+      });
+      continue;
+    }
+
+    // Stage 5: Menunggu Verifikasi Dokumen Bertanda Tangan
+    if (doc.stage === 'pending_verification') {
+      const lastTs =
+        doc.signedPackageUploadedAt ?? doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
+      const deadlineDate = addDaysIso(lastTs, 3);
+      const daysRemaining = diffInDays(deadlineDate, referenceDate);
+      alerts.push({
+        id: `notif-verify-${doc.id}`,
+        docId: doc.id,
+        docNumber: doc.docNumber,
+        docTitle: doc.title,
+        unit: doc.unit,
+        category: 'approval',
+        severity: daysRemaining <= 1 ? 'critical' : 'warning',
+        badgeLabel: 'Verifikasi TTD Manual',
+        title: `Menunggu Verifikasi Dokumen Bertanda Tangan: ${doc.title}`,
+        description: `Scan PDF bertanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) & Word final telah diunggah Unit ${doc.unit}. Verifikasi untuk rilis resmi.`,
+        deadlineDate,
+        daysRemaining,
+        targetAction: 'approval_queue',
+      });
+      continue;
+    }
+
+    // Stage 6: Document Expiration & Periodic Annual Review Alerts
     if (doc.stage === 'evaluation') {
       const health = analyzeDocumentHealth(doc, referenceDate);
       if (health.expiryWindow !== null) {
@@ -916,6 +1319,11 @@ export function buildPortalNotifications(
   };
 
   return alerts.sort((a, b) => {
+    if (a.isEventLog && !b.isEventLog) return -1;
+    if (!a.isEventLog && b.isEventLog) return 1;
+    if (a.isEventLog && b.isEventLog) {
+      return (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+    }
     const rankDiff = severityRank[a.severity] - severityRank[b.severity];
     if (rankDiff !== 0) return rankDiff;
     return a.daysRemaining - b.daysRemaining;
@@ -981,7 +1389,7 @@ export function searchGlobalEntities(params: {
       projectHits.push({
         id: umand.id,
         subType: 'umand',
-        subTypeLabel: 'UMAND',
+        subTypeLabel: 'Portal UMAN',
         title: umand.eventTitle,
         subtitle: `Unit ${umand.unit} · ${umand.location}`,
         meta: `${umand.eventDate} · ${umand.participantCount} peserta`,
@@ -1021,7 +1429,7 @@ export function searchGlobalEntities(params: {
 }
 
 /**
- * Generates the official unique controlled-document deep-link URL embedded inside document QR codes.
+ * Generates the official unique controlled-document deep-link URL embedded inside portal access QR codes.
  */
 export function buildControlledDocumentUrl(
   doc: Pick<HospitalDocument, 'id' | 'docNumber' | 'unit' | 'version'>,
@@ -1031,7 +1439,7 @@ export function buildControlledDocumentUrl(
     baseOrigin ??
     (typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
-      : 'https://qr-portal.mayapadahospital.com');
+      : 'https://dashboardqr-beta.vercel.app');
   const params = new URLSearchParams({
     doc: doc.id,
     ref: doc.docNumber,
@@ -1039,4 +1447,22 @@ export function buildControlledDocumentUrl(
     v: doc.version,
   });
   return `${origin.replace(/\/$/, '')}/?${params.toString()}`;
+}
+
+export function migrateLegacyStage(rawStage: string): LifecycleStage {
+  if (
+    rawStage === 'draft' ||
+    rawStage === 'approver_review' ||
+    rawStage === 'qr_review' ||
+    rawStage === 'ready_to_print' ||
+    rawStage === 'pending_verification' ||
+    rawStage === 'evaluation' ||
+    rawStage === 'archived'
+  ) {
+    return rawStage;
+  }
+  if (rawStage === 'review') return 'qr_review';
+  if (rawStage === 'approval') return 'approver_review';
+  if (rawStage === 'release') return 'pending_verification';
+  return 'evaluation';
 }

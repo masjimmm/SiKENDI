@@ -19,7 +19,7 @@ import {
 } from '../../utils/documentLogic';
 
 export const DocumentAnalyticsTab: React.FC = () => {
-  const { documents, auditLogs } = useAppStore();
+  const { visibleDocuments: documents, auditLogs } = useAppStore();
   const [trendUnit, setTrendUnit] = useState<HospitalUnit | 'ALL'>('ALL');
   const [deptMetric, setDeptMetric] = useState<'all' | 'views' | 'downloads' | 'approvals'>('all');
 

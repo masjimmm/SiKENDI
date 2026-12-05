@@ -274,8 +274,8 @@ export const AuditLogView: React.FC = () => {
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto no-scrollbar">
-            <table className="w-full text-left border-collapse">
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[820px] text-left border-collapse">
               <thead className="bg-white/55 border-b border-slate-200/60 text-xs text-slate-500">
                 <tr>
                   <th className="py-3.5 px-4 font-semibold whitespace-nowrap">Waktu</th>

@@ -20,7 +20,6 @@ function resolvePort(): number {
   }
   if (!isProduction) {
     const envPort = Number(process.env.PORT);
-    // Avoid colliding with the container's external nginx proxy on 8080 during dev
     if (Number.isFinite(envPort) && envPort > 0 && envPort !== 8080) {
       return envPort;
     }
@@ -40,6 +39,30 @@ function resolveHost(): string {
 const PORT = resolvePort();
 const HOST = resolveHost();
 
+const ALLOWED_GAS_HOSTS = new Set([
+  'script.google.com',
+  'script.googleusercontent.com',
+]);
+
+function validateAppsScriptUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; error: string } {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'URL Google Apps Script wajib menggunakan protokol HTTPS.' };
+    }
+    if (!ALLOWED_GAS_HOSTS.has(parsed.hostname)) {
+      return {
+        ok: false,
+        error:
+          'Host URL tidak diizinkan. Hanya URL resmi Google Apps Script (https://script.google.com/macros/s/.../exec) yang diterima.',
+      };
+    }
+    return { ok: true, url: parsed };
+  } catch {
+    return { ok: false, error: 'Format URL Google Apps Script tidak valid.' };
+  }
+}
+
 interface CompactDoc {
   id: string;
   docNumber: string;
@@ -49,18 +72,132 @@ interface CompactDoc {
   description: string;
   tags?: string[];
   status?: string;
+  spoSummary?: string;
 }
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '6mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
+  const FORBIDDEN_PII_KEYS = new Set([
+    'password',
+    'passwordHash',
+    'passwordSalt',
+    'no_rm',
+    'nomor_rm',
+    'nik',
+    'ktp',
+    'nama_pasien',
+    'patientName',
+    'patientId',
+    'diagnosa',
+    'diagnosis',
+    'rekam_medis',
+  ]);
+
+  const scrubSensitiveFields = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map((item) => scrubSensitiveFields(item));
+    if (value && typeof value === 'object') {
+      const clean: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        if (FORBIDDEN_PII_KEYS.has(key)) continue;
+        clean[key] = scrubSensitiveFields(val);
+      }
+      return clean;
+    }
+    return value;
+  };
+
+  app.post('/api/gas-sync', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const actorRole = typeof req.body?.actorRole === 'string' ? req.body.actorRole.trim() : '';
+    if (actorRole !== 'admin_qr') {
+      return res.status(403).json({
+        ok: false,
+        errorCode: 'FORBIDDEN_ROLE',
+        error: 'Akses ditolak. Sinkronisasi database Google Sheets hanya diizinkan untuk peran Admin QR.',
+      });
+    }
+
+    const requestedUrl =
+      typeof req.body?.webAppUrl === 'string' && req.body.webAppUrl.trim()
+        ? req.body.webAppUrl.trim()
+        : (process.env.GAS_WEB_APP_URL ?? '').trim();
+
+    const action = req.body?.action;
+    if (action !== 'test' && action !== 'push' && action !== 'pull') {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_ACTION',
+        error: 'Parameter aksi sinkronisasi tidak valid.',
+      });
+    }
+
+    if (!requestedUrl) {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'MISSING_URL',
+        error: 'Web App URL Google Apps Script belum diisi.',
+      });
+    }
+
+    const validated = validateAppsScriptUrl(requestedUrl);
+    if (!validated.ok) {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_URL',
+        error: validated.error,
+      });
+    }
+
+    try {
+      const serverSecret = (process.env.GAS_SYNC_SECRET ?? '').trim();
+      const bodyPayload = {
+        action,
+        actorName: typeof req.body?.actorName === 'string' ? req.body.actorName.slice(0, 120) : 'Admin QR',
+        actorRole: 'admin_qr',
+        actorUnit: typeof req.body?.actorUnit === 'string' ? req.body.actorUnit.slice(0, 60) : 'QR',
+        secret: serverSecret || undefined,
+        data: action === 'push' ? scrubSensitiveFields(req.body?.data ?? {}) : undefined,
+      };
+
+      const upstream = await fetch(validated.url.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+        redirect: 'follow',
+      });
+
+      const text = await upstream.text();
+      try {
+        const parsed = JSON.parse(text);
+        return res.status(upstream.ok ? 200 : 502).json(parsed);
+      } catch {
+        return res.status(502).json({
+          ok: false,
+          errorCode: 'UPSTREAM_NON_JSON',
+          error:
+            'Respon Google Apps Script bukan JSON valid. Pastikan Web App sudah di-deploy dengan akses "Anyone" dan kode Code.gs terbaru.',
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungi Google Apps Script.';
+      return res.status(502).json({
+        ok: false,
+        errorCode: 'UPSTREAM_NETWORK_ERROR',
+        error: msg,
+      });
+    }
+  });
+
   app.post('/api/smart-search', async (req, res) => {
-    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 400) : '';
     const documents = Array.isArray(req.body?.documents)
       ? (req.body.documents as CompactDoc[])
       : [];
@@ -95,6 +232,7 @@ async function createServer() {
         unit: d.unit,
         description: d.description,
         tags: d.tags ?? [],
+        spoSummary: typeof d.spoSummary === 'string' ? d.spoSummary.slice(0, 600) : undefined,
       }));
       const validIds = new Set(docCatalog.map((d) => d.id));
 
@@ -105,7 +243,7 @@ async function createServer() {
         JSON.stringify(docCatalog),
         '',
         'Tugas:',
-        '1. Pilih maksimal 5 dokumen (SPO, Kebijakan, Panduan, Pedoman, atau SK) yang paling relevan untuk menangani insiden tersebut.',
+        '1. Pilih maksimal 5 dokumen (SPO, Kebijakan, Panduan, Pedoman, SK, Program Kerja, atau Laporan Evaluasi) yang paling relevan untuk menangani insiden tersebut.',
         '2. Urutkan dari yang paling prioritas.',
         '3. Berikan ringkasan tindakan cepat darurat/lapangan dalam 3-5 langkah konkret berbahasa Indonesia profesional rumah sakit.',
         '4. Untuk setiap dokumen terpilih, jelaskan alasan relevansinya secara singkat (1 kalimat).',
@@ -210,7 +348,7 @@ async function createServer() {
   }
 
   const httpServer = app.listen(PORT, HOST, () => {
-    console.log(`MedDoc QR server listening on http://${HOST}:${PORT}`);
+    console.log(`QR Portal MHKN server listening on http://${HOST}:${PORT}`);
   });
 
   const shutdown = () => {
@@ -228,6 +366,6 @@ async function createServer() {
 }
 
 createServer().catch((err) => {
-  console.error('Failed to start MedDoc QR server:', err);
+  console.error('Failed to start QR Portal MHKN server:', err);
   process.exit(1);
 });

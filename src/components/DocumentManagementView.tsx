@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
 import type { DocumentSubTab } from '../types/qr';
-import { analyzeDocumentHealth } from '../utils/documentLogic';
+import { analyzeDocumentHealth, canCreateRegulation } from '../utils/documentLogic';
 import { PageHeroBanner } from './PageHeroBanner';
 import { DocumentFilesTab } from './documents/DocumentFilesTab';
 import { SmartSearchTab } from './documents/SmartSearchTab';
@@ -19,13 +19,21 @@ import { ApprovalQueueTab } from './documents/ApprovalQueueTab';
 import { DocumentAnalyticsTab } from './documents/DocumentAnalyticsTab';
 
 export const DocumentManagementView: React.FC = () => {
-  const { docSubTab, setDocSubTab, documents } = useAppStore();
+  const { docSubTab, setDocSubTab, visibleDocuments, currentUser } = useAppStore();
 
-  const pendingCount = documents.filter(
-    (d) => d.stage === 'review' || d.stage === 'approval' || d.stage === 'release'
+  const canCreate = canCreateRegulation(currentUser);
+
+  const pendingCount = visibleDocuments.filter(
+    (d) =>
+      d.stage === 'approver_review' ||
+      d.stage === 'qr_review' ||
+      d.stage === 'ready_to_print' ||
+      d.stage === 'pending_verification' ||
+      (d.stage === 'draft' &&
+        (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr'))
   ).length;
 
-  const activeDocsCount = documents.filter(
+  const activeDocsCount = visibleDocuments.filter(
     (d) => analyzeDocumentHealth(d).status === 'berlaku'
   ).length;
 
@@ -38,36 +46,36 @@ export const DocumentManagementView: React.FC = () => {
     { id: 'files', label: 'Files (Per Unit)', icon: FolderOpen },
     { id: 'smart-search', label: 'Smart Document Search', icon: Sparkles },
     { id: 'input', label: 'Input Dokumen', icon: FilePlus2 },
-    { id: 'approvals', label: 'Waiting for Approval', icon: CheckSquare, count: pendingCount },
+    { id: 'approvals', label: 'Alur Persetujuan', icon: CheckSquare, count: pendingCount },
     { id: 'analytics', label: 'Analitik & Tren', icon: BarChart3 },
   ];
 
   return (
     <div className="space-y-5">
-      {/* Bright Frosted Glass Mayapada Hero Banner */}
       <PageHeroBanner
         eyebrow="Sistem Pengendalian Dokumen · Mayapada Hospital Kuningan (MHKN)"
         icon={<FileStack className="w-3.5 h-3.5 text-sky-100" />}
         title="Document Management"
-        subtitle="Direktori dokumen terkendali per unit, pratinjau PDF in-browser, ekspor Excel (.xlsx), QR verifikasi resmi, pencarian insiden pintar, serta analitik 12 bulan."
+        subtitle="Direktori dokumen terkendali per unit, penyusunan SPO langsung (Word + PDF), alur persetujuan 6 tahap berbasis tanda tangan manual, pratinjau PDF in-browser, serta analitik 12 bulan."
         pills={[
-          { label: 'Total Dokumen', value: documents.length },
+          { label: 'Dokumen Terlihat', value: visibleDocuments.length },
           { label: 'Berlaku Aktif', value: activeDocsCount },
-          { label: 'Antrean Approval', value: pendingCount },
+          { label: 'Dalam Alur', value: pendingCount },
         ]}
         actions={
-          <button
-            type="button"
-            onClick={() => setDocSubTab('input')}
-            className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-white/95 hover:bg-white px-5 py-2.5 text-xs sm:text-sm font-bold text-[#0065A4] shadow-lg shadow-[#004E82]/20 hover:-translate-y-0.5 transition-all whitespace-nowrap shrink-0"
-          >
-            <FilePlus2 className="w-4 h-4 text-[#00A63E]" />
-            <span>+ Tambah Dokumen</span>
-          </button>
+          canCreate ? (
+            <button
+              type="button"
+              onClick={() => setDocSubTab('input')}
+              className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-white/95 hover:bg-white px-5 py-2.5 text-xs sm:text-sm font-bold text-[#0065A4] shadow-lg shadow-[#004E82]/20 hover:-translate-y-0.5 transition-all whitespace-nowrap shrink-0"
+            >
+              <FilePlus2 className="w-4 h-4 text-[#00A63E]" />
+              <span>+ Tambah Dokumen</span>
+            </button>
+          ) : undefined
         }
       />
 
-      {/* Apple iOS Segmented Control Sub-Tab Bar */}
       <div
         role="tablist"
         aria-label="Sub-menu Document Management"
@@ -109,7 +117,6 @@ export const DocumentManagementView: React.FC = () => {
         })}
       </div>
 
-      {/* Animated Tab Content Transition */}
       <motion.div
         key={docSubTab}
         initial={{ opacity: 0, y: 12 }}

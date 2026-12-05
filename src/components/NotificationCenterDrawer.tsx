@@ -28,7 +28,8 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
 }) => {
   const {
     currentUser,
-    documents,
+    visibleDocuments: documents,
+    workflowNotifications,
     dismissedNotificationIds,
     readNotificationIds,
     dismissNotification,
@@ -55,7 +56,10 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  const allNotifications = useMemo(() => buildPortalNotifications(documents), [documents]);
+  const allNotifications = useMemo(
+    () => buildPortalNotifications(documents, new Date(), workflowNotifications),
+    [documents, workflowNotifications]
+  );
 
   const activeNotifications = useMemo(() => {
     const dismissedSet = new Set(dismissedNotificationIds);
@@ -63,6 +67,11 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
   }, [allNotifications, dismissedNotificationIds]);
 
   const readSet = useMemo(() => new Set(readNotificationIds), [readNotificationIds]);
+
+  const workflowCount = useMemo(
+    () => activeNotifications.filter((n) => n.category === 'workflow').length,
+    [activeNotifications]
+  );
 
   const expiryCount = useMemo(
     () => activeNotifications.filter((n) => n.category === 'expiry').length,
@@ -138,11 +147,12 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
 
         {/* Filter Segmented Bar + Bulk Actions */}
         <div className="px-5 py-3 border-b border-white/80 bg-white/40 space-y-2.5">
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-white/65 border border-white/90">
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-white/65 border border-white/90">
             {[
               { id: 'all' as DrawerFilter, label: 'Semua', count: activeNotifications.length },
-              { id: 'expiry' as DrawerFilter, label: 'Kedaluwarsa', count: expiryCount },
+              { id: 'workflow' as DrawerFilter, label: 'Alur Kerja', count: workflowCount },
               { id: 'approval' as DrawerFilter, label: 'Approval', count: approvalCount },
+              { id: 'expiry' as DrawerFilter, label: 'Expired', count: expiryCount },
             ].map((tab) => {
               const isActive = filter === tab.id;
               return (

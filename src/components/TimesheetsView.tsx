@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive,
   CheckCircle2,
@@ -42,6 +43,18 @@ export const TimesheetsView: React.FC = () => {
   const [evalModalDoc, setEvalModalDoc] = useState<HospitalDocument | null>(null);
   const [evalDecision, setEvalDecision] = useState<'revision' | 'obsolete' | 'keep'>('revision');
   const [evalReason, setEvalReason] = useState('');
+
+  useEffect(() => {
+    if (!reminderModalDoc && !evalModalDoc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setReminderModalDoc(null);
+        setEvalModalDoc(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [reminderModalDoc, evalModalDoc]);
 
   if (currentUser?.role !== 'admin_qr') {
     return (
@@ -238,7 +251,7 @@ export const TimesheetsView: React.FC = () => {
       {/* Monitoring Schedule Table */}
       <div className="glass-panel overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
+          <table className="w-full min-w-[740px] text-left border-collapse">
             <thead className="bg-white/60 border-b border-slate-200/70 text-xs text-slate-500">
               <tr>
                 <th className="py-3 px-4 font-semibold">Dokumen &amp; Unit</th>
@@ -382,15 +395,20 @@ export const TimesheetsView: React.FC = () => {
       </section>
 
       {/* Email Reminder Preview Modal */}
-      {reminderModalDoc && (
-        <motion.div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reminder-modal-title"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-md flex items-center justify-center p-4"
-        >
+      {reminderModalDoc &&
+        typeof window !== 'undefined' &&
+        createPortal(
+          <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reminder-modal-title"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setReminderModalDoc(null);
+            }}
+            className="fixed inset-0 z-[60] bg-[#003254]/30 backdrop-blur-md flex items-center justify-center p-4"
+          >
           <motion.form
             onSubmit={handleConfirmSendReminder}
             initial={{ opacity: 0, scale: 0.94, y: 12 }}
@@ -483,19 +501,25 @@ export const TimesheetsView: React.FC = () => {
               </button>
             </div>
           </motion.form>
-        </motion.div>
-      )}
+        </motion.div>,
+          window.document.body
+        )}
 
       {/* Stage 6: Periodic Evaluation Gateway Modal */}
-      {evalModalDoc && (
-        <motion.div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="eval-modal-title"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-md flex items-center justify-center p-4"
-        >
+      {evalModalDoc &&
+        typeof window !== 'undefined' &&
+        createPortal(
+          <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="eval-modal-title"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setEvalModalDoc(null);
+            }}
+            className="fixed inset-0 z-[60] bg-[#003254]/30 backdrop-blur-md flex items-center justify-center p-4"
+          >
           <motion.form
             onSubmit={handleConfirmEvaluation}
             initial={{ opacity: 0, scale: 0.94, y: 12 }}
@@ -622,8 +646,9 @@ export const TimesheetsView: React.FC = () => {
               </button>
             </div>
           </motion.form>
-        </motion.div>
-      )}
+        </motion.div>,
+          window.document.body
+        )}
     </div>
   );
 };

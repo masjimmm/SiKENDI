@@ -8,6 +8,7 @@ import { ProjectView } from './components/ProjectView';
 import { AccountsView } from './components/AccountsView';
 import { TimesheetsView } from './components/TimesheetsView';
 import { AuditLogView } from './components/AuditLogView';
+import { DatabaseSyncView } from './components/DatabaseSyncView';
 import { ToastContainer } from './components/ToastContainer';
 
 const PortalRouter: React.FC = () => {
@@ -30,6 +31,7 @@ const PortalRouter: React.FC = () => {
       {activeModule === 'accounts' && <AccountsView />}
       {activeModule === 'timesheets' && <TimesheetsView />}
       {activeModule === 'audit_log' && <AuditLogView />}
+      {activeModule === 'sync_db' && <DatabaseSyncView />}
       <ToastContainer />
     </LayoutShell>
   );

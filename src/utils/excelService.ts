@@ -3,17 +3,30 @@ import {
   DocumentAuditEntry,
   HospitalDocument,
   LifecycleStage,
+  ManualSignatureRecord,
 } from '../types/qr';
 import { analyzeDocumentHealth } from './documentLogic';
 
 const STAGE_LABELS: Record<LifecycleStage, string> = {
-  draft: '1. Document Creation (Draft)',
-  review: '2. Review Process (Tinjauan QR)',
-  approval: '3. Approval Process (Waiting for Approval)',
-  release: '4. Document Release (Distribusi & Sosialisasi)',
-  evaluation: '5. Periodic Evaluation (Aktif & Terpantau)',
-  archived: '6. Obsolete / Archived (Arsip Usang)',
+  draft: 'Tahap 1 · Penyusunan / Revisi KANIT',
+  approver_review: 'Tahap 2 · Menunggu Persetujuan KADEPT/KADIV',
+  qr_review: 'Tahap 3 · Review Departemen QR',
+  ready_to_print: 'Tahap 4 · Disetujui QR – Siap Dicetak',
+  pending_verification: 'Tahap 5 · Menunggu Verifikasi Dokumen Bertanda Tangan',
+  evaluation: 'Tahap 6 · Rilis & Berlaku Aktif',
+  archived: 'Arsip Obsolete / Usang',
 };
+
+function formatManualSignatureCell(rec?: ManualSignatureRecord): string {
+  if (!rec) return 'Belum Diproses';
+  if (rec.status === 'sudah_ditandatangani') {
+    return `Sudah Ditandatangani (${rec.signerName || rec.roleLabel})`;
+  }
+  if (rec.status === 'menunggu_ttd') {
+    return `Menunggu Tanda Tangan (${rec.signerName || rec.roleLabel})`;
+  }
+  return 'Belum Diproses';
+}
 
 function formatDateID(isoDate?: string): string {
   if (!isoDate) return '-';
@@ -44,11 +57,14 @@ export interface DocumentExportRow {
   'Tanggal Berakhir': string;
   'Review Terakhir': string;
   'Pembuat / PIC': string;
-  'TTD Kanit/Kadept': string;
-  'TTD Barcode Direktur': string;
+  'TTD Manual KANIT': string;
+  'TTD Manual KADEPT/KADIV': string;
+  'TTD Manual DIREKTUR': string;
+  'Berkas Word (.docx)': string;
+  'Berkas PDF (.pdf)': string;
   'Distribusi Control Copy': string;
   'Kode Stempel CC': string;
-  'Status Sosialisasi (UMAND)': string;
+  'Status Sosialisasi (Portal UMAN)': string;
   'Unit CC': string;
   'Total Pengunjung': number;
   'Total Unduhan': number;
@@ -101,15 +117,14 @@ export function buildDocumentsExcelWorkbook(
       'Tanggal Berakhir': formatDateID(doc.expiryDate),
       'Review Terakhir': formatDateID(doc.lastReviewedAt),
       'Pembuat / PIC': doc.createdBy,
-      'TTD Kanit/Kadept': doc.kanitSigned ? `Sudah (${doc.kanitSignedBy || 'Disetujui'})` : 'Belum',
-      'TTD Barcode Direktur': doc.requiresDirectorQr
-        ? doc.directorQrSigned
-          ? `Terverifikasi (${doc.directorSignedBy || 'Direktur'})`
-          : 'Menunggu'
-        : 'Tidak Diwajibkan',
+      'TTD Manual KANIT': formatManualSignatureCell(doc.manualSignatures?.kanit),
+      'TTD Manual KADEPT/KADIV': formatManualSignatureCell(doc.manualSignatures?.kadeptKadiv),
+      'TTD Manual DIREKTUR': formatManualSignatureCell(doc.manualSignatures?.direktur),
+      'Berkas Word (.docx)': doc.finalWordFileName || doc.wordFileName || '-',
+      'Berkas PDF (.pdf)': doc.signedPdfFileName || doc.pdfFileName || doc.fileName || '-',
       'Distribusi Control Copy': doc.distributed ? 'Terdistribusi' : 'Belum',
       'Kode Stempel CC': doc.controlCopyStampCode || '-',
-      'Status Sosialisasi (UMAND)': doc.socialized ? 'Sudah Sosialisasi' : 'Belum',
+      'Status Sosialisasi (Portal UMAN)': doc.socialized ? 'Sudah Sosialisasi' : 'Belum',
       'Unit CC': doc.ccUnits.length > 0 ? doc.ccUnits.join(', ') : '-',
       'Total Pengunjung': doc.visitorsCount,
       'Total Unduhan': downloadCount,
@@ -185,11 +200,14 @@ export function buildDocumentsExcelWorkbook(
     { wch: 15 },
     { wch: 15 },
     { wch: 24 },
-    { wch: 26 },
-    { wch: 26 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
     { wch: 18 },
     { wch: 20 },
-    { wch: 20 },
+    { wch: 22 },
     { wch: 26 },
     { wch: 14 },
     { wch: 14 },

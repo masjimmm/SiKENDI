@@ -7,8 +7,10 @@ import {
   BookOpen,
   CalendarClock,
   CheckCircle2,
+  ClipboardList,
   Clock,
   Compass,
+  FileBarChart2,
   FileDown,
   FilePlus2,
   FileSpreadsheet,
@@ -30,7 +32,7 @@ import {
 } from 'recharts';
 import { useAppStore } from '../context/AppStore';
 import { DOCUMENT_CATEGORIES, HOSPITAL_UNITS, type DocumentCategory } from '../types/qr';
-import { analyzeDocumentHealth, canAccessModule } from '../utils/documentLogic';
+import { analyzeDocumentHealth, canAccessModule, canCreateRegulation } from '../utils/documentLogic';
 import {
   buildMonthlyReportJson,
   exportMonthlyReportFromJsonPdf,
@@ -46,11 +48,13 @@ const CATEGORY_ICON_STYLE: Record<
   Pedoman: { gradient: 'from-amber-400 to-orange-500', icon: BookOpen },
   Panduan: { gradient: 'from-[#00A63E] to-[#16A34A]', icon: Compass },
   SK: { gradient: 'from-rose-500 to-pink-600', icon: ScrollText },
+  'Program Kerja': { gradient: 'from-cyan-500 to-sky-600', icon: ClipboardList },
+  'Laporan Evaluasi': { gradient: 'from-violet-500 to-indigo-600', icon: FileBarChart2 },
 };
 
 export const DashboardView: React.FC = () => {
   const {
-    documents,
+    visibleDocuments: documents,
     umands,
     auditLogs,
     currentUser,
@@ -80,7 +84,11 @@ export const DashboardView: React.FC = () => {
       (a) => a.doc.stage === 'evaluation' && a.health.annualReviewDue
     );
     const waitingApproval = documents.filter(
-      (d) => d.stage === 'review' || d.stage === 'approval' || d.stage === 'release'
+      (d) =>
+        d.stage === 'approver_review' ||
+        d.stage === 'qr_review' ||
+        d.stage === 'ready_to_print' ||
+        d.stage === 'pending_verification'
     );
 
     const SHORT_UNIT_LABELS: Record<string, string> = {
@@ -136,6 +144,7 @@ export const DashboardView: React.FC = () => {
   }, [documents]);
 
   const canOpenTimesheets = currentUser ? canAccessModule(currentUser, 'timesheets') : false;
+  const canCreateDoc = currentUser ? canCreateRegulation(currentUser) : false;
 
   const handleDownloadMonthlyReport = () => {
     try {
@@ -168,11 +177,11 @@ export const DashboardView: React.FC = () => {
         eyebrow="QR Portal — Mayapada Hospital Kuningan (MHKN) · Experience Better Care"
         icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-200" />}
         title="Dashboard Mutu & Pengendalian Dokumen"
-        subtitle="Pantau kepatuhan dokumen terkendali, antrean persetujuan Direktur/Kanit, serta peringatan dini masa berlaku secara real-time."
+        subtitle="Pantau kepatuhan dokumen terkendali, alur persetujuan 6 tahap &amp; verifikasi 3 tanda tangan manual, serta peringatan dini masa berlaku secara real-time."
         pills={[
           { label: 'Total Dokumen', value: documents.length },
           { label: 'Kepatuhan Aktif', value: `${stats.compliancePct}%` },
-          { label: 'UMAND', value: umands.length },
+          { label: 'Portal UMAN', value: umands.length },
         ]}
         actions={
           <>
@@ -192,14 +201,16 @@ export const DashboardView: React.FC = () => {
               <Search className="w-4 h-4 text-sky-100" />
               <span>Cari Insiden</span>
             </button>
-            <button
-              type="button"
-              onClick={() => jumpToDocuments('input')}
-              className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-white/95 hover:bg-white px-5 py-2 text-xs sm:text-sm font-bold text-[#0065A4] shadow-lg shadow-[#004E82]/20 hover:-translate-y-0.5 transition-all whitespace-nowrap shrink-0"
-            >
-              <FilePlus2 className="w-4 h-4 text-[#00A63E]" />
-              <span>+ Tambah Dokumen</span>
-            </button>
+            {canCreateDoc && (
+              <button
+                type="button"
+                onClick={() => jumpToDocuments('input')}
+                className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-white/95 hover:bg-white px-5 py-2 text-xs sm:text-sm font-bold text-[#0065A4] shadow-lg shadow-[#004E82]/20 hover:-translate-y-0.5 transition-all whitespace-nowrap shrink-0"
+              >
+                <FilePlus2 className="w-4 h-4 text-[#00A63E]" />
+                <span>+ Tambah Dokumen</span>
+              </button>
+            )}
           </>
         }
       />
@@ -338,7 +349,7 @@ export const DashboardView: React.FC = () => {
 
       {/* iOS Liquid Glass Category KPI Grid */}
       <section aria-label="Jumlah Dokumen per Kategori">
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
           {stats.categoryCounts.map((item, idx) => {
             const visual = CATEGORY_ICON_STYLE[item.category];
             const CatIcon = visual.icon;
@@ -388,7 +399,7 @@ export const DashboardView: React.FC = () => {
             className="ios-glass group text-left px-4 py-4 hover:-translate-y-1 hover:bg-white/80 hover:shadow-[0_12px_30px_rgba(0,166,62,0.14)] transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00A63E]"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-600">UMAND</span>
+              <span className="text-xs font-semibold text-slate-600">Portal UMAN</span>
               <span className="w-9 h-9 rounded-[14px] bg-gradient-to-br from-[#0065A4] to-[#00A63E] text-white flex items-center justify-center shadow-md shrink-0 group-hover:scale-105 transition-transform">
                 <FolderKanban className="w-4 h-4" />
               </span>
@@ -397,7 +408,7 @@ export const DashboardView: React.FC = () => {
               {umands.length}
             </span>
             <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#00A63E] font-semibold group-hover:translate-x-0.5 transition-transform">
-              Portal UMAND →
+              Buka Portal UMAN →
             </span>
           </motion.button>
         </div>

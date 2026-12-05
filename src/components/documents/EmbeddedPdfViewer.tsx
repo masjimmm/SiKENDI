@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Download,
   Loader2,
+  Stamp,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -11,7 +12,9 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { useAppStore } from '../../context/AppStore';
 import type { HospitalDocument } from '../../types/qr';
+import { base64ToUint8Array } from '../../utils/ccStampService';
 import { buildDocumentPreviewPdfBytes } from '../../utils/pdfService';
+import { generateSpoPdfDataUri } from '../../utils/spoGenerator';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -24,7 +27,13 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
   document: doc,
   heightClassName = 'h-[58vh]',
 }) => {
-  const { umands, recordDocumentAccess, addToast } = useAppStore();
+  const {
+    umands,
+    recordDocumentAccess,
+    resolveDocBinary,
+    downloadUncontrolledCopyPdf,
+    addToast,
+  } = useAppStore();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -37,6 +46,7 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
   const [pageNumber, setPageNumber] = useState(1);
   const [numPages, setNumPages] = useState(1);
   const [scale, setScale] = useState(1.05);
+  const [downloadingUc, setDownloadingUc] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -50,7 +60,26 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
         const linkedUmand = doc.linkedUmandId
           ? umands.find((u) => u.id === doc.linkedUmandId)
           : undefined;
-        const bytes = buildDocumentPreviewPdfBytes(doc, linkedUmand);
+
+        const storedBase64 =
+          doc.postCcPdfBase64 ||
+          (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_pdf') : null) ||
+          doc.signedPdfBase64 ||
+          (await resolveDocBinary(doc.id, 'signed_pdf')) ||
+          doc.pdfFileBase64 ||
+          doc.uploadedPdfBase64 ||
+          (await resolveDocBinary(doc.id, 'draft_pdf'));
+
+        let bytes: Uint8Array;
+        if (storedBase64) {
+          bytes = base64ToUint8Array(storedBase64);
+        } else if (doc.spoData) {
+          const spoDataUri = await generateSpoPdfDataUri(doc.spoData);
+          bytes = base64ToUint8Array(spoDataUri);
+        } else {
+          bytes = buildDocumentPreviewPdfBytes(doc, linkedUmand);
+        }
+        if (cancelled) return;
         pdfBytesRef.current = bytes;
 
         if (loadingTaskRef.current) {
@@ -102,7 +131,19 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
         loadingTaskRef.current = null;
       }
     };
-  }, [doc.id, doc.uploadedPdfBase64, doc.version]);
+  }, [
+    doc.id,
+    doc.docNumber,
+    doc.ccCompleted,
+    doc.postCcPdfBase64,
+    doc.signedPdfBase64,
+    doc.pdfFileBase64,
+    doc.uploadedPdfBase64,
+    doc.spoData,
+    doc.stage,
+    doc.version,
+    resolveDocBinary,
+  ]);
 
   useEffect(() => {
     if (loading || errorMsg || !pdfDocRef.current || !canvasRef.current) return;
@@ -186,6 +227,15 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
     });
   };
 
+  const handleDownloadUc = async () => {
+    setDownloadingUc(true);
+    try {
+      await downloadUncontrolledCopyPdf(doc.id);
+    } finally {
+      setDownloadingUc(false);
+    }
+  };
+
   return (
     <div className="rounded-xl border border-slate-200 overflow-hidden bg-white flex flex-col">
       {/* Toolbar */}
@@ -218,7 +268,7 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={scale <= 0.7 || loading}
@@ -241,12 +291,26 @@ export const EmbeddedPdfViewer: React.FC<EmbeddedPdfViewerProps> = ({
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
 
-          <span className="h-4 w-px bg-slate-300 mx-1" aria-hidden="true" />
+          <span className="h-4 w-px bg-slate-300 mx-1 hidden sm:inline" aria-hidden="true" />
+
+          <button
+            type="button"
+            disabled={downloadingUc || loading}
+            onClick={() => void handleDownloadUc()}
+            className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
+          >
+            {downloadingUc ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
+            )}
+            <span>Uncontrolled Copy</span>
+          </button>
 
           <button
             type="button"
             onClick={handleDownloadPdf}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#0F766E] to-[#0D9488] px-3 py-1.5 text-xs font-semibold text-white hover:from-[#115E59] hover:to-[#0F766E] transition-all whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-3.5 py-1.5 text-xs font-semibold text-white hover:opacity-95 shadow-sm transition-all whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Unduh PDF</span>

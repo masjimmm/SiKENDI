@@ -1,28 +1,48 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
 import {
   CheckCircle2,
+  Clock,
   Download,
   ExternalLink,
   Eye,
   FileSearch,
   FileText,
   History,
+  Loader2,
+  MessageSquare,
   Pencil,
+  Plus,
   Save,
   ShieldCheck,
+  Stamp,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
-import { useAppStore } from '../../context/AppStore';
-import type { HospitalDocument, LifecycleStage } from '../../types/qr';
+import { useAppStore, type DocBinarySlot } from '../../context/AppStore';
+import type {
+  HospitalDocument,
+  LifecycleStage,
+  ManualSignatureStatus,
+  SpoRevisionRow,
+} from '../../types/qr';
 import {
   analyzeDocumentHealth,
   canEditUnit,
   canViewControlCopyAnalytics,
   generateTemplateDocumentHtml,
+  getReleaseMilestones,
+  MANUAL_SIGNATURE_STATUS_LABELS,
 } from '../../utils/documentLogic';
-import { QrCodeSvg } from '../QrCodeSvg';
+import {
+  generateSpoDocxBlob,
+  generateSpoPdfDataUri,
+  sanitizeFileSlug,
+  triggerBlobDownload,
+  triggerFileDownloadFromDataUrl,
+} from '../../utils/spoGenerator';
 import { ControlledDocumentQrCard } from '../ControlledDocumentQrCard';
 import { EmbeddedPdfViewer } from './EmbeddedPdfViewer';
 
@@ -33,44 +53,94 @@ interface DocumentDetailModalProps {
 }
 
 const LIFECYCLE_STEPS: Array<{ key: LifecycleStage; label: string }> = [
-  { key: 'draft', label: '1. Creation' },
-  { key: 'review', label: '2. Review QR' },
-  { key: 'approval', label: '3. Approval' },
-  { key: 'release', label: '4. Release' },
-  { key: 'evaluation', label: '5. Evaluasi' },
-  { key: 'archived', label: '6. Gateway' },
+  { key: 'draft', label: '1. KANIT' },
+  { key: 'approver_review', label: '2. KADEPT/KADIV' },
+  { key: 'qr_review', label: '3. Review QR' },
+  { key: 'ready_to_print', label: '4. Siap Dicetak' },
+  { key: 'pending_verification', label: '5. Verifikasi TTD' },
+  { key: 'evaluation', label: '6. Rilis Aktif' },
 ];
 
 function getStageIndex(stage: LifecycleStage): number {
-  return LIFECYCLE_STEPS.findIndex((s) => s.key === stage);
+  if (stage === 'archived') return 5;
+  const idx = LIFECYCLE_STEPS.findIndex((s) => s.key === stage);
+  return idx >= 0 ? idx : 0;
 }
+
+const SIG_BADGE_CLASS: Record<ManualSignatureStatus, string> = {
+  belum_diproses: 'bg-slate-100 text-slate-600 border-slate-200',
+  menunggu_ttd: 'bg-amber-50 text-amber-800 border-amber-200',
+  sudah_ditandatangani: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+};
 
 export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   document: doc,
   initialTab = 'detail',
   onClose,
 }) => {
-  const { currentUser, umands, recordDocumentAccess, updateDocument, addToast } = useAppStore();
+  const {
+    currentUser,
+    umands,
+    recordDocumentAccess,
+    updateDocument,
+    updateOfficialSpoMeta,
+    downloadUncontrolledCopyPdf,
+    resolveDocBinary,
+    addToast,
+  } = useAppStore();
   const [activeTab, setActiveTab] = useState<'detail' | 'preview' | 'control-copy' | 'history'>(
     initialTab
   );
 
-  // Inline Metadata Edit State
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
   const [editExpiry, setEditExpiry] = useState('');
 
+  // Revisi 2 & 3: Admin QR Official Numbering, Revision Number & Revision History editor
+  const [editingQrMeta, setEditingQrMeta] = useState(false);
+  const [qrDocNumber, setQrDocNumber] = useState('');
+  const [qrRevisionNumber, setQrRevisionNumber] = useState('00');
+  const [qrRevisionRows, setQrRevisionRows] = useState<SpoRevisionRow[]>([]);
+  const [savingQrMeta, setSavingQrMeta] = useState(false);
+  const [downloadingUc, setDownloadingUc] = useState(false);
+
   useEffect(() => {
     if (doc) {
       setActiveTab(initialTab);
       setEditing(false);
+      setEditingQrMeta(false);
       setEditTitle(doc.title);
       setEditDesc(doc.description);
       setEditExpiry(doc.expiryDate);
+      setQrDocNumber(doc.docNumber);
+      setQrRevisionNumber(doc.spoData?.revisionNumber ?? '00');
+      setQrRevisionRows(
+        doc.spoData?.revisionHistory?.length
+          ? doc.spoData.revisionHistory.map((r) => ({ ...r }))
+          : [
+              {
+                id: `rev-${Date.now()}`,
+                docNumber: doc.docNumber,
+                revisionNumber: doc.spoData?.revisionNumber ?? '00',
+                changeSummary: 'Dokumen Baru',
+              },
+            ]
+      );
     }
   }, [doc?.id, initialTab]);
 
+  // Escape key closes modal
+  useEffect(() => {
+    if (!doc) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [doc, onClose]);
+
+  const isAdminQr = currentUser?.role === 'admin_qr';
   const canSeeControlCopy = currentUser ? canViewControlCopyAnalytics(currentUser) : false;
   const canEditThisDoc = currentUser && doc ? canEditUnit(currentUser, doc.unit) : false;
 
@@ -89,13 +159,14 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
     };
   }, [doc]);
 
-  if (!doc) return null;
+  if (!doc || typeof window === 'undefined') return null;
 
   const health = analyzeDocumentHealth(doc);
   const currentIdx = getStageIndex(doc.stage);
-  const linkedUmand = doc.linkedUmandId
-    ? umands.find((u) => u.id === doc.linkedUmandId)
-    : undefined;
+  const linkedUmand = umands.find(
+    (u) => (u.id === doc.linkedUmandId || u.relatedDocId === doc.id) && !u.cancelledAt
+  );
+  const milestones = getReleaseMilestones(doc, linkedUmand);
 
   const handleOpenPreviewTab = () => {
     if (activeTab !== 'preview') {
@@ -115,24 +186,131 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
     setEditing(false);
   };
 
-  const handleDownloadDocument = () => {
+  const handleDownloadSlot = async (
+    slot: DocBinarySlot,
+    inlineVal: string | undefined,
+    fileName: string,
+    mime: string
+  ) => {
     recordDocumentAccess(doc.id, 'download');
-    const html = generateTemplateDocumentHtml(doc.category, doc.docNumber, doc.title, doc.unit);
-    const blob = new Blob([html], { type: 'application/msword;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = window.document.createElement('a');
-    link.href = url;
-    link.download = `${doc.docNumber.replace(/\//g, '_')}_${doc.version}.doc`;
-    window.document.body.appendChild(link);
-    link.click();
-    window.document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    const resolved = inlineVal || (await resolveDocBinary(doc.id, slot));
+    if (resolved) {
+      const dataUrl = resolved.startsWith('data:') ? resolved : `data:${mime};base64,${resolved}`;
+      triggerFileDownloadFromDataUrl(dataUrl, fileName);
+      addToast({
+        type: 'success',
+        title: 'Berkas Diunduh',
+        description: `${fileName} dicatat pada Document Audit Log.`,
+      });
+      return;
+    }
+    addToast({
+      type: 'warning',
+      title: 'Berkas Belum Tersedia',
+      description: `Salinan lokal ${fileName} belum tersedia pada penyimpanan browser.`,
+    });
+  };
+
+  const handleDownloadWord = async () => {
+    recordDocumentAccess(doc.id, 'download');
+    const fileName =
+      doc.postCcWordFileName ||
+      doc.finalWordFileName ||
+      doc.wordFileName ||
+      `${sanitizeFileSlug(doc.docNumber, doc.title)}.docx`;
+    const resolved =
+      doc.postCcWordBase64 ||
+      (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_word') : null) ||
+      doc.finalWordBase64 ||
+      (await resolveDocBinary(doc.id, 'final_word')) ||
+      doc.wordFileBase64 ||
+      (await resolveDocBinary(doc.id, 'draft_word'));
+    if (resolved) {
+      const dataUrl = resolved.startsWith('data:')
+        ? resolved
+        : `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${resolved}`;
+      triggerFileDownloadFromDataUrl(dataUrl, fileName);
+    } else if (doc.spoData) {
+      const blob = await generateSpoDocxBlob(doc.spoData);
+      triggerBlobDownload(blob, fileName);
+    } else {
+      const html = generateTemplateDocumentHtml(doc.category, doc.docNumber, doc.title, doc.unit);
+      triggerBlobDownload(
+        new Blob([html], { type: 'application/msword;charset=utf-8' }),
+        fileName.replace(/\.docx$/i, '.doc')
+      );
+    }
 
     addToast({
       type: 'success',
-      title: 'Dokumen Diunduh',
-      description: `Salinan terkendali ${doc.docNumber} dicatat pada Audit Log & Control Copy.`,
+      title: 'Berkas Word Diunduh',
+      description: `${fileName} dicatat pada Document Audit Log.`,
     });
+  };
+
+  const handleDownloadPdf = async () => {
+    recordDocumentAccess(doc.id, 'download');
+    const fileName =
+      doc.postCcPdfFileName ||
+      doc.signedPdfFileName ||
+      doc.pdfFileName ||
+      `${sanitizeFileSlug(doc.docNumber, doc.title)}.pdf`;
+    const base64 =
+      doc.postCcPdfBase64 ||
+      (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_pdf') : null) ||
+      doc.signedPdfBase64 ||
+      (await resolveDocBinary(doc.id, 'signed_pdf')) ||
+      doc.pdfFileBase64 ||
+      doc.uploadedPdfBase64 ||
+      (await resolveDocBinary(doc.id, 'draft_pdf'));
+    if (base64) {
+      const dataUrl = base64.startsWith('data:') ? base64 : `data:application/pdf;base64,${base64}`;
+      triggerFileDownloadFromDataUrl(dataUrl, fileName);
+      addToast({
+        type: 'success',
+        title: 'Berkas PDF Diunduh',
+        description: `${fileName} dicatat pada Document Audit Log.`,
+      });
+      return;
+    }
+    if (doc.spoData) {
+      const dataUri = await generateSpoPdfDataUri(doc.spoData);
+      triggerFileDownloadFromDataUrl(dataUri, fileName);
+      addToast({
+        type: 'success',
+        title: 'Berkas PDF SPO Diunduh',
+        description: `${fileName} dicatat pada Document Audit Log.`,
+      });
+      return;
+    }
+    setActiveTab('preview');
+  };
+
+  const handleSaveQrMeta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qrDocNumber.trim()) return;
+    setSavingQrMeta(true);
+    try {
+      const res = await updateOfficialSpoMeta(doc.id, {
+        docNumber: qrDocNumber.trim(),
+        revisionNumber: qrRevisionNumber.trim() || '00',
+        revisionHistory: qrRevisionRows,
+      });
+      if (res.ok) {
+        setEditingQrMeta(false);
+      }
+    } finally {
+      setSavingQrMeta(false);
+    }
+  };
+
+  const handleDownloadUc = async () => {
+    setDownloadingUc(true);
+    try {
+      await downloadUncontrolledCopyPdf(doc.id);
+    } finally {
+      setDownloadingUc(false);
+    }
   };
 
   const statusToneClasses = {
@@ -142,7 +320,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
     blue: 'text-[#004E82] bg-[#0065A4]/12 border-[#0065A4]/25',
   }[health.colorTone];
 
-  return (
+  return createPortal(
     <motion.div
       role="dialog"
       aria-modal="true"
@@ -153,7 +331,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 bg-[#003254]/25 backdrop-blur-md flex items-center justify-center p-2 sm:p-5 overflow-y-auto"
+      className="fixed inset-0 z-[60] bg-[#003254]/30 backdrop-blur-md flex items-center justify-center p-2 sm:p-5 overflow-y-auto"
     >
       <motion.div
         initial={{ opacity: 0, scale: 0.94, y: 14 }}
@@ -188,18 +366,18 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
           </button>
         </div>
 
-        {/* 6-Stage Lifecycle Bar */}
+        {/* 6-Stage Regulation Approval Workflow Bar */}
         <div className="px-6 py-3 bg-white/45 border-b border-white/80 overflow-x-auto no-scrollbar shrink-0">
-          <div className="flex items-center justify-between gap-2 min-w-[540px]">
+          <div className="flex items-center justify-between gap-2 min-w-[580px]">
             {LIFECYCLE_STEPS.map((step, idx) => {
-              const isCompleted = idx < currentIdx || (doc.stage === 'evaluation' && idx === 4);
-              const isCurrent = idx === currentIdx;
+              const isCompleted = idx < currentIdx || (doc.stage === 'evaluation' && idx === 5);
+              const isCurrent = idx === currentIdx && doc.stage !== 'archived';
               return (
                 <div key={step.key} className="flex-1 flex flex-col gap-1">
                   <div
                     className={`h-1.5 rounded-full ${
-                      doc.stage === 'archived' && idx === 5
-                        ? 'bg-rose-500'
+                      doc.stage === 'archived'
+                        ? 'bg-rose-400'
                         : isCurrent
                         ? 'bg-[#0065A4]'
                         : isCompleted
@@ -220,7 +398,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
           </div>
         </div>
 
-        {/* iOS Segmented Sub-Navigation Tabs */}
+        {/* Sub-Navigation Tabs */}
         <div className="px-6 py-2.5 border-b border-white/80 bg-white/35 flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0">
           <button
             type="button"
@@ -272,7 +450,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
             }`}
           >
             <History className="w-3.5 h-3.5" />
-            <span>Riwayat Siklus ({doc.history.length})</span>
+            <span>Riwayat Siklus &amp; Berkas ({doc.history.length})</span>
           </button>
         </div>
 
@@ -298,6 +476,19 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                       <span>Edit Info</span>
                     </button>
                   )}
+                  {isAdminQr && !editingQrMeta && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingQrMeta(true);
+                        setEditing(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3.5 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 transition-colors whitespace-nowrap"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Penomoran &amp; Revisi QR</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleOpenPreviewTab}
@@ -305,6 +496,35 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                   >
                     <FileSearch className="w-3.5 h-3.5" />
                     <span>Pratinjau PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadWord}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4]/40 hover:text-[#0065A4] transition-all whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Unduh Word</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadPdf}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:from-[#004E82] hover:to-[#0065A4] shadow-sm transition-all whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Unduh PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloadingUc}
+                    onClick={() => void handleDownloadUc()}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
+                  >
+                    {downloadingUc ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
+                    )}
+                    <span>Uncontrolled Copy</span>
                   </button>
                   {doc.externalLink && (
                     <a
@@ -314,19 +534,152 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white/80 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-white whitespace-nowrap"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Tautan Eksternal</span>
+                      <span>Drive</span>
                     </a>
                   )}
-                  <button
-                    type="button"
-                    onClick={handleDownloadDocument}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:from-[#004E82] hover:to-[#0065A4] shadow-sm transition-all whitespace-nowrap"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Unduh Salinan ({doc.fileType})</span>
-                  </button>
                 </div>
               </div>
+
+              {/* Revisi 2 & 3: Admin QR Official SPO Numbering, Revision Number & Revision History Editor */}
+              {isAdminQr && editingQrMeta && (
+                <form
+                  onSubmit={(e) => void handleSaveQrMeta(e)}
+                  className="rounded-2xl border border-indigo-200 bg-indigo-50/60 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-indigo-700" />
+                      <span>Penetapan Nomor Dokumen Resmi, Nomor Revisi &amp; Riwayat Perubahan (Khusus Admin QR)</span>
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Nomor Dokumen Resmi (Contoh: SPO/MHKN/PHA/001-01)
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={qrDocNumber}
+                        onChange={(e) => setQrDocNumber(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Nomor Revisi
+                      </label>
+                      <input
+                        type="text"
+                        value={qrRevisionNumber}
+                        onChange={(e) => setQrRevisionNumber(e.target.value)}
+                        placeholder="00 / 01 / 02"
+                        className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Revision History Rows Table */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-700">
+                        Tabel Riwayat Perubahan Dokumen (Diisi Khusus Admin QR)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setQrRevisionRows((prev) => [
+                            ...prev,
+                            {
+                              id: `rev-${Date.now()}-${prev.length}`,
+                              docNumber: qrDocNumber || doc.docNumber,
+                              revisionNumber: String(prev.length).padStart(2, '0'),
+                              changeSummary: '',
+                            },
+                          ])
+                        }
+                        className="inline-flex items-center gap-1 rounded-full border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Tambah Baris Riwayat</span>
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {qrRevisionRows.map((row, idx) => (
+                        <div
+                          key={row.id || idx}
+                          className="grid grid-cols-12 gap-1.5 items-center bg-white/90 rounded-xl border border-slate-200 p-2"
+                        >
+                          <input
+                            type="text"
+                            value={row.docNumber}
+                            onChange={(e) =>
+                              setQrRevisionRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, docNumber: e.target.value } : r))
+                              )
+                            }
+                            placeholder="SPO/MHKN/..."
+                            aria-label="Nomor Dokumen"
+                            className="col-span-4 rounded-lg border border-slate-200 px-2 py-1 font-mono text-[11px]"
+                          />
+                          <input
+                            type="text"
+                            value={row.revisionNumber}
+                            onChange={(e) =>
+                              setQrRevisionRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, revisionNumber: e.target.value } : r))
+                              )
+                            }
+                            placeholder="00"
+                            aria-label="Nomor Revisi"
+                            className="col-span-2 rounded-lg border border-slate-200 px-2 py-1 font-mono text-[11px]"
+                          />
+                          <input
+                            type="text"
+                            value={row.changeSummary}
+                            onChange={(e) =>
+                              setQrRevisionRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, changeSummary: e.target.value } : r))
+                              )
+                            }
+                            placeholder="Perubahan / Uraian revisi"
+                            aria-label="Perubahan"
+                            className="col-span-5 rounded-lg border border-slate-200 px-2 py-1 text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setQrRevisionRows((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            aria-label="Hapus baris"
+                            className="col-span-1 flex justify-center text-rose-600 hover:text-rose-800"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setEditingQrMeta(false)}
+                      className="rounded-full border border-slate-200 bg-white px-4 py-1.5 text-xs font-semibold text-slate-700"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingQrMeta}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-indigo-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-800 disabled:opacity-50"
+                    >
+                      {savingQrMeta ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                      <span>Simpan Penomoran &amp; Riwayat Resmi</span>
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {editing ? (
                 <form
@@ -398,14 +751,24 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
 
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-slate-100 text-sm">
                 <div>
-                  <dt className="text-xs text-slate-500">Nama Berkas</dt>
-                  <dd className="mt-0.5 font-mono text-xs text-slate-900 flex items-center gap-1.5">
-                    <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span className="truncate">{doc.fileName}</span>
+                  <dt className="text-xs text-slate-500">Pasangan Berkas (Word &amp; PDF)</dt>
+                  <dd className="mt-1 space-y-1 font-mono text-xs text-slate-900">
+                    <div className="flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 text-[#0065A4] shrink-0" />
+                      <span className="truncate">
+                        Word: {doc.finalWordFileName || doc.wordFileName || '-'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 text-[#00A63E] shrink-0" />
+                      <span className="truncate">
+                        PDF: {doc.signedPdfFileName || doc.pdfFileName || doc.fileName}
+                      </span>
+                    </div>
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-slate-500">Penyusun / Pemilik Unit</dt>
+                  <dt className="text-xs text-slate-500">Penyusun (KANIT) / Pemilik Unit</dt>
                   <dd className="mt-0.5 text-slate-900 font-medium">
                     {doc.createdBy} · {doc.unit}
                   </dd>
@@ -433,13 +796,13 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-slate-500">Sosialisasi UMAND</dt>
+                  <dt className="text-xs text-slate-500">Sosialisasi Portal UMAN</dt>
                   <dd className="mt-0.5 text-xs text-slate-900">
                     {linkedUmand
                       ? `${linkedUmand.eventTitle} (${linkedUmand.eventDate})`
                       : doc.socialized
                       ? `Tersosialisasi (${doc.socializedAt ?? '-'})`
-                      : 'Belum dilampirkan UMAND'}
+                      : 'Belum ditautkan Portal UMAN'}
                   </dd>
                 </div>
               </dl>
@@ -451,58 +814,233 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                 </div>
               )}
 
-              {/* Approval Verification Block */}
-              <div className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-4">
-                  <p className="text-xs font-semibold text-slate-900">
-                    Persetujuan Kanit / Kadept (Scan TTD Manual)
+              {/* 3 Manual Signature Verification Cards (NO Director QR Signature Barcode) */}
+              <div className="pt-4 border-t border-slate-100 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-slate-900">
+                    Status Tiga Tanda Tangan Manual (Dokumen Cetak → Scan PDF Terverifikasi)
                   </p>
-                  {doc.kanitSigned ? (
-                    <div className="mt-2 space-y-1 text-xs text-slate-600">
-                      <p className="text-emerald-700 font-medium inline-flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Terverifikasi oleh {doc.kanitSignedBy ?? doc.assignedApproverUnit}
-                      </p>
-                      <p className="font-mono text-[11px] text-slate-500">
-                        Berkas: {doc.kanitSignatureFile ?? 'Scan_TTD_Terverifikasi.pdf'}
-                      </p>
-                    </div>
-                  ) : (
-                    <p className="mt-2 text-xs text-slate-500">
-                      Menunggu unggah scan tanda tangan manual Kanit/Kadept.
-                    </p>
-                  )}
+                  <span className="text-[11px] text-slate-500">
+                    Tanpa tanda tangan elektronik / barcode TTD
+                  </span>
                 </div>
-
-                <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 flex items-start justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-semibold text-slate-900">
-                      Pengesahan Direktur (TTD Barcode QR)
-                    </p>
-                    {!doc.requiresDirectorQr ? (
-                      <p className="mt-2 text-xs text-slate-500">
-                        Dokumen internal unit — TTD Direktur opsional/tidak dipersyaratkan.
-                      </p>
-                    ) : doc.directorQrSigned && doc.directorQrPayload ? (
-                      <div className="mt-2 space-y-1 text-xs text-slate-600">
-                        <p className="text-emerald-700 font-medium inline-flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Sah Secara Digital
-                        </p>
-                        <p>{doc.directorSignedBy}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {(['kanit', 'kadeptKadiv', 'direktur'] as const).map((key) => {
+                    const sig = doc.manualSignatures[key];
+                    return (
+                      <div
+                        key={key}
+                        className="rounded-2xl border border-slate-200 bg-slate-50/50 p-3.5 space-y-1.5"
+                      >
+                        <p className="text-[11px] font-bold text-[#0065A4]">{sig.roleLabel}</p>
+                        <p className="text-xs font-semibold text-slate-900">{sig.signerName}</p>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                            SIG_BADGE_CLASS[sig.status]
+                          }`}
+                        >
+                          {sig.status === 'sudah_ditandatangani' && (
+                            <CheckCircle2 className="w-3 h-3" />
+                          )}
+                          <span>{MANUAL_SIGNATURE_STATUS_LABELS[sig.status]}</span>
+                        </span>
+                        {sig.verifiedAt && (
+                          <p className="text-[10px] text-slate-500 font-mono">
+                            Verifikasi QR: {sig.verifiedAt}
+                          </p>
+                        )}
                       </div>
-                    ) : (
-                      <p className="mt-2 text-xs text-slate-500">
-                        Menunggu persetujuan &amp; generate Barcode QR Direktur.
-                      </p>
-                    )}
-                  </div>
-                  {doc.directorQrSigned && doc.directorQrPayload && (
-                    <QrCodeSvg payload={doc.directorQrPayload} size={74} />
-                  )}
+                    );
+                  })}
                 </div>
               </div>
-              {/* Official Controlled Document URL QR Code Generator */}
+
+              {/* 5-Step Final Tracking Strip */}
+              <div className="pt-4 border-t border-slate-100 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-slate-900">
+                    Status Pelacakan 5 Tahapan Akhir (Tanggal · PIC · Status)
+                  </p>
+                  <span className="font-mono text-[11px] font-semibold text-[#0065A4]">
+                    {milestones.filter((m) => m.completed).length}/5 Selesai
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                  {milestones.map((m, idx) => (
+                    <div
+                      key={m.key}
+                      className={`rounded-xl border p-2.5 text-[11px] space-y-1 ${
+                        m.completed
+                          ? 'border-emerald-200 bg-emerald-50/75 text-emerald-900'
+                          : 'border-slate-200 bg-slate-50/75 text-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold leading-tight">
+                          {idx + 1}. {m.label}
+                        </span>
+                        {m.completed ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                        )}
+                      </div>
+                      <p className="text-[10px] font-semibold">{m.statusLabel}</p>
+                      <p className="text-[10px] opacity-85 truncate">PIC: {m.pic || '-'}</p>
+                      <p className="font-mono text-[10px] opacity-80 truncate">Tgl: {m.date || '-'}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Pre-CC & Post-CC Version Downloads */}
+              {doc.ccCompleted && (
+                <div className="rounded-2xl border border-[#0065A4]/20 bg-[#0065A4]/[0.04] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-[#004E82] flex items-center gap-1.5">
+                      <Stamp className="w-3.5 h-3.5" />
+                      <span>Penelusuran Versi Sebelum CC &amp; Sesudah CC (Word Editable &amp; PDF)</span>
+                    </p>
+                    <span className="font-mono text-[11px] text-emerald-700 font-semibold">
+                      {doc.controlCopyStampCode} · {doc.ccAppliedAt}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadSlot(
+                          'pre_cc_word',
+                          doc.finalWordBase64,
+                          doc.preCcWordFileName || doc.finalWordFileName || 'Sebelum_CC.docx',
+                          'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Word Sebelum CC</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadSlot(
+                          'pre_cc_pdf',
+                          doc.signedPdfBase64,
+                          doc.preCcPdfFileName || doc.signedPdfFileName || 'Sebelum_CC.pdf',
+                          'application/pdf'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>PDF Sebelum CC</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadSlot(
+                          'post_cc_word',
+                          doc.postCcWordBase64,
+                          doc.postCcWordFileName || 'Sesudah_CC.docx',
+                          'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-600 hover:text-white"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Word Sesudah CC (Editable)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadSlot(
+                          'post_cc_pdf',
+                          doc.postCcPdfBase64,
+                          doc.postCcPdfFileName || 'Sesudah_CC.pdf',
+                          'application/pdf'
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full bg-[#00A63E] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#008C34]"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>PDF Sesudah CC</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Revisi 3: Official SPO Revision History Table (Read-only display for all roles) */}
+              {doc.spoData?.revisionHistory && doc.spoData.revisionHistory.length > 0 && (
+                <div className="pt-4 border-t border-slate-100 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-slate-900">
+                      Riwayat Perubahan Dokumen (Dikelola Resmi oleh Admin QR)
+                    </p>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      Rev. {doc.spoData.revisionNumber || '00'}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto rounded-xl border border-slate-200">
+                    <table className="w-full text-left text-xs min-w-[460px]">
+                      <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <tr>
+                          <th className="py-2 px-3 font-semibold w-44">Nomor Dokumen</th>
+                          <th className="py-2 px-3 font-semibold w-28">Nomor Revisi</th>
+                          <th className="py-2 px-3 font-semibold">Perubahan</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {doc.spoData.revisionHistory.map((row, i) => (
+                          <tr key={row.id || i}>
+                            <td className="py-2 px-3 font-mono font-semibold text-slate-800">
+                              {row.docNumber}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-600">
+                              {row.revisionNumber}
+                            </td>
+                            <td className="py-2 px-3 text-slate-800">{row.changeSummary}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Revisi 5: Persistent Approver & Admin QR Review Comments Thread */}
+              {doc.reviewComments && doc.reviewComments.length > 0 && (
+                <div className="pt-4 border-t border-slate-100 space-y-2">
+                  <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-[#0065A4]" />
+                    <span>Catatan Review Approver &amp; Departemen QR ({doc.reviewComments.length})</span>
+                  </p>
+                  <div className="space-y-2">
+                    {doc.reviewComments.map((c) => (
+                      <div
+                        key={c.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">
+                            {c.authorName}{' '}
+                            <span className="font-normal text-slate-500">({c.authorRole})</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500">{c.timestamp}</span>
+                        </div>
+                        <p className="text-slate-700 leading-relaxed">{c.comment}</p>
+                        {c.editedFields && c.editedFields.length > 0 && (
+                          <p className="text-[10px] text-[#0065A4] font-medium">
+                            Bagian diperbarui: {c.editedFields.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* KEEP Official Controlled Document Portal Access URL QR Code */}
               <ControlledDocumentQrCard document={doc} />
             </>
           )}
@@ -577,7 +1115,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                                   log.action === 'download' ? 'text-[#0065A4]' : 'text-slate-700'
                                 }`}
                               >
-                                {log.action === 'download' ? 'Download Control Copy' : 'Melihat Dokumen'}
+                                {log.action === 'download' ? 'Download Salinan' : 'Melihat Dokumen'}
                               </span>
                             </td>
                             <td className="py-2.5 px-3 font-mono text-slate-500 text-right tabular-nums">
@@ -594,34 +1132,113 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
           )}
 
           {activeTab === 'history' && (
-            <ol className="space-y-3">
-              {doc.history.length === 0 ? (
-                <li className="text-sm text-slate-500 py-6 text-center">
-                  Belum ada catatan riwayat siklus hidup.
-                </li>
-              ) : (
-                doc.history.map((entry, idx) => (
-                  <li
-                    key={`${entry.timestamp}-${idx}`}
-                    className="rounded-xl border border-slate-200 p-3.5 bg-slate-50/40"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-slate-900">
-                        {entry.actorName} ·{' '}
-                        <span className="font-normal text-slate-600">{entry.actorRole}</span>
-                      </span>
-                      <span className="font-mono text-slate-500 tabular-nums">
-                        {entry.timestamp}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-700 leading-relaxed">{entry.note}</p>
-                  </li>
-                ))
+            <div className="space-y-5">
+              {doc.fileRevisions.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                    Riwayat Versi Berkas (Word &amp; PDF Tersimpan Tanpa Menimpa)
+                  </h3>
+                  <div className="space-y-2">
+                    {doc.fileRevisions.map((rev) => (
+                      <div
+                        key={rev.id}
+                        className="rounded-xl border border-slate-200 bg-white/80 p-3 text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[#0065A4]">
+                            {rev.version} · {rev.stageLabel}
+                            {rev.isSignedScan && (
+                              <span className="ml-2 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] text-emerald-700">
+                                Scan TTD Manual
+                              </span>
+                            )}
+                            {rev.ccStage === 'pre_cc' && (
+                              <span className="ml-2 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[10px] text-slate-700">
+                                Sebelum CC
+                              </span>
+                            )}
+                            {rev.ccStage === 'post_cc' && (
+                              <span className="ml-2 rounded-full bg-sky-50 border border-sky-200 px-2 py-0.5 text-[10px] text-[#004E82]">
+                                Sesudah CC
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono text-slate-500">{rev.uploadedAt}</span>
+                        </div>
+                        <p className="font-mono text-[11px] text-slate-600">
+                          Word: {rev.wordFileName || '-'} · PDF: {rev.pdfFileName || '-'}
+                        </p>
+                        {rev.note && <p className="text-slate-600">{rev.note}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
-            </ol>
+
+              {doc.reviewComments && doc.reviewComments.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                    Riwayat Catatan &amp; Revisi Approver / Admin QR ({doc.reviewComments.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {doc.reviewComments.map((c) => (
+                      <div
+                        key={c.id}
+                        className="rounded-xl border border-[#0065A4]/20 bg-[#0065A4]/[0.03] p-3 text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">
+                            {c.authorName} · <span className="font-normal text-slate-600">{c.authorRole}</span>
+                          </span>
+                          <span className="font-mono text-slate-500">{c.timestamp}</span>
+                        </div>
+                        <p className="text-slate-700 leading-relaxed">{c.comment}</p>
+                        {c.editedFields && c.editedFields.length > 0 && (
+                          <p className="text-[10px] font-medium text-[#004E82]">
+                            Perubahan: {c.editedFields.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                  Riwayat Siklus Hidup &amp; Persetujuan
+                </h3>
+                <ol className="space-y-3">
+                  {doc.history.length === 0 ? (
+                    <li className="text-sm text-slate-500 py-6 text-center">
+                      Belum ada catatan riwayat siklus hidup.
+                    </li>
+                  ) : (
+                    doc.history.map((entry, idx) => (
+                      <li
+                        key={`${entry.timestamp}-${idx}`}
+                        className="rounded-xl border border-slate-200 p-3.5 bg-slate-50/40"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-900">
+                            {entry.actorName} ·{' '}
+                            <span className="font-normal text-slate-600">{entry.actorRole}</span>
+                          </span>
+                          <span className="font-mono text-slate-500 tabular-nums">
+                            {entry.timestamp}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-700 leading-relaxed">{entry.note}</p>
+                      </li>
+                    ))
+                  )}
+                </ol>
+              </div>
+            </div>
           )}
         </div>
       </motion.div>
-    </motion.div>
+    </motion.div>,
+    window.document.body
   );
 };
