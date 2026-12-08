@@ -6,6 +6,7 @@ import {
   ManualSignatureRecord,
 } from '../types/qr';
 import { analyzeDocumentHealth } from './documentLogic';
+import { formatWibDateOnly, formatWibDateTime, getWibParts } from './wibTime';
 
 const STAGE_LABELS: Record<LifecycleStage, string> = {
   draft: 'Tahap 1 · Penyusunan / Revisi KANIT',
@@ -29,14 +30,7 @@ function formatManualSignatureCell(rec?: ManualSignatureRecord): string {
 }
 
 function formatDateID(isoDate?: string): string {
-  if (!isoDate) return '-';
-  const parsed = new Date(isoDate);
-  if (Number.isNaN(parsed.getTime())) return isoDate;
-  return parsed.toLocaleDateString('id-ID', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
+  return formatWibDateOnly(isoDate, '-');
 }
 
 function getStageLabel(stage: LifecycleStage): string {
@@ -63,7 +57,7 @@ export interface DocumentExportRow {
   'Berkas Word (.docx)': string;
   'Berkas PDF (.pdf)': string;
   'Distribusi Control Copy': string;
-  'Kode Stempel CC': string;
+  'Jenis Salinan (CC / UNCC)': string;
   'Status Sosialisasi (Portal UMAN)': string;
   'Unit CC': string;
   'Total Pengunjung': number;
@@ -88,7 +82,8 @@ export interface AuditLogExportRow {
 
 function formatFilenameTimestamp(date: Date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}`;
+  const p = getWibParts(date);
+  return `${p.year}${pad(p.month)}${pad(p.day)}_${pad(p.hour)}${pad(p.minute)}_WIB`;
 }
 
 /**
@@ -123,7 +118,8 @@ export function buildDocumentsExcelWorkbook(
       'Berkas Word (.docx)': doc.finalWordFileName || doc.wordFileName || '-',
       'Berkas PDF (.pdf)': doc.signedPdfFileName || doc.pdfFileName || doc.fileName || '-',
       'Distribusi Control Copy': doc.distributed ? 'Terdistribusi' : 'Belum',
-      'Kode Stempel CC': doc.controlCopyStampCode || '-',
+      'Jenis Salinan (CC / UNCC)':
+        doc.copyStampType === 'uncc' ? 'UNCC' : doc.ccCompleted ? 'CC' : 'Belum',
       'Status Sosialisasi (Portal UMAN)': doc.socialized ? 'Sudah Sosialisasi' : 'Belum',
       'Unit CC': doc.ccUnits.length > 0 ? doc.ccUnits.join(', ') : '-',
       'Total Pengunjung': doc.visitorsCount,
@@ -254,7 +250,7 @@ export function buildAuditLogsExcelWorkbook(
 ): XLSX.WorkBook {
   const auditRows: AuditLogExportRow[] = logs.map((entry, idx) => ({
     No: idx + 1,
-    Timestamp: entry.timestamp,
+    Timestamp: formatWibDateTime(entry.timestamp),
     'Tipe Aksi': entry.action,
     'Label Aksi': entry.actionLabel,
     'Nomor Dokumen': entry.docNumber,

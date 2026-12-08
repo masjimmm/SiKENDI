@@ -48,6 +48,15 @@ export const DOCUMENT_CATEGORIES: DocumentCategory[] = [
   'Laporan Evaluasi',
 ];
 
+export type PedomanSubcategory =
+  | 'Pedoman Pelayanan'
+  | 'Pedoman Pengorganisasian'
+  | 'Pedoman Kerja';
+
+export type CopyStampType = 'cc' | 'uncc';
+
+export type ManualSignerKey = 'kanit' | 'kadeptKadiv' | 'programPic' | 'direktur';
+
 /**
  * 6-Stage Regulation Approval Workflow + Obsolete Archive:
  * 1. draft                -> Tahap 1: Penyusunan oleh KANIT (Draft Unit / Perlu Revisi / Revisi QR)
@@ -96,6 +105,7 @@ export interface ManualSignatureRecord {
 export interface ManualSignatureBundle {
   kanit: ManualSignatureRecord;
   kadeptKadiv: ManualSignatureRecord;
+  programPic?: ManualSignatureRecord;
   direktur: ManualSignatureRecord;
 }
 
@@ -126,6 +136,8 @@ export interface DocumentFileRevision {
   stageLabel: string;
   wordFileName?: string;
   pdfFileName?: string;
+  wordVaultKey?: string;
+  pdfVaultKey?: string;
   isSignedScan?: boolean;
   ccStage?: 'pre_cc' | 'post_cc';
   uploadedBy: string;
@@ -229,10 +241,12 @@ export interface HospitalDocument {
   sequenceNumber: number;
   title: string;
   category: DocumentCategory;
+  documentSubcategory?: string;
   unit: HospitalUnit;
   version: string; // e.g., "v1.0", "v2.0"
   inputType: 'baru' | 'migrasi';
   description: string;
+  additionalNotes?: string;
   tags: string[];
 
   // Primary display metadata (backward-compatible)
@@ -259,11 +273,16 @@ export interface HospitalDocument {
   fileRevisions: DocumentFileRevision[];
 
   createdAt: string;
+  documentDate?: string;
   effectiveDate: string;
   expiryDate: string;
   lastReviewedAt: string;
   createdBy: string;
   createdByUserId?: string;
+  /** Revisi Kelima 4: Editable PIC Penginput Dokumen (with academic/professional title) */
+  picInputName?: string;
+  /** Revisi Kelima 1: Ketua Program / PIC for Program Kerja & Laporan Evaluasi */
+  programPicName?: string;
 
   // 6-stage lifecycle state
   stage: LifecycleStage;
@@ -291,10 +310,11 @@ export interface HospitalDocument {
   // Structured SPO Data (when created via Direct SPO Builder Form)
   spoData?: SpoDocumentData;
 
-  // Release: QR Verification + Official CC (Pre-CC & Post-CC) + Socialization (Portal UMAN)
+  // Release: QR Verification + Official CC/UNCC (Pre-CC & Post-CC) + Socialization (Portal UMAN)
   qrVerifiedAt?: string;
   qrVerifiedBy?: string;
   ccCompleted?: boolean;
+  copyStampType?: CopyStampType;
   ccAppliedAt?: string;
   ccAppliedBy?: string;
   ccAssetFileName?: string;
@@ -355,6 +375,22 @@ export interface DocumentAuditEntry {
   newStatus?: string;
 }
 
+export type UmandEvidenceCategory =
+  | 'undangan'
+  | 'materi'
+  | 'daftar_hadir'
+  | 'notulen'
+  | 'dokumentasi';
+
+export interface UmandPdfAttachment {
+  id: string;
+  fileName: string;
+  vaultKey: string;
+  uploadedAt: string;
+  uploadedBy?: string;
+  sizeBytes?: number;
+}
+
 export interface UmandRecord {
   id: string;
   eventTitle: string;
@@ -369,6 +405,8 @@ export interface UmandRecord {
   relatedDocDate?: string;
   inputMode?: 'input' | 'upload';
   uploadedBundleFile?: string;
+  /** Vault key for uploaded combined Paket UMAN PDF */
+  paketPdfVaultKey?: string;
   picEmail?: string;
   ccStatusSnapshot?: string;
   socializationStatusSnapshot?: string;
@@ -376,6 +414,15 @@ export interface UmandRecord {
   materiFile: string;
   absensiFile: string;
   notulenSummary: string;
+  /** Uploaded official Formulir Notulen (PDF only) stored in File Vault */
+  notulenPdfFileName?: string;
+  notulenPdfVaultKey?: string;
+  /** Revisi Kelima 7 & 10: 5-category PDF-only UMAN evidence attachments stored in File Vault */
+  evidenceFiles?: Partial<Record<UmandEvidenceCategory, UmandPdfAttachment[]>>;
+  /** Origin module for unified Portal UMAN + Training QR + Document Release database */
+  sourceModule?: 'portal_uman' | 'training_qr' | 'document_release';
+  linkedTrainingId?: string;
+  linkedTrainingTitle?: string;
   /** Optional photo documentation */
   dokumentasiFile?: string;
   participantCount: number;
@@ -464,7 +511,7 @@ export type MainModule =
   | 'audit_log'
   | 'sync_db';
 
-export type DocumentSubTab = 'files' | 'smart-search' | 'input' | 'approvals' | 'analytics';
+export type DocumentSubTab = 'files' | 'smart-search' | 'input' | 'revisions' | 'approvals' | 'analytics';
 export type ProjectSubTab = 'akreditasi' | 'umand' | 'training';
 
 export interface SmartSearchMatch {

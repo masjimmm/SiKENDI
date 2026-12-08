@@ -3,11 +3,13 @@ import {
   Bell,
   CalendarClock,
   ChevronRight,
+  Clock,
   Database,
   FileStack,
   FolderKanban,
   LayoutDashboard,
   LogOut,
+  MapPin,
   RotateCcw,
   ScrollText,
   Search,
@@ -19,7 +21,16 @@ import { buildPortalNotifications, canAccessModule } from '../utils/documentLogi
 import type { MainModule, UserRole } from '../types/qr';
 import { CommandPaletteModal } from './CommandPaletteModal';
 import { NotificationCenterDrawer } from './NotificationCenterDrawer';
+import { LeftNotificationPanel } from './LeftNotificationPanel';
 import { MayapadaLogo, MayapadaWingMark } from './MayapadaLogo';
+import { useServerWibClock } from '../hooks/useServerWibClock';
+import {
+  formatWibCompactClock,
+  formatWibFullDate,
+  formatWibLiveClock,
+  formatWibShortDate,
+  getWibDateKey,
+} from '../utils/wibTime';
 
 interface LayoutShellProps {
   children: React.ReactNode;
@@ -42,6 +53,7 @@ const DOC_TAB_LABELS: Record<string, string> = {
   files: 'Files per Unit',
   'smart-search': 'Smart Document Search',
   input: 'Input Dokumen',
+  revisions: 'Perlu Revisi',
   approvals: 'Alur Persetujuan',
   analytics: 'Analitik & Tren',
 };
@@ -95,6 +107,8 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const serverNow = useServerWibClock();
+  const wibDateKey = getWibDateKey(serverNow);
 
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -110,10 +124,11 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
   const activeNotifications = useMemo(() => {
     const dismissedSet = new Set(dismissedNotificationIds);
-    return buildPortalNotifications(visibleDocuments, new Date(), workflowNotifications).filter(
+    const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
+    return buildPortalNotifications(visibleDocuments, refDate, workflowNotifications).filter(
       (n) => !dismissedSet.has(n.id)
     );
-  }, [visibleDocuments, workflowNotifications, dismissedNotificationIds]);
+  }, [visibleDocuments, workflowNotifications, dismissedNotificationIds, wibDateKey]);
 
   const unreadNotificationCount = useMemo(() => {
     const readSet = new Set(readNotificationIds);
@@ -327,13 +342,13 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
                 setCmdOpen(true);
               }}
               aria-label="Buka Pencarian Cepat (Cmd+K atau Ctrl+K)"
-              className="inline-flex items-center gap-2 h-9 px-3 sm:px-4 rounded-full border border-white/90 bg-white/70 text-slate-600 hover:bg-white hover:text-[#0065A4] hover:shadow-sm transition-all whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 h-9 px-2.5 xl:px-3.5 rounded-full border border-white/90 bg-white/70 text-slate-600 hover:bg-white hover:text-[#0065A4] hover:shadow-sm transition-all whitespace-nowrap shrink-0"
             >
               <Search className="w-4 h-4 text-[#0065A4] shrink-0" />
-              <span className="hidden sm:inline text-xs font-medium text-slate-600">
+              <span className="hidden xl:inline text-xs font-medium text-slate-600">
                 Spotlight Cari...
               </span>
-              <kbd className="hidden sm:inline-flex items-center rounded-full border border-slate-200/80 bg-white/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-500">
+              <kbd className="hidden md:inline-flex items-center rounded-full border border-slate-200/80 bg-white/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-500">
                 ⌘K
               </kbd>
             </button>
@@ -345,7 +360,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 <span>{roleBadge.label}</span>
               </span>
-              <span className="text-xs text-slate-500 hidden xl:inline">
+              <span className="text-xs text-slate-500 hidden 2xl:inline">
                 Unit <strong className="font-semibold text-slate-800">{currentUser.unit}</strong>
               </span>
             </div>
@@ -368,6 +383,46 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
               )}
             </button>
 
+            <span
+              aria-hidden="true"
+              className="hidden sm:block h-6 w-px bg-slate-300/65 mx-0.5 shrink-0"
+            />
+
+            {/* Desktop Location, Full Indonesian Date & Real-Time WIB Clock */}
+            <div
+              aria-label={`Lokasi Jakarta Selatan, ${formatWibFullDate(serverNow)}, pukul ${formatWibLiveClock(serverNow)}`}
+              className="hidden sm:flex items-center gap-2.5 rounded-2xl border border-white/90 bg-white/75 px-3 py-1.5 shadow-[inset_0_1px_1px_rgba(255,255,255,0.95)] whitespace-nowrap shrink-0"
+            >
+              <div className="flex flex-col items-end leading-tight">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                  <MapPin className="w-3 h-3 text-[#0065A4] shrink-0" aria-hidden="true" />
+                  <span className="font-semibold text-slate-700">Jakarta Selatan</span>
+                  <span className="text-slate-300" aria-hidden="true">·</span>
+                  <span>{formatWibFullDate(serverNow)}</span>
+                </div>
+                <div className="mt-0.5 flex items-center gap-1 text-[11.5px] font-mono font-bold text-[#004E82] tabular-nums">
+                  <Clock className="w-3 h-3 text-[#00A63E] shrink-0" aria-hidden="true" />
+                  <span>{formatWibLiveClock(serverNow)}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Compact Mobile WIB Clock + Short Date */}
+            <div
+              aria-label={`${formatWibShortDate(serverNow)}, ${formatWibCompactClock(serverNow)}`}
+              className="flex sm:hidden items-center gap-1.5 rounded-xl border border-white/90 bg-white/75 px-2 py-1 leading-tight whitespace-nowrap shrink-0"
+            >
+              <Clock className="w-3 h-3 text-[#0065A4] shrink-0" aria-hidden="true" />
+              <div className="flex flex-col items-end">
+                <span className="font-mono text-[10.5px] font-bold text-[#004E82] tabular-nums">
+                  {formatWibCompactClock(serverNow)}
+                </span>
+                <span className="text-[9.5px] font-medium text-slate-500">
+                  {formatWibShortDate(serverNow)}
+                </span>
+              </div>
+            </div>
+
             <button
               type="button"
               onClick={logout}
@@ -380,7 +435,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
         </header>
 
         {/* Main Viewport Content */}
-        <main className="flex-1 px-3 sm:px-5 lg:px-6 py-5 lg:py-6 pb-20 lg:pb-10 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 min-w-0 px-3 sm:px-5 lg:px-6 py-5 lg:py-6 pb-20 lg:pb-10 max-w-[1440px] w-full mx-auto">
           {children}
         </main>
       </div>
@@ -415,6 +470,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
       <CommandPaletteModal open={cmdOpen} onClose={() => setCmdOpen(false)} />
       <NotificationCenterDrawer open={notifOpen} onClose={() => setNotifOpen(false)} />
+      <LeftNotificationPanel />
     </div>
   );
 };

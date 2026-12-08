@@ -14,6 +14,8 @@ import {
 import { useAppStore } from '../context/AppStore';
 import { buildPortalNotifications, canAccessModule } from '../utils/documentLogic';
 import type { NotificationCategory, PortalNotification } from '../types/qr';
+import { useServerWibClock } from '../hooks/useServerWibClock';
+import { formatWibDateTime, getWibDateKey } from '../utils/wibTime';
 
 interface NotificationCenterDrawerProps {
   open: boolean;
@@ -43,6 +45,8 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
   } = useAppStore();
 
   const [filter, setFilter] = useState<DrawerFilter>('all');
+  const serverNow = useServerWibClock();
+  const wibDateKey = getWibDateKey(serverNow);
 
   useEffect(() => {
     if (!open) return;
@@ -56,10 +60,10 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  const allNotifications = useMemo(
-    () => buildPortalNotifications(documents, new Date(), workflowNotifications),
-    [documents, workflowNotifications]
-  );
+  const allNotifications = useMemo(() => {
+    const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
+    return buildPortalNotifications(documents, refDate, workflowNotifications);
+  }, [documents, workflowNotifications, wibDateKey]);
 
   const activeNotifications = useMemo(() => {
     const dismissedSet = new Set(dismissedNotificationIds);
@@ -271,7 +275,7 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
                           {notif.badgeLabel}
                         </span>
                         <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
-                          {notif.deadlineDate}
+                          {formatWibDateTime(notif.deadlineDate)}
                         </span>
                       </div>
 

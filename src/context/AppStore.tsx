@@ -2,8 +2,10 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import type {
   AccreditationItem,
   AuditActionType,
+  CopyStampType,
   DocumentAuditEntry,
   DocumentCategory,
+  DocumentFileRevision,
   DocumentSubTab,
   EmailReminderLog,
   HospitalDocument,
@@ -11,6 +13,7 @@ import type {
   LifecycleStage,
   MainModule,
   ManualSignatureStatus,
+  ManualSignerKey,
   NotificationSeverity,
   ProjectSubTab,
   QrTraining,
@@ -20,12 +23,15 @@ import type {
   SyncConfig,
   SyncLogEntry,
   ToastMessage,
+  UmandEvidenceCategory,
+  UmandPdfAttachment,
   UmandRecord,
   UserAccount,
   UserPositionLevel,
   UserRole,
   WorkflowEventNotification,
   WorkflowEventType,
+  WorkflowSubStatus,
 } from '../types/qr';
 import {
   createSeedAccreditation,
@@ -37,17 +43,28 @@ import {
   createSeedUsers,
 } from '../data/seedData';
 import {
+  PENDING_DOC_NUMBER_LABEL,
   analyzeDocumentHealth,
   applyEvaluationDecision,
   areAllManualSignaturesVerified,
+  buildTitleSyncedFileName,
   canAccessModule,
   canApproveForUnit,
   canCreateRegulation,
   canFinalizeDocumentRelease,
+  canInputForUnit,
+  canManageCopyStamps,
+  canManageDocNumber,
+  canManageExpiryDate,
   canViewDocument,
   createDefaultManualSignatures,
   extractSequenceFromDocNumber,
+  getDocumentCategoryLabel,
+  getDocumentWorkflowPolicy,
   getNextDocumentNumber,
+  hasCompleteDraftFilePair,
+  isDuplicateDocumentNumber,
+  isValidNotulenPdfFileName,
   migrateLegacyStage,
   validateStageTransition,
 } from '../utils/documentLogic';
@@ -63,7 +80,12 @@ import {
 } from '../utils/ccStampService';
 import {
   buildDocFileVaultKey,
+  buildRevisionVaultKey,
+  buildUmandEvidenceVaultKey,
+  buildUmandNotulenVaultKey,
+  buildUmandPaketVaultKey,
   clearOfficialCcAssetFromVault,
+  deleteVaultFile,
   getVaultFile,
   putVaultFile,
   saveOfficialCcAsset,
@@ -80,6 +102,11 @@ import {
   sanitizeFileSlug,
   triggerFileDownloadFromDataUrl,
 } from '../utils/spoGenerator';
+import { getServerSyncedNow } from '../hooks/useServerWibClock';
+import { getWibDateKey, nowUtcIso } from '../utils/wibTime';
+
+const currentUtcTimestamp = (): string => nowUtcIso(getServerSyncedNow());
+const currentWibToday = (): string => getWibDateKey(getServerSyncedNow());
 
 const STORAGE_KEY = 'mhkn_qr_portal_state_v3';
 const LEGACY_STORAGE_KEYS = ['mhkn_qr_portal_state_v2', 'meddoc_qr_portal_state_v1'];
@@ -119,22 +146,40 @@ export interface FilesFilterPreset {
 export interface CreateDocumentInput {
   inputType: 'baru' | 'migrasi';
   category: DocumentCategory;
+  documentSubcategory?: string;
   unit: HospitalUnit;
   title: string;
   description: string;
+  additionalNotes?: string;
   tags: string[];
   manualDocNumber?: string;
+  revisionNumber?: string;
   externalLink?: string;
+  documentDate?: string;
   effectiveDate: string;
-  expiryDate: string;
+  expiryDate?: string;
   wordFileName?: string;
   wordFileBase64?: string;
   pdfFileName?: string;
   pdfFileBase64?: string;
-  assignedApproverUnit: string;
+  assignedApproverUnit?: string;
+  picInputName?: string;
+  programPicName?: string;
   saveAsDraft?: boolean;
   spoData?: SpoDocumentData;
 }
+
+export interface UmandEvidenceUploadPayloadItem {
+  id: string;
+  fileName: string;
+  dataUrl?: string;
+  vaultKey?: string;
+  sizeBytes?: number;
+}
+
+export type UmandEvidenceUploadMap = Partial<
+  Record<UmandEvidenceCategory, UmandEvidenceUploadPayloadItem[]>
+>;
 
 export interface SaveDocumentUmandInput {
   mode: 'input' | 'upload';
@@ -145,9 +190,13 @@ export interface SaveDocumentUmandInput {
   undanganFile: string;
   materiFile: string;
   absensiFile: string;
-  notulenSummary: string;
+  notulenSummary?: string;
+  notulenPdfFileName?: string;
+  notulenPdfDataUrl?: string;
   dokumentasiFile?: string;
   uploadedBundleFile?: string;
+  paketPdfDataUrl?: string;
+  evidencePayloads?: UmandEvidenceUploadMap;
 }
 
 interface AppStoreValue {
@@ -183,7 +232,7 @@ interface AppStoreValue {
   setDocSubTab: (tab: DocumentSubTab) => void;
   setProjectSubTab: (tab: ProjectSubTab) => void;
   setFilesPreset: (preset: FilesFilterPreset) => void;
-  jumpToDocuments: (subTab: DocumentSubTab, preset?: FilesFilterPreset) => void;
+  jumpToDocuments: (subTab: DocumentSubTab, preset?: FilesFilterPreset, focusDocId?: string) => void;
   jumpToProject: (subTab: ProjectSubTab) => void;
   openDocumentById: (docId: string) => void;
   clearFocusedDoc: () => void;
@@ -212,13 +261,87 @@ interface AppStoreValue {
     }
   ) => void;
 
-  /** Revisi 2 & 3: Admin QR only — assign/update official SPO number, revision number, and revision history */
+  /** Revisi 2 & 3 & Revisi Keempat 2B/2C: Admin QR only — assign/update official document number (all categories), revision number, and revision history */
   updateOfficialSpoMeta: (
     docId: string,
     payload: {
       docNumber: string;
       revisionNumber?: string;
       revisionHistory?: SpoRevisionRow[];
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+
+  /** Revisi Keempat 1: KANIT/Unit revises returned document (all categories), preserves previous file versions, and optionally resubmits */
+  kanitReviseDocument: (
+    docId: string,
+    payload: {
+      title?: string;
+      description?: string;
+      additionalNotes?: string;
+      spoPatch?: Partial<
+        Pick<
+          SpoDocumentData,
+          | 'title'
+          | 'level'
+          | 'spoCategory'
+          | 'issueDate'
+          | 'effectiveDate'
+          | 'preparedBy'
+          | 'approvedBy'
+          | 'establishedBy'
+          | 'definition'
+          | 'purpose'
+          | 'policy'
+          | 'procedure'
+          | 'relatedUnits'
+          | 'references'
+          | 'relatedDocuments'
+        >
+      >;
+      wordFileName?: string;
+      wordFileBase64?: string;
+      pdfFileName?: string;
+      pdfFileBase64?: string;
+      revisionNote: string;
+      resubmitAfterSave?: boolean;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+
+  /** Revisi Keempat 2A/2B/2C: Admin QR full edit, re-upload Word/PDF, numbering (all categories), and D. Riwayat Perubahan during Review QR */
+  qrUpdateDocument: (
+    docId: string,
+    payload: {
+      title?: string;
+      description?: string;
+      additionalNotes?: string;
+      docNumber?: string;
+      revisionNumber?: string;
+      revisionHistory?: SpoRevisionRow[];
+      spoPatch?: Partial<
+        Pick<
+          SpoDocumentData,
+          | 'title'
+          | 'level'
+          | 'spoCategory'
+          | 'issueDate'
+          | 'effectiveDate'
+          | 'preparedBy'
+          | 'approvedBy'
+          | 'establishedBy'
+          | 'definition'
+          | 'purpose'
+          | 'policy'
+          | 'procedure'
+          | 'relatedUnits'
+          | 'references'
+          | 'relatedDocuments'
+        >
+      >;
+      wordFileName?: string;
+      wordFileBase64?: string;
+      pdfFileName?: string;
+      pdfFileBase64?: string;
+      comment: string;
     }
   ) => Promise<{ ok: boolean; error?: string }>;
 
@@ -272,10 +395,10 @@ interface AppStoreValue {
     }
   ) => void;
 
-  /** Stage 5 -> Stage 6: Admin QR verifies 3 manual signatures from signed PDF scan & releases */
+  /** Stage 5 -> Stage 6: Admin QR verifies required manual signatures from signed PDF scan & releases */
   updateManualSignatureStatus: (
     docId: string,
-    signerKey: 'kanit' | 'kadeptKadiv' | 'direktur',
+    signerKey: ManualSignerKey,
     status: ManualSignatureStatus
   ) => void;
 
@@ -283,7 +406,7 @@ interface AppStoreValue {
     docId: string,
     payload: {
       ccUnits: HospitalUnit[];
-      controlCopyStampCode: string;
+      controlCopyStampCode?: string;
       linkedUmandId?: string;
     }
   ) => { ok: boolean; error?: string };
@@ -293,18 +416,25 @@ interface AppStoreValue {
   applyControlCopyStamp: (
     docId: string,
     payload: {
-      controlCopyStampCode: string;
+      copyType?: CopyStampType;
       ccUnits: HospitalUnit[];
     }
   ) => Promise<{ ok: boolean; error?: string }>;
   downloadUncontrolledCopyPdf: (docId: string) => Promise<{ ok: boolean; error?: string }>;
   resolveDocBinary: (docId: string, slot: DocBinarySlot) => Promise<string | null>;
+  resolveVaultBinaryByKey: (vaultKey: string) => Promise<string | null>;
 
   recordDocumentAccess: (docId: string, action: 'view' | 'preview' | 'download') => void;
   runPeriodicEvaluation: (docId: string, decision: 'revision' | 'obsolete', reason: string) => void;
   markAnnualReviewVerified: (docId: string, note: string) => void;
 
-  createUmand: (input: Omit<UmandRecord, 'id' | 'submittedBy' | 'createdAt'>) => UmandRecord;
+  createUmand: (
+    input: Omit<UmandRecord, 'id' | 'submittedBy' | 'createdAt'> & {
+      notulenPdfDataUrl?: string;
+      paketPdfDataUrl?: string;
+      evidencePayloads?: UmandEvidenceUploadMap;
+    }
+  ) => UmandRecord;
   saveDocumentUmand: (
     docId: string,
     input: SaveDocumentUmandInput
@@ -322,9 +452,19 @@ interface AppStoreValue {
         | 'materiFile'
         | 'absensiFile'
         | 'notulenSummary'
+        | 'notulenPdfFileName'
         | 'dokumentasiFile'
+        | 'uploadedBundleFile'
+        | 'inputMode'
+        | 'evidenceFiles'
       >
-    >
+    > & {
+      notulenPdfDataUrl?: string;
+      removeNotulenPdf?: boolean;
+      paketPdfDataUrl?: string;
+      removePaketPdf?: boolean;
+      evidencePayloads?: UmandEvidenceUploadMap;
+    }
   ) => { ok: boolean; error?: string };
   cancelDocumentUmand: (
     docId: string,
@@ -381,19 +521,33 @@ const DEFAULT_SYNC_CONFIG: SyncConfig = {
 
 function normalizeDocument(doc: HospitalDocument): HospitalDocument {
   const stage: LifecycleStage = migrateLegacyStage(doc.stage);
-  const manualSignatures =
+  const defaultStatus: ManualSignatureStatus =
+    stage === 'evaluation' || stage === 'archived'
+      ? 'sudah_ditandatangani'
+      : stage === 'ready_to_print' || stage === 'pending_verification'
+      ? 'menunggu_ttd'
+      : 'belum_diproses';
+  const baseManualSignatures =
     doc.manualSignatures ??
     createDefaultManualSignatures(
       doc.unit,
-      doc.createdBy,
+      doc.picInputName || doc.createdBy,
       doc.assignedApproverUnit,
-      'dr. Sari Kusumawardani, Sp.PD, MARS',
-      stage === 'evaluation' || stage === 'archived'
-        ? 'sudah_ditandatangani'
-        : stage === 'ready_to_print' || stage === 'pending_verification'
-        ? 'menunggu_ttd'
-        : 'belum_diproses'
+      'dr. Deasy Sugesty, MARS',
+      defaultStatus,
+      doc.programPicName
     );
+  const manualSignatures = baseManualSignatures.programPic
+    ? baseManualSignatures
+    : {
+        ...baseManualSignatures,
+        programPic: {
+          roleLabel: 'Ketua Program / PIC Penanggung Jawab',
+          signerName: doc.programPicName || doc.picInputName || doc.createdBy || `Ketua Program Unit ${doc.unit}`,
+          signerTitle: `Ketua Program / PIC Unit ${doc.unit}`,
+          status: defaultStatus,
+        },
+      };
 
   const workflowSubStatus =
     doc.workflowSubStatus ??
@@ -524,7 +678,7 @@ function makeAuditEntry(params: {
     actorName: params.actor.name,
     actorRole: params.actor.title,
     actorUnit: params.actor.unit,
-    timestamp: params.timestamp ?? new Date().toISOString().slice(0, 16).replace('T', ' '),
+    timestamp: params.timestamp ?? currentUtcTimestamp(),
     details: params.details,
     previousStatus: params.previousStatus,
     newStatus: params.newStatus,
@@ -555,7 +709,7 @@ function makeWorkflowEvent(params: {
     description: params.description,
     severity: params.severity,
     targetAction: params.targetAction,
-    createdAt: params.timestamp ?? new Date().toISOString().slice(0, 16).replace('T', ' '),
+    createdAt: params.timestamp ?? currentUtcTimestamp(),
   };
 }
 
@@ -671,11 +825,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const jumpToDocuments = useCallback(
-    (subTab: DocumentSubTab, preset?: FilesFilterPreset) => {
+    (subTab: DocumentSubTab, preset?: FilesFilterPreset, focusDocId?: string) => {
       setActiveModuleState('documents');
       setDocSubTab(subTab);
       if (preset) {
         setFilesPreset(preset);
+      }
+      if (focusDocId) {
+        setFocusedDocId(focusDocId);
       }
     },
     []
@@ -805,99 +962,175 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     (input) => {
       if (!currentUser || !canCreateRegulation(currentUser)) {
         const error =
-          'Hanya akun User dengan jabatan Kepala Unit (KANIT) yang berwenang membuat dan mengajukan dokumen regulasi unit.';
+          'Akun Anda tidak memiliki kewenangan membuat atau menginput dokumen regulasi.';
         addToast({ type: 'warning', title: 'Akses Ditolak', description: error });
         return { ok: false, error };
       }
 
-      if (input.unit !== currentUser.unit) {
-        const error = `KANIT hanya dapat membuat regulasi untuk unitnya sendiri (${currentUser.unit}).`;
+      if (!canInputForUnit(currentUser, input.unit)) {
+        const error = `Akun Anda tidak memiliki kewenangan menginput dokumen untuk Unit ${input.unit}.`;
         addToast({ type: 'warning', title: 'Unit Tidak Sesuai', description: error });
         return { ok: false, error };
       }
 
+      const policy = getDocumentWorkflowPolicy(input.category);
+      const categoryLabel = getDocumentCategoryLabel(input.category);
       const hasWord = Boolean(input.wordFileName?.trim());
       const hasPdf = Boolean(input.pdfFileName?.trim());
-      if (!input.saveAsDraft && (!hasWord || !hasPdf)) {
-        const error =
-          'Dokumen regulasi wajib menyertakan berkas Word (.docx) dan PDF (.pdf) secara bersamaan sebelum diajukan.';
-        addToast({ type: 'warning', title: 'Berkas Belum Lengkap', description: error });
-        return { ok: false, error };
+      if (!input.saveAsDraft) {
+        if (policy.requiresInitialPdfPair && (!hasWord || !hasPdf)) {
+          const error =
+            'Dokumen SPO wajib menyertakan berkas Word (.docx) dan PDF (.pdf) secara bersamaan sebelum diajukan.';
+          addToast({ type: 'warning', title: 'Berkas Belum Lengkap', description: error });
+          return { ok: false, error };
+        }
+        if (!policy.requiresInitialPdfPair && !hasWord && !hasPdf) {
+          const error = `Dokumen ${categoryLabel} wajib mengunggah berkas Microsoft Word (.doc/.docx), PDF (.pdf), atau keduanya terlebih dahulu.`;
+          addToast({ type: 'warning', title: 'Berkas Dokumen Belum Diunggah', description: error });
+          return { ok: false, error };
+        }
       }
 
-      const nowIso = new Date().toISOString();
-      const nowLabel = nowIso.slice(0, 16).replace('T', ' ');
-      const year = new Date(input.effectiveDate || nowIso).getFullYear();
-      const { docNumber, sequenceNumber } = getNextDocumentNumber(
-        state.documents,
-        input.category,
-        input.unit,
-        year,
-        input.manualDocNumber
-      );
+      const nowIso = currentUtcTimestamp();
+      const nowLabel = nowIso;
+      const effectiveBase = input.effectiveDate || input.documentDate || currentWibToday();
+      const year = Number(effectiveBase.slice(0, 4)) || Number(currentWibToday().slice(0, 4));
 
+      // Poin 4: HANYA Admin QR yang berwenang menetapkan nomor dokumen resmi
+      const canSetOfficialNumber = canManageDocNumber(currentUser);
+      let docNumber = PENDING_DOC_NUMBER_LABEL;
+      let sequenceNumber = 0;
+      if (canSetOfficialNumber) {
+        if (
+          input.manualDocNumber?.trim() &&
+          isDuplicateDocumentNumber(state.documents, input.manualDocNumber.trim())
+        ) {
+          const error = `Nomor Dokumen "${input.manualDocNumber.trim()}" sudah terdaftar pada dokumen lain. Gunakan nomor unik.`;
+          addToast({ type: 'warning', title: 'Nomor Dokumen Duplikat', description: error });
+          return { ok: false, error };
+        }
+        const generated = getNextDocumentNumber(
+          state.documents,
+          input.category,
+          input.unit,
+          year,
+          input.manualDocNumber
+        );
+        docNumber = generated.docNumber;
+        sequenceNumber = generated.sequenceNumber;
+      }
+
+      // Revisi 2C: ONLY Admin QR may set expiryDate; non-Admin always starts empty
+      const resolvedExpiryDate = canManageExpiryDate(currentUser)
+        ? (input.expiryDate ?? '').trim()
+        : '';
+
+      const cleanTitle = input.title.trim();
+
+      // Poin 6: Sinkronkan nama file Word & PDF secara ketat dengan Judul Dokumen
+      const syncedWordFileName = input.wordFileName?.trim()
+        ? buildTitleSyncedFileName(cleanTitle, input.wordFileName, '.docx')
+        : undefined;
+      const syncedPdfFileName = input.pdfFileName?.trim()
+        ? buildTitleSyncedFileName(cleanTitle, input.pdfFileName, '.pdf')
+        : undefined;
+
+      // Poin 1: Jika diinput oleh Approver (Kadept/Kadiv), langsung masuk ke tahap Review QR/Admin
       const isDraft = Boolean(input.saveAsDraft);
-      const initialStage: LifecycleStage = isDraft ? 'draft' : 'approver_review';
-      const initialSubStatus = isDraft ? 'draft_unit' : 'menunggu_persetujuan';
+      const isApproverSubmit = !isDraft && currentUser.role === 'approver';
+      const initialStage: LifecycleStage = isDraft
+        ? 'draft'
+        : isApproverSubmit
+        ? 'qr_review'
+        : 'approver_review';
+      const initialSubStatus: WorkflowSubStatus = isDraft
+        ? 'draft_unit'
+        : isApproverSubmit
+        ? 'review_qr'
+        : 'menunggu_persetujuan';
 
       const approverAccount = state.users.find(
         (u) => u.role === 'approver' && u.active && canApproveForUnit(u, input.unit)
       );
       const approverName =
+        (currentUser.role === 'approver' ? currentUser.name : undefined) ||
         input.spoData?.approvedBy.name ||
         input.assignedApproverUnit ||
         approverAccount?.name ||
         `Kadept / Kadiv Pembina ${input.unit}`;
 
+      const cleanRevNum = input.revisionNumber?.trim();
+      const versionLabel =
+        cleanRevNum && /^\d+$/.test(cleanRevNum) && Number.parseInt(cleanRevNum, 10) > 0
+          ? `v${Number.parseInt(cleanRevNum, 10) + 1}.0`
+          : 'v1.0';
+
       const newDoc: HospitalDocument = {
         id: `doc-${Date.now()}`,
         docNumber,
         sequenceNumber,
-        title: input.title.trim(),
+        title: cleanTitle,
         category: input.category,
+        documentSubcategory: input.documentSubcategory?.trim() || undefined,
         unit: input.unit,
-        version: 'v1.0',
+        version: versionLabel,
         inputType: input.inputType,
-        description: input.description.trim(),
+        description: input.description.trim() || `${categoryLabel} Unit ${input.unit}`,
+        additionalNotes: input.additionalNotes?.trim() || undefined,
         tags: input.tags.filter(Boolean),
-        fileName: input.pdfFileName || input.wordFileName || `${docNumber}.pdf`,
-        fileType: input.pdfFileName ? 'PDF' : 'DOCX',
-        wordFileName: input.wordFileName,
+        fileName: syncedPdfFileName || syncedWordFileName || buildTitleSyncedFileName(cleanTitle, undefined, '.docx'),
+        fileType: syncedPdfFileName ? 'PDF' : 'DOCX',
+        wordFileName: syncedWordFileName,
         wordFileBase64: input.wordFileBase64,
-        pdfFileName: input.pdfFileName,
+        pdfFileName: syncedPdfFileName,
         pdfFileBase64: input.pdfFileBase64,
         uploadedPdfBase64: input.pdfFileBase64,
         externalLink: input.externalLink?.trim() || undefined,
         fileRevisions: [
           {
             id: `frev-${Date.now()}`,
-            version: 'v1.0',
-            stageLabel: isDraft ? 'Draft Unit' : 'Pengajuan ke Approver',
-            wordFileName: input.wordFileName,
-            pdfFileName: input.pdfFileName,
+            version: versionLabel,
+            stageLabel: isDraft
+              ? 'Draft Unit'
+              : isApproverSubmit
+              ? 'Pengajuan Langsung Approver ke Review QR'
+              : 'Pengajuan ke Approver',
+            wordFileName: syncedWordFileName,
+            pdfFileName: syncedPdfFileName,
             uploadedBy: currentUser.name,
             uploadedAt: nowLabel,
             note: isDraft
-              ? 'Draft awal tersimpan oleh KANIT.'
-              : 'Pasangan file Word & PDF diajukan oleh KANIT ke KADEPT/KADIV.',
+              ? `Draft awal tersimpan oleh ${currentUser.name} (${currentUser.title}).`
+              : isApproverSubmit
+              ? `Dokumen diinput langsung oleh Approver (${currentUser.name}) dan diteruskan otomatis ke tahap Review Departemen QR.`
+              : policy.requiresInitialPdfPair
+              ? `Pasangan file Word & PDF diajukan oleh ${currentUser.name} ke KADEPT/KADIV.`
+              : `Berkas ${[syncedWordFileName, syncedPdfFileName].filter(Boolean).join(' & ')} diajukan oleh ${currentUser.name} ke KADEPT/KADIV.`,
           },
         ],
         createdAt: nowIso.slice(0, 10),
-        effectiveDate: input.effectiveDate,
-        expiryDate: input.expiryDate,
-        lastReviewedAt: input.effectiveDate,
-        createdBy: currentUser.name,
+        documentDate: input.documentDate || effectiveBase,
+        effectiveDate: effectiveBase,
+        expiryDate: resolvedExpiryDate,
+        lastReviewedAt: effectiveBase,
+        createdBy: input.picInputName?.trim() || currentUser.name,
         createdByUserId: currentUser.id,
+        picInputName: input.picInputName?.trim() || currentUser.name,
+        programPicName: input.programPicName?.trim() || undefined,
         stage: initialStage,
         workflowSubStatus: initialSubStatus,
+        approverWorkflowApproved: isApproverSubmit ? true : undefined,
+        approverWorkflowBy: isApproverSubmit ? currentUser.name : undefined,
+        approverWorkflowAt: isApproverSubmit ? nowLabel : undefined,
         assignedReviewer: 'dr. Hendra Wijaya, MARS',
         assignedApproverUnit: approverName,
         manualSignatures: createDefaultManualSignatures(
           input.unit,
-          input.spoData?.preparedBy.name || currentUser.name,
+          input.spoData?.preparedBy.name || input.picInputName?.trim() || currentUser.name,
           approverName,
-          input.spoData?.establishedBy.name || 'dr. Sari Kusumawardani, Sp.PD, MARS',
-          'belum_diproses'
+          input.spoData?.establishedBy.name || 'dr. Deasy Sugesty, MARS',
+          'belum_diproses',
+          input.programPicName?.trim() || input.picInputName?.trim() || currentUser.name
         ),
         spoData: input.spoData ? { ...input.spoData, docNumber } : undefined,
         distributed: false,
@@ -912,8 +1145,10 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             actorRole: currentUser.title,
             timestamp: nowLabel,
             note: isDraft
-              ? `Draft dokumen ${docNumber} disimpan oleh KANIT ${input.unit}.`
-              : `Dokumen ${docNumber} (Word + PDF) diajukan oleh KANIT ${input.unit} ke Approver (${approverName}).`,
+              ? `Draft ${categoryLabel} (${docNumber}) disimpan untuk Unit ${input.unit} oleh ${currentUser.name}.`
+              : isApproverSubmit
+              ? `${categoryLabel} diinput oleh Approver ${currentUser.name} (${currentUser.title}) untuk Unit ${input.unit} dan langsung masuk ke tahap Review Departemen QR.`
+              : `${categoryLabel} (${docNumber}) diajukan oleh ${currentUser.name} (${currentUser.title}) untuk Unit ${input.unit} ke Approver (${approverName}).`,
           },
         ],
       };
@@ -924,29 +1159,37 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         action: 'create',
         timestamp: nowLabel,
         previousStatus: 'Baru',
-        newStatus: isDraft ? 'Draft Unit' : 'Menunggu Persetujuan',
+        newStatus: isDraft
+          ? 'Draft Unit'
+          : isApproverSubmit
+          ? 'Review QR'
+          : 'Menunggu Persetujuan',
         details: isDraft
-          ? `Draft regulasi ${docNumber} disimpan pada Unit ${input.unit}.`
-          : `Dokumen regulasi ${docNumber} diajukan ke KADEPT/KADIV (${approverName}) dengan berkas Word & PDF lengkap.`,
+          ? `Draft ${categoryLabel} (${docNumber}) disimpan pada Unit ${input.unit}.`
+          : isApproverSubmit
+          ? `${categoryLabel} diinput langsung oleh Approver (${currentUser.name}) untuk Unit ${input.unit} dan diteruskan otomatis ke Review QR/Admin.`
+          : `${categoryLabel} (${docNumber}) diajukan ke KADEPT/KADIV (${approverName}).${
+              resolvedExpiryDate ? ` Masa berlaku ditetapkan Admin QR: ${resolvedExpiryDate}.` : ''
+            }`,
       });
 
       // Persist binary files in IndexedDB vault so they survive page reload
-      if (input.wordFileBase64 && input.wordFileName) {
+      if (input.wordFileBase64 && syncedWordFileName) {
         void putVaultFile({
           key: buildDocFileVaultKey(newDoc.id, 'draft_word'),
-          fileName: input.wordFileName,
+          fileName: syncedWordFileName,
           mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           dataUrl: input.wordFileBase64,
           updatedAt: nowLabel,
         });
       }
-      if (input.pdfFileBase64 && input.pdfFileName) {
+      if (input.pdfFileBase64 && syncedPdfFileName) {
         const pdfUrl = input.pdfFileBase64.startsWith('data:')
           ? input.pdfFileBase64
           : `data:application/pdf;base64,${input.pdfFileBase64}`;
         void putVaultFile({
           key: buildDocFileVaultKey(newDoc.id, 'draft_pdf'),
-          fileName: input.pdfFileName,
+          fileName: syncedPdfFileName,
           mimeType: 'application/pdf',
           dataUrl: pdfUrl,
           updatedAt: nowLabel,
@@ -955,12 +1198,16 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const newNotif = !isDraft
         ? makeWorkflowEvent({
-            eventType: 'submitted_to_approver',
+            eventType: isApproverSubmit ? 'entered_qr_review' : 'submitted_to_approver',
             doc: newDoc,
             actorName: currentUser.name,
-            badgeLabel: 'Diajukan ke Approver',
-            title: `Dokumen Diajukan ke Approver: ${newDoc.title}`,
-            description: `KANIT Unit ${newDoc.unit} mengajukan ${newDoc.docNumber} ke ${approverName} untuk persetujuan alur kerja.`,
+            badgeLabel: isApproverSubmit ? 'Langsung ke Review QR' : 'Diajukan ke Approver',
+            title: isApproverSubmit
+              ? `Dokumen Approver Masuk Review QR: ${newDoc.title}`
+              : `Dokumen Diajukan ke Approver: ${newDoc.title}`,
+            description: isApproverSubmit
+              ? `${currentUser.name} (${currentUser.title}) menginput ${categoryLabel} Unit ${newDoc.unit} dan langsung diteruskan ke tahap Review Departemen QR.`
+              : `${currentUser.name} mengajukan ${categoryLabel} (${newDoc.docNumber}) Unit ${newDoc.unit} ke ${approverName}.`,
             severity: 'info',
             targetAction: 'approval_queue',
             timestamp: nowLabel,
@@ -978,8 +1225,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       addToast({
         type: 'success',
-        title: isDraft ? 'Draft Dokumen Disimpan' : 'Diajukan ke Approver (KADEPT/KADIV)',
-        description: `${newDoc.docNumber} — ${newDoc.title}`,
+        title: isDraft
+          ? 'Draft Dokumen Disimpan'
+          : isApproverSubmit
+          ? 'Langsung Masuk Tahap Review QR / Admin'
+          : 'Diajukan ke Approver (KADEPT/KADIV)',
+        description: `${newDoc.title} — ${newDoc.docNumber}`,
       });
 
       return { ok: true, doc: newDoc };
@@ -990,19 +1241,54 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const updateDocument: AppStoreValue['updateDocument'] = useCallback(
     (docId, updates) => {
       if (!currentUser) return;
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
+      const isAdmin = canManageExpiryDate(currentUser);
       setState((prev) => {
         const target = prev.documents.find((d) => d.id === docId);
         if (!target) return prev;
         const cleanTitle = updates.title.trim() || target.title;
         const cleanDesc = updates.description.trim() || target.description;
-        const cleanExpiry = updates.expiryDate || target.expiryDate;
+        // Revisi 2C: Strictly enforce Admin-QR-only expiry date mutation
+        const cleanExpiry = isAdmin ? (updates.expiryDate ?? '').trim() : target.expiryDate;
+        const expiryChanged = isAdmin && cleanExpiry !== target.expiryDate;
+
+        const syncedWord = target.wordFileName
+          ? buildTitleSyncedFileName(cleanTitle, target.wordFileName, '.docx')
+          : undefined;
+        const syncedPdf = target.pdfFileName
+          ? buildTitleSyncedFileName(cleanTitle, target.pdfFileName, '.pdf')
+          : undefined;
+        const syncedFinalWord = target.finalWordFileName
+          ? buildTitleSyncedFileName(cleanTitle, target.finalWordFileName, '.docx')
+          : undefined;
+        const syncedSignedPdf = target.signedPdfFileName
+          ? buildTitleSyncedFileName(cleanTitle, target.signedPdfFileName, '.pdf')
+          : undefined;
+        const syncedPostCcWord = target.postCcWordFileName
+          ? buildTitleSyncedFileName(cleanTitle, target.postCcWordFileName, '.docx')
+          : undefined;
+        const syncedPostCcPdf = target.postCcPdfFileName
+          ? buildTitleSyncedFileName(cleanTitle, target.postCcPdfFileName, '.pdf')
+          : undefined;
 
         const updatedDoc: HospitalDocument = {
           ...target,
           title: cleanTitle,
           description: cleanDesc,
           expiryDate: cleanExpiry,
+          wordFileName: syncedWord,
+          pdfFileName: syncedPdf,
+          finalWordFileName: syncedFinalWord,
+          signedPdfFileName: syncedSignedPdf,
+          postCcWordFileName: syncedPostCcWord,
+          postCcPdfFileName: syncedPostCcPdf,
+          fileName:
+            syncedPostCcPdf ||
+            syncedSignedPdf ||
+            syncedPdf ||
+            syncedFinalWord ||
+            syncedWord ||
+            buildTitleSyncedFileName(cleanTitle, target.fileName, '.pdf'),
           history: [
             ...target.history,
             {
@@ -1010,7 +1296,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               actorName: currentUser.name,
               actorRole: currentUser.title,
               timestamp: nowLabel,
-              note: `Metadata dokumen diperbarui (Judul / Deskripsi / Masa Berlaku hingga ${cleanExpiry}).`,
+              note: expiryChanged
+                ? `Admin QR memperbarui metadata & menetapkan tanggal kadaluarsa dokumen menjadi ${cleanExpiry || 'Belum ditetapkan'}.`
+                : `Metadata dokumen diperbarui (Judul / Deskripsi).`,
             },
           ],
         };
@@ -1020,7 +1308,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           actor: currentUser,
           action: 'edit',
           timestamp: nowLabel,
-          details: `Pembaruan informasi dokumen (${updatedDoc.docNumber}): masa berlaku ${cleanExpiry}.`,
+          details: expiryChanged
+            ? `Admin QR memperbarui metadata & tanggal kadaluarsa (${updatedDoc.docNumber}): ${cleanExpiry || 'Dikosongkan'}.`
+            : `Pembaruan informasi dokumen (${updatedDoc.docNumber}).`,
         });
 
         return {
@@ -1045,36 +1335,45 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         addToast({
           type: 'warning',
           title: 'Akses Ditolak',
-          description: 'Hanya KANIT unit pemilik yang dapat mengajukan draft ke Approver.',
+          description: 'Anda tidak memiliki kewenangan mengajukan draft dokumen ke Approver.',
         });
         return;
       }
 
       const target = state.documents.find((d) => d.id === docId);
-      if (!target || target.unit !== currentUser.unit) return;
+      if (!target || !canInputForUnit(currentUser, target.unit)) return;
 
-      const nextWord = updatedFiles?.wordFileName || target.wordFileName;
-      const nextPdf = updatedFiles?.pdfFileName || target.pdfFileName;
-      if (!nextWord || !nextPdf) {
+      const rawWord = updatedFiles?.wordFileName || target.wordFileName;
+      const rawPdf = updatedFiles?.pdfFileName || target.pdfFileName;
+      const nextWord = rawWord ? buildTitleSyncedFileName(target.title, rawWord, '.docx') : undefined;
+      const nextPdf = rawPdf ? buildTitleSyncedFileName(target.title, rawPdf, '.pdf') : undefined;
+      const candidate = { ...target, wordFileName: nextWord, pdfFileName: nextPdf };
+      if (!hasCompleteDraftFilePair(candidate)) {
+        const policy = getDocumentWorkflowPolicy(target.category);
         addToast({
           type: 'warning',
-          title: 'Pasangan Berkas Wajib Lengkap',
-          description: 'Lengkapi berkas Word (.docx) dan PDF (.pdf) sebelum mengajukan ke KADEPT/KADIV.',
+          title: policy.requiresInitialPdfPair ? 'Pasangan Berkas Wajib Lengkap' : 'Berkas Word Wajib Ada',
+          description: policy.requiresInitialPdfPair
+            ? 'Lengkapi berkas Word (.docx) dan PDF (.pdf) sebelum mengajukan SPO.'
+            : 'Unggah berkas Microsoft Word (.doc/.docx) terlebih dahulu sebelum mengajukan dokumen.',
         });
         return;
       }
 
-      const guard = validateStageTransition(
-        { ...target, wordFileName: nextWord, pdfFileName: nextPdf },
-        'approver_review',
-        currentUser
-      );
+      // Poin 1: Approver (Kadept/Kadiv) langsung masuk tahap Review QR/Admin
+      const isApproverSubmit = currentUser.role === 'approver';
+      const targetStage: LifecycleStage = isApproverSubmit ? 'qr_review' : 'approver_review';
+      const targetSubStatus: WorkflowSubStatus = isApproverSubmit
+        ? 'review_qr'
+        : 'menunggu_persetujuan';
+
+      const guard = validateStageTransition(candidate, targetStage, currentUser);
       if (!guard.ok) {
         addToast({ type: 'warning', title: 'Transisi Ditolak', description: guard.error });
         return;
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       if (updatedFiles?.wordFileBase64 && nextWord) {
         void putVaultFile({
           key: buildDocFileVaultKey(docId, 'draft_word'),
@@ -1090,7 +1389,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           : `data:application/pdf;base64,${updatedFiles.pdfFileBase64}`;
         void putVaultFile({
           key: buildDocFileVaultKey(docId, 'draft_pdf'),
-          fileName: nextPdf,
+          fileName: nextPdf || target.fileName,
           mimeType: 'application/pdf',
           dataUrl: pdfUrl,
           updatedAt: nowLabel,
@@ -1109,12 +1408,18 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 {
                   id: `frev-${Date.now()}`,
                   version: doc.version,
-                  stageLabel: 'Revisi & Pengajuan Ulang KANIT',
+                  stageLabel: isApproverSubmit
+                    ? 'Pengajuan Langsung Approver ke Review QR'
+                    : 'Revisi & Pengajuan Ulang KANIT',
                   wordFileName: nextWord,
                   pdfFileName: nextPdf,
                   uploadedBy: currentUser.name,
                   uploadedAt: nowLabel,
-                  note: updatedFiles.note || 'Berkas diperbarui dan diajukan ke Approver.',
+                  note:
+                    updatedFiles.note ||
+                    (isApproverSubmit
+                      ? 'Berkas diajukan langsung oleh Approver ke tahap Review QR/Admin.'
+                      : 'Berkas diperbarui dan diajukan ke Approver.'),
                 },
               ]
             : doc.fileRevisions;
@@ -1125,19 +1430,25 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           action: 'status_change',
           timestamp: nowLabel,
           previousStatus: prevLabel,
-          newStatus: 'Menunggu Persetujuan',
+          newStatus: isApproverSubmit ? 'Review QR' : 'Menunggu Persetujuan',
           details:
             updatedFiles?.note?.trim() ||
-            `KANIT ${doc.unit} mengajukan dokumen ${doc.docNumber} ke KADEPT/KADIV untuk persetujuan alur kerja.`,
+            (isApproverSubmit
+              ? `Approver (${currentUser.name}) mengajukan dokumen ${doc.title} langsung ke tahap Review QR/Admin.`
+              : `KANIT ${doc.unit} mengajukan dokumen ${doc.docNumber} ke KADEPT/KADIV untuk persetujuan alur kerja.`),
         });
 
         const wfNotif = makeWorkflowEvent({
-          eventType: 'submitted_to_approver',
+          eventType: isApproverSubmit ? 'entered_qr_review' : 'submitted_to_approver',
           doc,
           actorName: currentUser.name,
-          badgeLabel: 'Diajukan ke Approver',
-          title: `Dokumen Diajukan ke Approver: ${doc.title}`,
-          description: `KANIT Unit ${doc.unit} mengajukan dokumen ${doc.docNumber} ke ${doc.assignedApproverUnit}.`,
+          badgeLabel: isApproverSubmit ? 'Langsung ke Review QR' : 'Diajukan ke Approver',
+          title: isApproverSubmit
+            ? `Dokumen Approver Masuk Review QR: ${doc.title}`
+            : `Dokumen Diajukan ke Approver: ${doc.title}`,
+          description: isApproverSubmit
+            ? `${currentUser.name} mengajukan dokumen Unit ${doc.unit} langsung ke tahap Review Departemen QR.`
+            : `KANIT Unit ${doc.unit} mengajukan dokumen ${doc.docNumber} ke ${doc.assignedApproverUnit}.`,
           severity: 'info',
           targetAction: 'approval_queue',
           timestamp: nowLabel,
@@ -1149,26 +1460,31 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             d.id === docId
               ? {
                   ...d,
-                  stage: 'approver_review',
-                  workflowSubStatus: 'menunggu_persetujuan',
+                  stage: targetStage,
+                  workflowSubStatus: targetSubStatus,
+                  approverWorkflowApproved: isApproverSubmit ? true : d.approverWorkflowApproved,
+                  approverWorkflowBy: isApproverSubmit ? currentUser.name : d.approverWorkflowBy,
+                  approverWorkflowAt: isApproverSubmit ? nowLabel : d.approverWorkflowAt,
                   wordFileName: nextWord,
                   wordFileBase64: updatedFiles?.wordFileBase64 ?? d.wordFileBase64,
                   pdfFileName: nextPdf,
                   pdfFileBase64: updatedFiles?.pdfFileBase64 ?? d.pdfFileBase64,
                   uploadedPdfBase64: updatedFiles?.pdfFileBase64 ?? d.uploadedPdfBase64,
-                  fileName: nextPdf,
+                  fileName: nextPdf || nextWord || d.fileName,
                   fileRevisions: nextRevisions,
                   reviewFeedback: undefined,
                   history: [
                     ...d.history,
                     {
-                      stage: 'approver_review',
+                      stage: targetStage,
                       actorName: currentUser.name,
                       actorRole: currentUser.title,
                       timestamp: nowLabel,
                       note:
                         updatedFiles?.note?.trim() ||
-                        'Diajukan oleh KANIT ke Approver (KADEPT/KADIV) dengan berkas Word & PDF lengkap.',
+                        (isApproverSubmit
+                          ? 'Diajukan langsung oleh Approver (KADEPT/KADIV) ke tahap Review QR/Admin.'
+                          : 'Diajukan oleh KANIT ke Approver (KADEPT/KADIV) dengan berkas Word & PDF lengkap.'),
                     },
                   ],
                 }
@@ -1181,8 +1497,10 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       addToast({
         type: 'success',
-        title: 'Diajukan ke KADEPT / KADIV',
-        description: 'Dokumen masuk antrean Menunggu Persetujuan Approver unit terkait.',
+        title: isApproverSubmit ? 'Masuk Tahap Review QR / Admin' : 'Diajukan ke KADEPT / KADIV',
+        description: isApproverSubmit
+          ? 'Dokumen dari Approver langsung diteruskan ke antrean Review Departemen QR.'
+          : 'Dokumen masuk antrean Menunggu Persetujuan Approver unit terkait.',
       });
     },
     [currentUser, state.documents, addToast]
@@ -1219,7 +1537,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       setState((prev) => {
         const doc = prev.documents.find((d) => d.id === docId);
         if (!doc) return prev;
@@ -1230,10 +1548,10 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           action: 'approval',
           timestamp: nowLabel,
           previousStatus: 'Menunggu Persetujuan',
-          newStatus: approved ? 'Review QR' : 'Perlu Revisi',
+          newStatus: approved ? 'Review QR' : 'PERLU REVISI – KADEPT/KADIV',
           details: approved
             ? `Persetujuan alur kerja KADEPT/KADIV selesai (bukan tanda tangan resmi). Diteruskan ke Departemen QR. Catatan: ${note.trim() || '-'}`
-            : `Dikembalikan ke KANIT ${doc.unit} (Perlu Revisi): ${note.trim() || 'Mohon lengkapi substansi prosedur.'}`,
+            : `Dikembalikan ke KANIT ${doc.unit} (PERLU REVISI – KADEPT/KADIV): ${note.trim() || 'Mohon lengkapi substansi prosedur.'}`,
         });
 
         const approverNotif = makeWorkflowEvent({
@@ -1364,17 +1682,24 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, error: `Anda tidak memiliki kewenangan pada Unit ${target.unit}.` };
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
+      const resolvedTitle = payload.title?.trim() || target.title;
       let nextSpoData = target.spoData;
-      let nextWordName = payload.wordFileName || target.wordFileName;
+      const rawWordName = payload.wordFileName || target.wordFileName;
+      const rawPdfName = payload.pdfFileName || target.pdfFileName;
+      let nextWordName = rawWordName
+        ? buildTitleSyncedFileName(resolvedTitle, rawWordName, '.docx')
+        : undefined;
       let nextWordBase64 = payload.wordFileBase64 ?? target.wordFileBase64;
-      let nextPdfName = payload.pdfFileName || target.pdfFileName;
+      let nextPdfName = rawPdfName
+        ? buildTitleSyncedFileName(resolvedTitle, rawPdfName, '.pdf')
+        : undefined;
       let nextPdfBase64 = payload.pdfFileBase64 ?? target.pdfFileBase64;
 
       if (target.spoData && payload.spoPatch) {
         nextSpoData = {
           ...target.spoData,
-          title: payload.title?.trim() || target.spoData.title,
+          title: resolvedTitle,
           ...payload.spoPatch,
         };
         try {
@@ -1384,10 +1709,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]);
           const docxDataUrl = await blobToBase64DataUrl(docxBlob);
           const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
-          const slug = sanitizeFileSlug(target.docNumber, nextSpoData.title);
-          nextWordName = `${slug}_rev_approver.docx`;
+          nextWordName = buildTitleSyncedFileName(resolvedTitle, nextWordName, '.docx');
           nextWordBase64 = docxDataUrl;
-          nextPdfName = `${slug}_rev_approver.pdf`;
+          nextPdfName = buildTitleSyncedFileName(resolvedTitle, nextPdfName, '.pdf');
           nextPdfBase64 = pdfRaw;
         } catch {
           // Keep existing binaries if regeneration fails
@@ -1512,10 +1836,16 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, error: 'Nomor Dokumen resmi tidak boleh kosong.' };
       }
 
+      if (isDuplicateDocumentNumber(state.documents, cleanNumber, docId)) {
+        const error = `Nomor Dokumen "${cleanNumber}" sudah digunakan oleh dokumen lain. Gunakan nomor unik.`;
+        addToast({ type: 'warning', title: 'Nomor Dokumen Duplikat', description: error });
+        return { ok: false, error };
+      }
+
       const target = state.documents.find((d) => d.id === docId);
       if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       const extractedSeq = extractSequenceFromDocNumber(cleanNumber) ?? target.sequenceNumber;
       const nextRevNum =
         payload.revisionNumber?.trim() || target.spoData?.revisionNumber || '00';
@@ -1546,10 +1876,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ]);
           const docxDataUrl = await blobToBase64DataUrl(docxBlob);
           const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
-          const slug = sanitizeFileSlug(cleanNumber, nextSpoData.title);
-          nextWordName = `${slug}.docx`;
+          nextWordName = buildTitleSyncedFileName(nextSpoData.title, target.wordFileName, '.docx');
           nextWordBase64 = docxDataUrl;
-          nextPdfName = `${slug}.pdf`;
+          nextPdfName = buildTitleSyncedFileName(nextSpoData.title, target.pdfFileName, '.pdf');
           nextPdfBase64 = pdfRaw;
 
           await putVaultFile({
@@ -1618,7 +1947,560 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       addToast({
         type: 'success',
         title: 'Penomoran & Riwayat Perubahan Diperbarui',
-        description: `Nomor resmi ${cleanNumber} (Revisi ${nextRevNum}) telah disimpan & berkas SPO disinkronkan.`,
+        description: `Nomor resmi ${cleanNumber} (Revisi ${nextRevNum}) telah disimpan & berkas disinkronkan.`,
+      });
+      return { ok: true };
+    },
+    [currentUser, state.documents, addToast]
+  );
+
+  const kanitReviseDocument: AppStoreValue['kanitReviseDocument'] = useCallback(
+    async (docId, payload) => {
+      if (!currentUser) return { ok: false, error: 'Sesi pengguna tidak aktif.' };
+      const target = state.documents.find((d) => d.id === docId);
+      if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
+      if (!canInputForUnit(currentUser, target.unit)) {
+        return {
+          ok: false,
+          error: `Anda tidak memiliki kewenangan merevisi dokumen milik Unit ${target.unit}.`,
+        };
+      }
+
+      const nowLabel = currentUtcTimestamp();
+      const prevRevId = `frev-prev-${Date.now()}`;
+      const newRevId = `frev-kanit-${Date.now() + 1}`;
+
+      // Archive previous active Word & PDF into versioned vault slots so old versions are NEVER overwritten
+      let prevWordVaultKey: string | undefined;
+      let prevPdfVaultKey: string | undefined;
+      const prevWordBin =
+        target.wordFileBase64 || (await getVaultFile(buildDocFileVaultKey(docId, 'draft_word')))?.dataUrl;
+      const prevPdfBin =
+        target.pdfFileBase64 ||
+        target.uploadedPdfBase64 ||
+        (await getVaultFile(buildDocFileVaultKey(docId, 'draft_pdf')))?.dataUrl;
+
+      if (prevWordBin && target.wordFileName) {
+        prevWordVaultKey = buildRevisionVaultKey(docId, prevRevId, 'word');
+        await putVaultFile({
+          key: prevWordVaultKey,
+          fileName: target.wordFileName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: prevWordBin.startsWith('data:')
+            ? prevWordBin
+            : `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${prevWordBin}`,
+          updatedAt: nowLabel,
+        });
+      }
+      if (prevPdfBin && target.pdfFileName) {
+        prevPdfVaultKey = buildRevisionVaultKey(docId, prevRevId, 'pdf');
+        await putVaultFile({
+          key: prevPdfVaultKey,
+          fileName: target.pdfFileName,
+          mimeType: 'application/pdf',
+          dataUrl: prevPdfBin.startsWith('data:')
+            ? prevPdfBin
+            : `data:application/pdf;base64,${prevPdfBin}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const resolvedTitle = payload.title?.trim() || payload.spoPatch?.title?.trim() || target.title;
+      let nextSpoData = target.spoData;
+      const rawWordName = payload.wordFileName?.trim() || target.wordFileName;
+      const rawPdfName = payload.pdfFileName?.trim() || target.pdfFileName;
+      let nextWordName = rawWordName
+        ? buildTitleSyncedFileName(resolvedTitle, rawWordName, '.docx')
+        : undefined;
+      let nextWordBase64 = payload.wordFileBase64 ?? target.wordFileBase64;
+      let nextPdfName = rawPdfName
+        ? buildTitleSyncedFileName(resolvedTitle, rawPdfName, '.pdf')
+        : undefined;
+      let nextPdfBase64 = payload.pdfFileBase64 ?? target.pdfFileBase64;
+
+      if (target.spoData && payload.spoPatch) {
+        nextSpoData = {
+          ...target.spoData,
+          ...payload.spoPatch,
+          title: resolvedTitle,
+        };
+        // Regenerate SPO Word & PDF if user edited SPO content and did not upload custom replacements
+        if (!payload.wordFileBase64 || !payload.pdfFileBase64) {
+          try {
+            const [docxBlob, pdfDataUri] = await Promise.all([
+              generateSpoDocxBlob(nextSpoData),
+              generateSpoPdfDataUri(nextSpoData),
+            ]);
+            const docxDataUrl = await blobToBase64DataUrl(docxBlob);
+            const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
+            if (!payload.wordFileBase64) {
+              nextWordName = buildTitleSyncedFileName(resolvedTitle, nextWordName, '.docx');
+              nextWordBase64 = docxDataUrl;
+            }
+            if (!payload.pdfFileBase64) {
+              nextPdfName = buildTitleSyncedFileName(resolvedTitle, nextPdfName, '.pdf');
+              nextPdfBase64 = pdfRaw;
+            }
+          } catch {
+            // Keep existing binaries if regeneration skips
+          }
+        }
+      }
+
+      // Persist new version in both active slots and versioned revision slots
+      let newWordVaultKey: string | undefined;
+      let newPdfVaultKey: string | undefined;
+      if (nextWordBase64 && nextWordName) {
+        const wordUrl = nextWordBase64.startsWith('data:')
+          ? nextWordBase64
+          : `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${nextWordBase64}`;
+        await putVaultFile({
+          key: buildDocFileVaultKey(docId, 'draft_word'),
+          fileName: nextWordName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: wordUrl,
+          updatedAt: nowLabel,
+        });
+        newWordVaultKey = buildRevisionVaultKey(docId, newRevId, 'word');
+        await putVaultFile({
+          key: newWordVaultKey,
+          fileName: nextWordName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: wordUrl,
+          updatedAt: nowLabel,
+        });
+      }
+      if (nextPdfBase64 && nextPdfName) {
+        const pdfUrl = nextPdfBase64.startsWith('data:')
+          ? nextPdfBase64
+          : `data:application/pdf;base64,${nextPdfBase64}`;
+        await putVaultFile({
+          key: buildDocFileVaultKey(docId, 'draft_pdf'),
+          fileName: nextPdfName,
+          mimeType: 'application/pdf',
+          dataUrl: pdfUrl,
+          updatedAt: nowLabel,
+        });
+        newPdfVaultKey = buildRevisionVaultKey(docId, newRevId, 'pdf');
+        await putVaultFile({
+          key: newPdfVaultKey,
+          fileName: nextPdfName,
+          mimeType: 'application/pdf',
+          dataUrl: pdfUrl,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const returnedByQr =
+        target.workflowSubStatus === 'revisi_qr' ||
+        target.reviewFeedback?.returnedBy === 'qr' ||
+        currentUser.role === 'approver';
+      const targetStage: LifecycleStage = payload.resubmitAfterSave
+        ? returnedByQr
+          ? 'qr_review'
+          : 'approver_review'
+        : target.stage;
+
+      if (payload.resubmitAfterSave) {
+        const candidate: HospitalDocument = {
+          ...target,
+          wordFileName: nextWordName,
+          pdfFileName: nextPdfName,
+        };
+        const guard = validateStageTransition(candidate, targetStage, currentUser);
+        if (!guard.ok) {
+          addToast({ type: 'warning', title: 'Pengajuan Ulang Ditolak', description: guard.error });
+          return { ok: false, error: guard.error };
+        }
+      }
+
+      const noteText =
+        payload.revisionNote.trim() ||
+        `Perbaikan revisi dokumen oleh ${currentUser.name} (${currentUser.unit}).`;
+
+      setState((prev) => {
+        const doc = prev.documents.find((d) => d.id === docId);
+        if (!doc) return prev;
+
+        const nextSubStatus: WorkflowSubStatus = payload.resubmitAfterSave
+          ? returnedByQr
+            ? 'review_qr'
+            : 'menunggu_persetujuan'
+          : doc.workflowSubStatus;
+
+        const auditEntry = makeAuditEntry({
+          doc,
+          actor: currentUser,
+          action: payload.resubmitAfterSave ? 'status_change' : 'edit',
+          timestamp: nowLabel,
+          previousStatus: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi QR' : 'Perlu Revisi',
+          newStatus: payload.resubmitAfterSave
+            ? returnedByQr
+              ? 'Review QR (Pengajuan Ulang)'
+              : 'Menunggu Persetujuan Approver'
+            : 'Revisi Tersimpan (Draft Unit)',
+          details: `${currentUser.name} memperbaiki dokumen (${doc.version}) — ${noteText}`,
+        });
+
+        const notif = payload.resubmitAfterSave
+          ? makeWorkflowEvent({
+              eventType: returnedByQr ? 'entered_qr_review' : 'submitted_to_approver',
+              doc,
+              actorName: currentUser.name,
+              badgeLabel: returnedByQr ? 'Revisi Diajukan ke QR' : 'Revisi Diajukan ke Approver',
+              title: `Revisi Dokumen Diajukan Kembali: ${payload.title?.trim() || doc.title}`,
+              description: `${currentUser.name} menyelesaikan perbaikan revisi dan mengirim ulang ke ${
+                returnedByQr ? 'Departemen QR' : 'KADEPT/KADIV Approver'
+              }.`,
+              severity: 'info',
+              targetAction: 'approval_queue',
+              timestamp: nowLabel,
+            })
+          : null;
+
+        const archiveEntry: DocumentFileRevision | null =
+          prevWordVaultKey || prevPdfVaultKey
+            ? {
+                id: prevRevId,
+                version: doc.version,
+                stageLabel: 'Arsip Sebelum Revisi KANIT (Tersimpan Utuh)',
+                wordFileName: doc.wordFileName,
+                pdfFileName: doc.pdfFileName,
+                wordVaultKey: prevWordVaultKey,
+                pdfVaultKey: prevPdfVaultKey,
+                uploadedBy: doc.createdBy,
+                uploadedAt: nowLabel,
+                note: 'Salinan arsip sebelum diperbarui oleh KANIT.',
+              }
+            : null;
+
+        const newRevEntry: DocumentFileRevision = {
+          id: newRevId,
+          version: doc.version,
+          stageLabel: payload.resubmitAfterSave
+            ? `Hasil Revisi KANIT → Diajukan ke ${returnedByQr ? 'Review QR' : 'Approver'}`
+            : 'Hasil Revisi KANIT (Disimpan)',
+          wordFileName: nextWordName,
+          pdfFileName: nextPdfName,
+          wordVaultKey: newWordVaultKey,
+          pdfVaultKey: newPdfVaultKey,
+          uploadedBy: currentUser.name,
+          uploadedAt: nowLabel,
+          note: noteText,
+        };
+
+        return {
+          ...prev,
+          documents: prev.documents.map((d) =>
+            d.id === docId
+              ? {
+                  ...d,
+                  title: payload.title?.trim() || d.title,
+                  description: payload.description?.trim() || d.description,
+                  additionalNotes:
+                    payload.additionalNotes !== undefined ? payload.additionalNotes : d.additionalNotes,
+                  spoData: nextSpoData ?? d.spoData,
+                  wordFileName: nextWordName,
+                  wordFileBase64: nextWordBase64,
+                  pdfFileName: nextPdfName,
+                  pdfFileBase64: nextPdfBase64,
+                  uploadedPdfBase64: nextPdfBase64 ?? d.uploadedPdfBase64,
+                  fileName: nextPdfName || nextWordName || d.fileName,
+                  stage: targetStage,
+                  workflowSubStatus: nextSubStatus,
+                  fileRevisions: [
+                    ...d.fileRevisions,
+                    ...(archiveEntry ? [archiveEntry] : []),
+                    newRevEntry,
+                  ],
+                  history: [
+                    ...d.history,
+                    {
+                      stage: targetStage,
+                      actorName: currentUser.name,
+                      actorRole: currentUser.title,
+                      timestamp: nowLabel,
+                      note: payload.resubmitAfterSave
+                        ? `Perbaikan revisi selesai & diajukan kembali ke ${
+                            returnedByQr ? 'Departemen QR' : 'Approver (KADEPT/KADIV)'
+                          }: ${noteText}`
+                        : `Perbaikan revisi disimpan oleh ${currentUser.name}: ${noteText}`,
+                    },
+                  ],
+                }
+              : d
+          ),
+          auditLogs: [auditEntry, ...prev.auditLogs].slice(0, 300),
+          workflowNotifications: notif
+            ? [notif, ...prev.workflowNotifications].slice(0, 80)
+            : prev.workflowNotifications,
+        };
+      });
+
+      addToast({
+        type: 'success',
+        title: payload.resubmitAfterSave
+          ? 'Revisi Berhasil Diajukan Kembali'
+          : 'Perubahan Revisi Tersimpan',
+        description: payload.resubmitAfterSave
+          ? `Dokumen dikirim kembali ke ${returnedByQr ? 'Departemen QR' : 'Approver (KADEPT/KADIV)'}. Versi berkas sebelumnya tetap tersimpan.`
+          : 'Revisi dokumen tersimpan rapi tanpa menimpa versi berkas sebelumnya.',
+      });
+      return { ok: true };
+    },
+    [currentUser, state.documents, addToast]
+  );
+
+  const qrUpdateDocument: AppStoreValue['qrUpdateDocument'] = useCallback(
+    async (docId, payload) => {
+      if (!currentUser || currentUser.role !== 'admin_qr') {
+        return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang menyunting pada tahap Review QR.' };
+      }
+      const target = state.documents.find((d) => d.id === docId);
+      if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
+
+      const cleanNumber = payload.docNumber?.trim() || target.docNumber;
+      if (cleanNumber !== target.docNumber && isDuplicateDocumentNumber(state.documents, cleanNumber, docId)) {
+        const error = `Nomor Dokumen "${cleanNumber}" sudah terdaftar pada dokumen lain. Gunakan nomor unik.`;
+        addToast({ type: 'warning', title: 'Nomor Dokumen Duplikat', description: error });
+        return { ok: false, error };
+      }
+
+      const nowLabel = currentUtcTimestamp();
+      const prevRevId = `frev-qr-prev-${Date.now()}`;
+      const newRevId = `frev-qr-edit-${Date.now() + 1}`;
+      const extractedSeq = extractSequenceFromDocNumber(cleanNumber) ?? target.sequenceNumber;
+      const nextRevNum = payload.revisionNumber?.trim() || target.spoData?.revisionNumber || '00';
+      const nextRevHistory = payload.revisionHistory ?? target.spoData?.revisionHistory ?? [];
+
+      // Preserve prior active files in versioned vault slots so previous versions are NEVER overwritten
+      let prevWordVaultKey: string | undefined;
+      let prevPdfVaultKey: string | undefined;
+      const prevWordBin =
+        target.wordFileBase64 || (await getVaultFile(buildDocFileVaultKey(docId, 'draft_word')))?.dataUrl;
+      const prevPdfBin =
+        target.pdfFileBase64 ||
+        target.uploadedPdfBase64 ||
+        (await getVaultFile(buildDocFileVaultKey(docId, 'draft_pdf')))?.dataUrl;
+
+      if (prevWordBin && target.wordFileName) {
+        prevWordVaultKey = buildRevisionVaultKey(docId, prevRevId, 'word');
+        await putVaultFile({
+          key: prevWordVaultKey,
+          fileName: target.wordFileName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: prevWordBin.startsWith('data:')
+            ? prevWordBin
+            : `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${prevWordBin}`,
+          updatedAt: nowLabel,
+        });
+      }
+      if (prevPdfBin && target.pdfFileName) {
+        prevPdfVaultKey = buildRevisionVaultKey(docId, prevRevId, 'pdf');
+        await putVaultFile({
+          key: prevPdfVaultKey,
+          fileName: target.pdfFileName,
+          mimeType: 'application/pdf',
+          dataUrl: prevPdfBin.startsWith('data:')
+            ? prevPdfBin
+            : `data:application/pdf;base64,${prevPdfBin}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const resolvedTitle = payload.title?.trim() || payload.spoPatch?.title?.trim() || target.title;
+      let nextSpoData = target.spoData;
+      const rawWordName = payload.wordFileName?.trim() || target.wordFileName;
+      const rawPdfName = payload.pdfFileName?.trim() || target.pdfFileName;
+      let nextWordName = rawWordName
+        ? buildTitleSyncedFileName(resolvedTitle, rawWordName, '.docx')
+        : undefined;
+      let nextWordBase64 = payload.wordFileBase64 ?? target.wordFileBase64;
+      let nextPdfName = rawPdfName
+        ? buildTitleSyncedFileName(resolvedTitle, rawPdfName, '.pdf')
+        : undefined;
+      let nextPdfBase64 = payload.pdfFileBase64 ?? target.pdfFileBase64;
+
+      if (target.spoData) {
+        nextSpoData = {
+          ...target.spoData,
+          ...(payload.spoPatch ?? {}),
+          title: resolvedTitle,
+          docNumber: cleanNumber,
+          revisionNumber: nextRevNum,
+          revisionHistory: nextRevHistory.map((row) => ({
+            ...row,
+            docNumber: row.docNumber.trim() || cleanNumber,
+          })),
+        };
+        if (!payload.wordFileBase64 || !payload.pdfFileBase64) {
+          try {
+            const [docxBlob, pdfDataUri] = await Promise.all([
+              generateSpoDocxBlob(nextSpoData),
+              generateSpoPdfDataUri(nextSpoData),
+            ]);
+            const docxDataUrl = await blobToBase64DataUrl(docxBlob);
+            const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
+            if (!payload.wordFileBase64) {
+              nextWordName = buildTitleSyncedFileName(resolvedTitle, nextWordName, '.docx');
+              nextWordBase64 = docxDataUrl;
+            }
+            if (!payload.pdfFileBase64) {
+              nextPdfName = buildTitleSyncedFileName(resolvedTitle, nextPdfName, '.pdf');
+              nextPdfBase64 = pdfRaw;
+            }
+          } catch {
+            // Keep existing files if regeneration skips
+          }
+        }
+      }
+
+      let newWordVaultKey: string | undefined;
+      let newPdfVaultKey: string | undefined;
+      if (nextWordBase64 && nextWordName) {
+        const wordUrl = nextWordBase64.startsWith('data:')
+          ? nextWordBase64
+          : `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${nextWordBase64}`;
+        await putVaultFile({
+          key: buildDocFileVaultKey(docId, 'draft_word'),
+          fileName: nextWordName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: wordUrl,
+          updatedAt: nowLabel,
+        });
+        newWordVaultKey = buildRevisionVaultKey(docId, newRevId, 'word');
+        await putVaultFile({
+          key: newWordVaultKey,
+          fileName: nextWordName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: wordUrl,
+          updatedAt: nowLabel,
+        });
+      }
+      if (nextPdfBase64 && nextPdfName) {
+        const pdfUrl = nextPdfBase64.startsWith('data:')
+          ? nextPdfBase64
+          : `data:application/pdf;base64,${nextPdfBase64}`;
+        await putVaultFile({
+          key: buildDocFileVaultKey(docId, 'draft_pdf'),
+          fileName: nextPdfName,
+          mimeType: 'application/pdf',
+          dataUrl: pdfUrl,
+          updatedAt: nowLabel,
+        });
+        newPdfVaultKey = buildRevisionVaultKey(docId, newRevId, 'pdf');
+        await putVaultFile({
+          key: newPdfVaultKey,
+          fileName: nextPdfName,
+          mimeType: 'application/pdf',
+          dataUrl: pdfUrl,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const noteText =
+        payload.comment.trim() ||
+        `Admin QR memperbarui konten, berkas, dan/atau nomor dokumen (${cleanNumber}) pada tahap Review QR.`;
+
+      setState((prev) => {
+        const doc = prev.documents.find((d) => d.id === docId);
+        if (!doc) return prev;
+
+        const commentEntry: ReviewCommentEntry = {
+          id: `rc-qr-edit-${Date.now()}`,
+          stage: doc.stage,
+          authorId: currentUser.id,
+          authorName: currentUser.name,
+          authorRole: currentUser.title,
+          decision: 'edited',
+          comment: noteText,
+          timestamp: nowLabel,
+        };
+        const auditEntry = makeAuditEntry({
+          doc: { ...doc, docNumber: cleanNumber },
+          actor: currentUser,
+          action: 'edit',
+          timestamp: nowLabel,
+          previousStatus: doc.docNumber,
+          newStatus: cleanNumber,
+          details: `Admin QR menyunting dokumen (${doc.category}) di Tahap Review QR: ${noteText}`,
+        });
+
+        const archiveEntry: DocumentFileRevision | null =
+          prevWordVaultKey || prevPdfVaultKey
+            ? {
+                id: prevRevId,
+                version: doc.version,
+                stageLabel: 'Arsip Sebelum Edit Admin QR',
+                wordFileName: doc.wordFileName,
+                pdfFileName: doc.pdfFileName,
+                wordVaultKey: prevWordVaultKey,
+                pdfVaultKey: prevPdfVaultKey,
+                uploadedBy: doc.createdBy,
+                uploadedAt: nowLabel,
+                note: 'Salinan arsip sebelum diperbarui oleh Admin QR.',
+              }
+            : null;
+
+        const newRevEntry: DocumentFileRevision = {
+          id: newRevId,
+          version: doc.version,
+          stageLabel: 'Koreksi / Revisi oleh Admin QR (Tahap 3)',
+          wordFileName: nextWordName,
+          pdfFileName: nextPdfName,
+          wordVaultKey: newWordVaultKey,
+          pdfVaultKey: newPdfVaultKey,
+          uploadedBy: currentUser.name,
+          uploadedAt: nowLabel,
+          note: noteText,
+        };
+
+        return {
+          ...prev,
+          documents: prev.documents.map((d) =>
+            d.id === docId
+              ? {
+                  ...d,
+                  docNumber: cleanNumber,
+                  sequenceNumber: extractedSeq,
+                  title: payload.title?.trim() || d.title,
+                  description: payload.description?.trim() || d.description,
+                  additionalNotes:
+                    payload.additionalNotes !== undefined ? payload.additionalNotes : d.additionalNotes,
+                  spoData: nextSpoData ?? d.spoData,
+                  wordFileName: nextWordName,
+                  wordFileBase64: nextWordBase64,
+                  pdfFileName: nextPdfName,
+                  pdfFileBase64: nextPdfBase64,
+                  uploadedPdfBase64: d.signedPdfBase64 ? d.uploadedPdfBase64 : nextPdfBase64 ?? d.uploadedPdfBase64,
+                  fileName: nextPdfName || nextWordName || d.fileName,
+                  reviewComments: [commentEntry, ...(d.reviewComments ?? [])],
+                  fileRevisions: [
+                    ...d.fileRevisions,
+                    ...(archiveEntry ? [archiveEntry] : []),
+                    newRevEntry,
+                  ],
+                  history: [
+                    ...d.history,
+                    {
+                      stage: d.stage,
+                      actorName: currentUser.name,
+                      actorRole: currentUser.title,
+                      timestamp: nowLabel,
+                      note: `Edit Admin QR (Nomor: ${cleanNumber}): ${noteText}`,
+                    },
+                  ],
+                }
+              : d
+          ),
+          auditLogs: [auditEntry, ...prev.auditLogs].slice(0, 300),
+        };
+      });
+
+      addToast({
+        type: 'success',
+        title: 'Perubahan Review QR Tersimpan',
+        description: `Dokumen ${cleanNumber} diperbarui & riwayat versi sebelumnya tetap tersimpan.`,
       });
       return { ok: true };
     },
@@ -1638,9 +2520,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const targetCheck = state.documents.find((d) => d.id === docId);
       if (!targetCheck) return;
+      const policy = getDocumentWorkflowPolicy(targetCheck.category);
+      const nextApprovedStage: LifecycleStage = policy.requiresSignedScan
+        ? 'ready_to_print'
+        : 'pending_verification';
+
       const guard = validateStageTransition(
         targetCheck,
-        approved ? 'ready_to_print' : 'draft',
+        approved ? nextApprovedStage : 'draft',
         currentUser
       );
       if (!guard.ok) {
@@ -1648,10 +2535,18 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       setState((prev) => {
         const target = prev.documents.find((d) => d.id === docId);
         if (!target) return prev;
+
+        const targetPolicy = getDocumentWorkflowPolicy(target.category);
+        const approvedTargetStage: LifecycleStage = targetPolicy.requiresSignedScan
+          ? 'ready_to_print'
+          : 'pending_verification';
+        const approvedNewStatus = targetPolicy.requiresSignedScan
+          ? 'Disetujui QR – Siap Dicetak'
+          : 'Lolos Review QR – Siap Finalisasi & Rilis QR';
 
         const auditEntry = makeAuditEntry({
           doc: target,
@@ -1659,10 +2554,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           action: 'review',
           timestamp: nowLabel,
           previousStatus: 'Review QR',
-          newStatus: approved ? 'Disetujui QR – Siap Dicetak' : 'Revisi QR',
+          newStatus: approved ? approvedNewStatus : 'Revisi QR',
           details: approved
-            ? `Review QR selesai. Status ditetapkan "Disetujui QR – Siap Dicetak" dan dikembalikan otomatis ke KANIT Unit ${target.unit} untuk pencetakan & tanda tangan manual. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`
-            : `Dikembalikan ke KANIT Unit ${target.unit} (Revisi QR): ${note.trim() || 'Perlu penyesuaian format & standar MHKN.'}`,
+            ? targetPolicy.requiresSignedScan
+              ? `Review QR selesai. Status ditetapkan "Disetujui QR – Siap Dicetak" (${targetPolicy.signatureSummary}) dan dikembalikan ke pemilik dokumen Unit ${target.unit}. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`
+              : `Review QR selesai untuk ${getDocumentCategoryLabel(target.category)} (tanpa tanda tangan manual). Dokumen langsung masuk tahap Finalisasi & Rilis Admin QR. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`
+            : `Dikembalikan ke Unit ${target.unit} (Revisi QR): ${note.trim() || 'Perlu penyesuaian format & standar MHKN.'}`,
         });
 
         const qrDecisionNotif = makeWorkflowEvent({
@@ -1681,19 +2578,20 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           timestamp: nowLabel,
         });
 
-        const readyToPrintNotif = approved
-          ? makeWorkflowEvent({
-              eventType: 'ready_to_print',
-              doc: target,
-              actorName: currentUser.name,
-              badgeLabel: 'Siap Dicetak (TTD Manual)',
-              title: `Dokumen Siap Dicetak: ${target.title}`,
-              description: `KANIT Unit ${target.unit} dapat mengunduh Word & PDF, mencetak untuk TTD manual (KANIT, KADEPT/KADIV, DIREKTUR), lalu mengunggah hasil scan PDF.`,
-              severity: 'info',
-              targetAction: 'approval_queue',
-              timestamp: nowLabel,
-            })
-          : null;
+        const readyToPrintNotif =
+          approved && targetPolicy.requiresSignedScan
+            ? makeWorkflowEvent({
+                eventType: 'ready_to_print',
+                doc: target,
+                actorName: currentUser.name,
+                badgeLabel: 'Siap Dicetak (TTD Manual)',
+                title: `Dokumen Siap Dicetak: ${target.title}`,
+                description: `Unit ${target.unit} dapat mengunduh berkas, mencetak untuk ${targetPolicy.signatureSummary}, lalu mengunggah hasil scan PDF.`,
+                severity: 'info',
+                targetAction: 'approval_queue',
+                timestamp: nowLabel,
+              })
+            : null;
 
         return {
           ...prev,
@@ -1709,48 +2607,87 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               comment:
                 note.trim() ||
                 (approved
-                  ? 'Lolos Review QR — siap dicetak dan ditandatangani manual (KANIT, KADEPT/KADIV, DIREKTUR).'
+                  ? targetPolicy.requiresSignedScan
+                    ? `Lolos Review QR — siap dicetak dan ditandatangani manual (${targetPolicy.signatureSummary}).`
+                    : 'Lolos Review QR — dokumen tanpa TTD manual langsung masuk tahap Finalisasi & Rilis QR.'
                   : 'Perlu penyesuaian format & standar pengendalian dokumen QR.'),
               timestamp: nowLabel,
             };
             if (approved) {
+              const reqSet = new Set(targetPolicy.requiredSigners);
               return {
                 ...doc,
-                stage: 'ready_to_print',
-                workflowSubStatus: 'disetujui_qr_siap_cetak',
+                stage: approvedTargetStage,
+                workflowSubStatus: targetPolicy.requiresSignedScan
+                  ? 'disetujui_qr_siap_cetak'
+                  : 'menunggu_verifikasi_ttd',
                 qrReviewedBy: currentUser.name,
                 qrReviewedAt: nowLabel,
+                qrVerifiedBy: targetPolicy.requiresSignedScan ? doc.qrVerifiedBy : currentUser.name,
+                qrVerifiedAt: targetPolicy.requiresSignedScan ? doc.qrVerifiedAt : nowLabel,
+                finalWordFileName: targetPolicy.requiresSignedScan
+                  ? doc.finalWordFileName
+                  : doc.finalWordFileName || doc.wordFileName,
+                finalWordBase64: targetPolicy.requiresSignedScan
+                  ? doc.finalWordBase64
+                  : doc.finalWordBase64 || doc.wordFileBase64,
                 qrReviewNote:
                   note.trim() ||
-                  'Dokumen lolos Review QR. Silakan unduh Word & PDF, cetak untuk tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR), lalu unggah hasil scan PDF bertanda tangan.',
+                  (targetPolicy.requiresSignedScan
+                    ? `Dokumen lolos Review QR. Silakan cetak untuk ${targetPolicy.signatureSummary}, lalu unggah hasil scan PDF bertanda tangan.`
+                    : 'Dokumen lolos Review QR tanpa memerlukan tanda tangan manual. Siap dilakukan pemberian CC/UNCC, pencatatan UMAN, dan rilis resmi.'),
                 reviewFeedback: undefined,
                 reviewComments: [qrCommentEntry, ...(doc.reviewComments ?? [])],
                 manualSignatures: {
-                  kanit: { ...doc.manualSignatures.kanit, status: 'menunggu_ttd' },
-                  kadeptKadiv: { ...doc.manualSignatures.kadeptKadiv, status: 'menunggu_ttd' },
-                  direktur: { ...doc.manualSignatures.direktur, status: 'menunggu_ttd' },
+                  kanit: {
+                    ...doc.manualSignatures.kanit,
+                    status: reqSet.has('kanit') ? 'menunggu_ttd' : 'belum_diproses',
+                  },
+                  kadeptKadiv: {
+                    ...doc.manualSignatures.kadeptKadiv,
+                    status: reqSet.has('kadeptKadiv') ? 'menunggu_ttd' : 'belum_diproses',
+                  },
+                  programPic: {
+                    ...(doc.manualSignatures.programPic ?? {
+                      roleLabel: 'Ketua Program / PIC Penanggung Jawab',
+                      signerName: doc.programPicName || doc.picInputName || doc.createdBy,
+                      signerTitle: `Ketua Program / PIC Unit ${doc.unit}`,
+                      status: 'belum_diproses',
+                    }),
+                    status: reqSet.has('programPic') ? 'menunggu_ttd' : 'belum_diproses',
+                  },
+                  direktur: {
+                    ...doc.manualSignatures.direktur,
+                    status: reqSet.has('direktur') ? 'menunggu_ttd' : 'belum_diproses',
+                  },
                 },
                 fileRevisions: [
                   ...doc.fileRevisions,
                   {
                     id: `frev-qr-${Date.now()}`,
                     version: doc.version,
-                    stageLabel: 'Final Review QR (Siap Dicetak)',
+                    stageLabel: targetPolicy.requiresSignedScan
+                      ? 'Final Review QR (Siap Dicetak)'
+                      : 'Final Review QR (Siap Finalisasi QR)',
                     wordFileName: doc.wordFileName,
                     pdfFileName: doc.pdfFileName,
                     uploadedBy: currentUser.name,
                     uploadedAt: nowLabel,
-                    note: 'Disetujui QR – Siap Dicetak dan dikembalikan otomatis ke KANIT pemilik.',
+                    note: targetPolicy.requiresSignedScan
+                      ? 'Disetujui QR – Siap Dicetak untuk tanda tangan manual.'
+                      : 'Disetujui QR – Siap Finalisasi & Rilis oleh Admin QR (tanpa TTD manual).',
                   },
                 ],
                 history: [
                   ...doc.history,
                   {
-                    stage: 'ready_to_print',
+                    stage: approvedTargetStage,
                     actorName: currentUser.name,
                     actorRole: currentUser.title,
                     timestamp: nowLabel,
-                    note: `Status: Disetujui QR – Siap Dicetak. Dikembalikan otomatis ke KANIT ${doc.unit} untuk proses TTD manual. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`,
+                    note: targetPolicy.requiresSignedScan
+                      ? `Status: Disetujui QR – Siap Dicetak (${targetPolicy.signatureSummary}). ${note.trim() ? `Catatan: ${note.trim()}` : ''}`
+                      : `Status: Lolos Review QR (tanpa TTD manual) → Siap Finalisasi & Rilis Admin QR. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`,
                   },
                 ],
               };
@@ -1777,7 +2714,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   actorName: currentUser.name,
                   actorRole: currentUser.title,
                   timestamp: nowLabel,
-                  note: `Revisi QR — dikembalikan ke KANIT ${doc.unit}: ${note.trim() || 'Perlu perbaikan format.'}`,
+                  note: `Revisi QR — dikembalikan ke Unit ${doc.unit}: ${note.trim() || 'Perlu perbaikan format.'}`,
                 },
               ],
             };
@@ -1793,13 +2730,19 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       addToast({
         type: approved ? 'success' : 'warning',
-        title: approved ? 'Disetujui QR – Siap Dicetak' : 'Dikembalikan ke Unit (Revisi QR)',
+        title: approved
+          ? policy.requiresSignedScan
+            ? 'Disetujui QR – Siap Dicetak'
+            : 'Lolos Review QR – Siap Finalisasi QR'
+          : 'Dikembalikan ke Unit (Revisi QR)',
         description: approved
-          ? 'Hasil review otomatis dikembalikan ke KANIT unit pemilik & notifikasi cetak telah dikirim.'
-          : 'Catatan koreksi QR telah dikirim kembali ke KANIT unit pemilik.',
+          ? policy.requiresSignedScan
+            ? 'Hasil review siap dicetak & ditandatangani manual sesuai jenis dokumen.'
+            : 'Dokumen tanpa TTD manual langsung masuk tahap Finalisasi & Rilis Admin QR.'
+          : 'Catatan koreksi QR telah dikirim kembali ke unit pemilik.',
       });
     },
-    [currentUser, addToast]
+    [currentUser, state.documents, addToast]
   );
 
   const uploadSignedPackage: AppStoreValue['uploadSignedPackage'] = useCallback(
@@ -1807,39 +2750,39 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!currentUser || !canCreateRegulation(currentUser)) {
         addToast({
           type: 'warning',
-          title: 'Khusus KANIT Pemilik',
-          description: 'Hanya KANIT unit pemilik yang dapat mengunggah berkas hasil tanda tangan manual.',
+          title: 'Akses Ditolak',
+          description: 'Anda tidak memiliki kewenangan mengunggah berkas hasil tanda tangan manual.',
         });
         return;
       }
 
       const target = state.documents.find((d) => d.id === docId);
-      if (!target || target.unit !== currentUser.unit) {
+      if (!target || !canInputForUnit(currentUser, target.unit)) {
         addToast({
           type: 'warning',
           title: 'Unit Tidak Sesuai',
-          description: 'Anda hanya dapat mengunggah berkas bertanda tangan untuk dokumen unit Anda sendiri.',
+          description: 'Anda hanya dapat mengunggah berkas bertanda tangan untuk unit yang menjadi kewenangan Anda.',
         });
         return;
       }
 
-      const resolvedWordFileName = (
+      const rawWordFileName = (
         payload.finalWordFileName?.trim() ||
         target.wordFileName ||
         ''
       ).trim();
 
       if (!payload.signedPdfFileName.trim()) {
+        const policy = getDocumentWorkflowPolicy(target.category);
         addToast({
           type: 'warning',
           title: 'Scan PDF Belum Dipilih',
-          description:
-            'Wajib mengunggah berkas PDF hasil scan dokumen yang telah ditandatangani manual (KANIT, KADEPT/KADIV, DIREKTUR).',
+          description: `Wajib mengunggah berkas PDF hasil scan dokumen yang telah ditandatangani manual (${policy.signatureSummary}).`,
         });
         return;
       }
 
-      if (!resolvedWordFileName) {
+      if (!rawWordFileName) {
         addToast({
           type: 'warning',
           title: 'Berkas Word Final Belum Ada',
@@ -1848,20 +2791,32 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
+      // Poin 6: Sinkronkan nama file Scan PDF & Word Final ke Judul Dokumen
+      const syncedSignedPdfFileName = buildTitleSyncedFileName(
+        target.title,
+        payload.signedPdfFileName,
+        '.pdf'
+      );
+      const resolvedWordFileName = buildTitleSyncedFileName(
+        target.title,
+        rawWordFileName,
+        '.docx'
+      );
+
       const guard = validateStageTransition(target, 'pending_verification', currentUser);
       if (!guard.ok) {
         addToast({ type: 'warning', title: 'Transisi Ditolak', description: guard.error });
         return;
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       if (payload.signedPdfBase64) {
         const pdfUrl = payload.signedPdfBase64.startsWith('data:')
           ? payload.signedPdfBase64
           : `data:application/pdf;base64,${payload.signedPdfBase64}`;
         void putVaultFile({
           key: buildDocFileVaultKey(docId, 'signed_pdf'),
-          fileName: payload.signedPdfFileName,
+          fileName: syncedSignedPdfFileName,
           mimeType: 'application/pdf',
           dataUrl: pdfUrl,
           updatedAt: nowLabel,
@@ -1889,7 +2844,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           timestamp: nowLabel,
           previousStatus: 'Disetujui QR – Siap Dicetak',
           newStatus: 'Menunggu Verifikasi Dokumen Bertanda Tangan',
-          details: `KANIT ${doc.unit} mengunggah Scan PDF bertanda tangan manual (${payload.signedPdfFileName}) dengan Word final (${resolvedWordFileName}).`,
+          details: `${currentUser.name} (${doc.unit}) mengunggah Scan PDF bertanda tangan manual (${syncedSignedPdfFileName}) dengan Word final (${resolvedWordFileName}).`,
         });
 
         const signedNotif = makeWorkflowEvent({
@@ -1898,7 +2853,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           actorName: currentUser.name,
           badgeLabel: 'Dokumen Bertanda Tangan Diunggah',
           title: `Dokumen Bertanda Tangan Diunggah: ${doc.title}`,
-          description: `KANIT Unit ${doc.unit} mengunggah Scan PDF bertanda tangan (${payload.signedPdfFileName}) dan Word final (${resolvedWordFileName}). Siap diverifikasi QR.`,
+          description: `${currentUser.name} (Unit ${doc.unit}) mengunggah Scan PDF bertanda tangan (${syncedSignedPdfFileName}) dan Word final (${resolvedWordFileName}). Siap diverifikasi QR.`,
           severity: 'warning',
           targetAction: 'approval_queue',
           timestamp: nowLabel,
@@ -1912,14 +2867,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   ...d,
                   stage: 'pending_verification',
                   workflowSubStatus: 'menunggu_verifikasi_ttd',
-                  signedPdfFileName: payload.signedPdfFileName,
+                  signedPdfFileName: syncedSignedPdfFileName,
                   signedPdfBase64: payload.signedPdfBase64 ?? d.signedPdfBase64,
                   uploadedPdfBase64: payload.signedPdfBase64 ?? d.uploadedPdfBase64,
                   finalWordFileName: resolvedWordFileName,
                   finalWordBase64: resolvedWordBase64 ?? d.finalWordBase64,
-                  preCcPdfFileName: payload.signedPdfFileName,
+                  preCcPdfFileName: syncedSignedPdfFileName,
                   preCcWordFileName: resolvedWordFileName,
-                  fileName: payload.signedPdfFileName,
+                  fileName: syncedSignedPdfFileName,
                   fileType: 'PDF',
                   signedPackageUploadedAt: nowLabel,
                   signedPackageUploadedBy: currentUser.name,
@@ -1928,16 +2883,16 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     {
                       id: `frev-signed-${Date.now()}`,
                       version: d.version,
-                      stageLabel: 'Scan PDF Bertanda Tangan Manual + Word Final (Sebelum CC)',
+                      stageLabel: 'Scan PDF Bertanda Tangan Manual + Word Final',
                       wordFileName: resolvedWordFileName,
-                      pdfFileName: payload.signedPdfFileName,
+                      pdfFileName: syncedSignedPdfFileName,
                       isSignedScan: true,
                       ccStage: 'pre_cc',
                       uploadedBy: currentUser.name,
                       uploadedAt: nowLabel,
                       note:
                         payload.note?.trim() ||
-                        'Dokumen cetak telah ditandatangani manual oleh KANIT, KADEPT/KADIV, dan DIREKTUR lalu dipindai.',
+                        'Dokumen cetak telah ditandatangani manual sesuai ketentuan kategori dokumen lalu dipindai.',
                     },
                   ],
                   history: [
@@ -1947,7 +2902,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       actorName: currentUser.name,
                       actorRole: currentUser.title,
                       timestamp: nowLabel,
-                      note: `Mengunggah Scan PDF bertanda tangan manual (${payload.signedPdfFileName}) & Word final (${payload.finalWordFileName}). Menunggu verifikasi Admin QR.`,
+                      note: `Mengunggah Scan PDF bertanda tangan manual (${syncedSignedPdfFileName}) & Word final (${resolvedWordFileName}). Menunggu verifikasi Admin QR.`,
                     },
                   ],
                 }
@@ -1991,12 +2946,21 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       setState((prev) => ({
         ...prev,
         documents: prev.documents.map((doc) => {
           if (doc.id !== docId) return doc;
-          const prevRec = doc.manualSignatures[signerKey];
+          const prevRec =
+            doc.manualSignatures[signerKey] ??
+            (signerKey === 'programPic'
+              ? {
+                  roleLabel: 'Ketua Program / PIC Penanggung Jawab',
+                  signerName: doc.programPicName || doc.picInputName || doc.createdBy,
+                  signerTitle: `Ketua Program / PIC Unit ${doc.unit}`,
+                  status: 'menunggu_ttd' as const,
+                }
+              : doc.manualSignatures.direktur);
           const updatedBundle = {
             ...doc.manualSignatures,
             [signerKey]: {
@@ -2006,7 +2970,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               verifiedAt: status === 'sudah_ditandatangani' ? nowLabel : undefined,
             },
           };
-          const allVerified = areAllManualSignaturesVerified(updatedBundle);
+          const allVerified = areAllManualSignaturesVerified(updatedBundle, doc.category);
           return {
             ...doc,
             manualSignatures: updatedBundle,
@@ -2055,7 +3019,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         reader.readAsDataURL(file);
       });
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       await saveOfficialCcAsset({
         fileName: file.name,
         mimeType,
@@ -2104,81 +3068,96 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return rec?.dataUrl ?? null;
   }, []);
 
+  const resolveVaultBinaryByKey: AppStoreValue['resolveVaultBinaryByKey'] = useCallback(async (vaultKey) => {
+    const rec = await getVaultFile(vaultKey);
+    return rec?.dataUrl ?? null;
+  }, []);
+
   const applyControlCopyStamp: AppStoreValue['applyControlCopyStamp'] = useCallback(
     async (docId, payload) => {
-      if (!currentUser || currentUser.role !== 'admin_qr') {
-        return { ok: false, error: 'Hanya Admin QR yang berwenang menjalankan proses Control Copy (CC).' };
+      if (!currentUser || !canManageCopyStamps(currentUser)) {
+        return { ok: false, error: 'Hanya Admin QR yang berwenang menjalankan proses pemberian CC / UNCC.' };
       }
 
       const target = state.documents.find((d) => d.id === docId);
       if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
 
+      const policy = getDocumentWorkflowPolicy(target.category);
+      if (!policy.requiresControlCopy) {
+        const error = `Kategori ${policy.displayLabel} tidak menggunakan tahap Pemberian Copy (CC / UNCC) dan dapat langsung dirilis setelah tanda tangan terverifikasi.`;
+        addToast({ type: 'info', title: 'CC / UNCC Tidak Berlaku', description: error });
+        return { ok: false, error };
+      }
+      const isAlreadyReleased = target.stage === 'evaluation';
       const hasWordFinal = Boolean((target.finalWordFileName ?? target.wordFileName)?.trim());
       const hasSignedPdf = Boolean(target.signedPdfFileName?.trim());
-      if (!hasWordFinal || !hasSignedPdf) {
-        const error =
-          'Proses CC hanya dapat dijalankan setelah Scan PDF bertanda tangan manual dan berkas Word final (.docx) lengkap.';
-        addToast({ type: 'warning', title: 'Berkas Pengesahan Belum Lengkap', description: error });
-        return { ok: false, error };
+
+      if (!isAlreadyReleased) {
+        if (!hasWordFinal) {
+          const error = 'Berkas Word final (.doc/.docx) belum tersedia.';
+          addToast({ type: 'warning', title: 'Berkas Belum Lengkap', description: error });
+          return { ok: false, error };
+        }
+
+        if (policy.requiresSignedScan) {
+          if (!hasSignedPdf) {
+            const error =
+              'Proses pemberian CC / UNCC baru dapat dijalankan setelah Scan PDF bertanda tangan manual diunggah.';
+            addToast({ type: 'warning', title: 'Berkas Pengesahan Belum Lengkap', description: error });
+            return { ok: false, error };
+          }
+          if (!areAllManualSignaturesVerified(target.manualSignatures, target.category)) {
+            const error =
+              policy.requiredSigners.length === 1
+                ? 'Verifikasi tanda tangan manual DIREKTUR RS menjadi "Sudah Ditandatangani" terlebih dahulu sebelum memasang CC / UNCC.'
+                : 'Verifikasi ketiga tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) menjadi "Sudah Ditandatangani" terlebih dahulu sebelum memasang CC / UNCC.';
+            addToast({ type: 'warning', title: 'Pengesahan Belum Lengkap', description: error });
+            return { ok: false, error };
+          }
+        }
       }
 
-      if (!areAllManualSignaturesVerified(target.manualSignatures)) {
-        const error =
-          'Verifikasi ketiga tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) menjadi "Sudah Ditandatangani" terlebih dahulu sebelum memasang CC.';
-        addToast({ type: 'warning', title: 'Pengesahan Belum Lengkap', description: error });
-        return { ok: false, error };
-      }
+      const copyType: CopyStampType = payload.copyType === 'uncc' ? 'uncc' : 'cc';
+      const copyLabel = copyType === 'uncc' ? 'UNCC (Uncontrolled Copy)' : 'CC (Controlled Copy)';
+      const selectedAsset =
+        copyType === 'uncc'
+          ? officialUcAsset ?? (await loadOfficialUcAsset())
+          : officialCcAsset ?? (await loadOfficialCcAsset());
 
-      if (!officialCcAsset) {
-        const error =
-          'Gambar referensi CC resmi belum tersedia. Unggah berkas gambar CC resmi (PNG/JPG) pada Slot Aset CC di atas terlebih dahulu.';
-        addToast({ type: 'warning', title: 'Gambar CC Referensi Belum Tersedia', description: error });
+      if (!selectedAsset) {
+        const error = `Gambar referensi resmi ${copyLabel} belum tersedia.`;
+        addToast({ type: 'warning', title: 'Gambar Referensi Belum Tersedia', description: error });
         return { ok: false, error };
       }
 
       try {
-        // Hydrate signed PDF / final Word from IndexedDB vault if not in memory
-        const vaultedSignedPdf =
-          target.signedPdfBase64 ||
+        // ALWAYS hydrate from the pristine UNSTAMPED master so re-saving or switching CC <-> UNCC NEVER double-stamps
+        const pristinePrePdf =
+          (await getVaultFile(buildDocFileVaultKey(docId, 'pre_cc_pdf')))?.dataUrl ||
           (await getVaultFile(buildDocFileVaultKey(docId, 'signed_pdf')))?.dataUrl ||
-          (await getVaultFile(buildDocFileVaultKey(docId, 'draft_pdf')))?.dataUrl;
-        const vaultedFinalWord =
-          target.finalWordBase64 ||
+          target.signedPdfBase64 ||
+          (await getVaultFile(buildDocFileVaultKey(docId, 'draft_pdf')))?.dataUrl ||
+          target.pdfFileBase64;
+        const pristinePreWord =
+          (await getVaultFile(buildDocFileVaultKey(docId, 'pre_cc_word')))?.dataUrl ||
           (await getVaultFile(buildDocFileVaultKey(docId, 'final_word')))?.dataUrl ||
-          (await getVaultFile(buildDocFileVaultKey(docId, 'draft_word')))?.dataUrl;
+          target.finalWordBase64 ||
+          (await getVaultFile(buildDocFileVaultKey(docId, 'draft_word')))?.dataUrl ||
+          target.wordFileBase64;
 
         const hydratedTarget: HospitalDocument = {
           ...target,
-          signedPdfBase64: vaultedSignedPdf ?? target.signedPdfBase64,
-          finalWordBase64: vaultedFinalWord ?? target.finalWordBase64,
+          signedPdfBase64: pristinePrePdf ?? target.signedPdfBase64,
+          finalWordBase64: pristinePreWord ?? target.finalWordBase64,
         };
 
-        const result = await processOfficialCcForDocument(hydratedTarget, officialCcAsset);
-        const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
-        const stampCode =
-          payload.controlCopyStampCode.trim() ||
-          `CC-QR-${new Date().getFullYear()}-${String(target.sequenceNumber).padStart(3, '0')}`;
+        const result = await processOfficialCcForDocument(hydratedTarget, selectedAsset, copyType);
+        const nowLabel = currentUtcTimestamp();
         const ccList = payload.ccUnits.length > 0 ? payload.ccUnits : target.ccUnits;
-        const prePdfName = target.signedPdfFileName || target.pdfFileName || `${target.docNumber}.pdf`;
-        const preWordName = target.finalWordFileName || target.wordFileName || `${target.docNumber}.docx`;
 
-        // Persist Pre-CC and Post-CC binaries in IndexedDB Vault
-        await putVaultFile({
-          key: buildDocFileVaultKey(docId, 'pre_cc_pdf'),
-          fileName: prePdfName,
-          mimeType: 'application/pdf',
-          dataUrl: result.preCcPdfDataUrl,
-          updatedAt: nowLabel,
-        });
-        if (result.preCcWordDataUrl) {
-          await putVaultFile({
-            key: buildDocFileVaultKey(docId, 'pre_cc_word'),
-            fileName: preWordName,
-            mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            dataUrl: result.preCcWordDataUrl,
-            updatedAt: nowLabel,
-          });
-        }
+        // Simpan HANYA versi berstempel COPY; hapus versi master tanpa stempel dari sistem
+        await deleteVaultFile(buildDocFileVaultKey(docId, 'pre_cc_pdf'));
+        await deleteVaultFile(buildDocFileVaultKey(docId, 'pre_cc_word'));
         await putVaultFile({
           key: buildDocFileVaultKey(docId, 'post_cc_pdf'),
           fileName: result.postCcPdfFileName,
@@ -2188,6 +3167,20 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
         await putVaultFile({
           key: buildDocFileVaultKey(docId, 'post_cc_word'),
+          fileName: result.postCcWordFileName,
+          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          dataUrl: result.postCcWordDataUrl,
+          updatedAt: nowLabel,
+        });
+        await putVaultFile({
+          key: buildDocFileVaultKey(docId, 'signed_pdf'),
+          fileName: result.postCcPdfFileName,
+          mimeType: 'application/pdf',
+          dataUrl: result.postCcPdfDataUrl,
+          updatedAt: nowLabel,
+        });
+        await putVaultFile({
+          key: buildDocFileVaultKey(docId, 'final_word'),
           fileName: result.postCcWordFileName,
           mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           dataUrl: result.postCcWordDataUrl,
@@ -2203,18 +3196,18 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             actor: currentUser,
             action: 'status_change',
             timestamp: nowLabel,
-            previousStatus: 'Menunggu Proses CC',
-            newStatus: `CC Selesai (${stampCode})`,
-            details: `Stempel CC resmi (${officialCcAsset.fileName}, kode ${stampCode}) dipasang di kanan bawah berkas Word editable (${result.postCcWordFileName}) dan PDF (${result.postCcPdfFileName}). Versi sebelum CC tetap tersimpan. Dokumen belum dirilis hingga UMAN tercatat.`,
+            previousStatus: 'Menunggu Pemberian Copy',
+            newStatus: `${copyType.toUpperCase()} Terpasang`,
+            details: `Stempel resmi ${copyLabel} dipasang di kanan bawah berkas Word editable (${result.postCcWordFileName}) dan PDF (${result.postCcPdfFileName}). Versi yang tersedia hanya berkas berstempel ${copyType.toUpperCase()}.`,
           });
 
           const ccNotif = makeWorkflowEvent({
             eventType: 'cc_completed',
             doc,
             actorName: currentUser.name,
-            badgeLabel: 'Dokumen Selesai CC',
-            title: `Proses CC Selesai: ${doc.title}`,
-            description: `Control Copy (${stampCode}) terpasang pada Word editable & PDF. Lanjutkan Input/Upload UMAN untuk melengkapi syarat rilis.`,
+            badgeLabel: `Dokumen Selesai ${copyType.toUpperCase()}`,
+            title: `Pemberian ${copyType.toUpperCase()} Selesai: ${doc.title}`,
+            description: `${copyLabel} terpasang pada Word editable & PDF.`,
             severity: 'info',
             targetAction: 'approval_queue',
             timestamp: nowLabel,
@@ -2229,30 +3222,35 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     qrVerifiedAt: d.qrVerifiedAt ?? nowLabel,
                     qrVerifiedBy: d.qrVerifiedBy ?? currentUser.name,
                     ccCompleted: true,
+                    copyStampType: copyType,
                     ccAppliedAt: nowLabel,
                     ccAppliedBy: currentUser.name,
-                    ccAssetFileName: officialCcAsset.fileName,
-                    controlCopyStampCode: stampCode,
+                    ccAssetFileName: selectedAsset.fileName,
+                    controlCopyStampCode: undefined,
                     ccUnits: ccList,
-                    preCcWordFileName: preWordName,
-                    preCcPdfFileName: prePdfName,
+                    preCcWordFileName: undefined,
+                    preCcPdfFileName: undefined,
+                    signedPdfFileName: result.postCcPdfFileName,
+                    signedPdfBase64: result.postCcPdfDataUrl,
+                    finalWordFileName: result.postCcWordFileName,
+                    finalWordBase64: result.postCcWordDataUrl,
                     postCcWordFileName: result.postCcWordFileName,
                     postCcWordBase64: result.postCcWordDataUrl,
                     postCcPdfFileName: result.postCcPdfFileName,
                     postCcPdfBase64: result.postCcPdfDataUrl,
                     fileRevisions: [
-                      ...d.fileRevisions,
+                      ...d.fileRevisions.filter((r) => r.ccStage !== 'pre_cc'),
                       {
                         id: `frev-cc-${Date.now()}`,
                         version: d.version,
-                        stageLabel: `Hasil Proses CC Resmi (${stampCode}) — Word Editable & PDF`,
+                        stageLabel: `Hasil Pemberian ${copyLabel} — Word Editable & PDF`,
                         wordFileName: result.postCcWordFileName,
                         pdfFileName: result.postCcPdfFileName,
-                        isSignedScan: true,
+                        isSignedScan: policy.requiresSignedScan,
                         ccStage: 'post_cc',
                         uploadedBy: currentUser.name,
                         uploadedAt: nowLabel,
-                        note: `Menggunakan aset CC resmi "${officialCcAsset.fileName}" pada posisi kanan bawah (proporsi asli). Versi sebelum CC (${preWordName} & ${prePdfName}) tetap tersimpan.`,
+                        note: `Stempel resmi ${copyLabel} terpasang pada berkas final Word editable & PDF.`,
                       },
                     ],
                     history: [
@@ -2262,7 +3260,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                         actorName: currentUser.name,
                         actorRole: currentUser.title,
                         timestamp: nowLabel,
-                        note: `Proses CC resmi (${stampCode}) selesai pada berkas Word editable & PDF. Menunggu kelengkapan UMAN sebelum rilis final.`,
+                        note: `Pemberian ${copyLabel} selesai pada berkas Word editable & PDF oleh Admin QR.`,
                       },
                     ],
                   }
@@ -2275,17 +3273,17 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         addToast({
           type: 'success',
-          title: 'Proses CC Berhasil pada Word & PDF',
-          description: `Versi sebelum CC & sesudah CC (${stampCode}) tersimpan. Lengkapi Input/Upload UMAN untuk merilis dokumen.`,
+          title: `${copyLabel} Berhasil Disimpan Final`,
+          description: 'Berkas Word editable & PDF berstempel telah tersimpan sebagai versi final.',
         });
         return { ok: true };
       } catch (err) {
-        const error = err instanceof Error ? err.message : 'Gagal memproses stempel CC pada berkas.';
-        addToast({ type: 'error', title: 'Gagal Proses CC', description: error });
+        const error = err instanceof Error ? err.message : 'Gagal memproses stempel CC / UNCC pada berkas.';
+        addToast({ type: 'error', title: 'Gagal Proses Copy', description: error });
         return { ok: false, error };
       }
     },
-    [currentUser, state.documents, officialCcAsset, addToast]
+    [currentUser, state.documents, officialCcAsset, officialUcAsset, addToast]
   );
 
   const verifyAndReleaseDocument: AppStoreValue['verifyAndReleaseDocument'] = useCallback(
@@ -2322,12 +3320,19 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, error };
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
+      const policy = getDocumentWorkflowPolicy(target.category);
       const ccList = payload.ccUnits.length > 0 ? payload.ccUnits : target.ccUnits;
-      const stamp =
-        payload.controlCopyStampCode.trim() ||
-        target.controlCopyStampCode ||
-        `CC-QR-${new Date().getFullYear()}-${String(target.sequenceNumber).padStart(3, '0')}`;
+      const copyLabel = target.copyStampType === 'uncc' ? 'UNCC' : 'CC';
+
+      const releaseSummaryParts = ['verifikasi tanda tangan sesuai kategori'];
+      if (policy.requiresControlCopy) {
+        releaseSummaryParts.push(`pemberian ${copyLabel} resmi`);
+      }
+      if (policy.requiresSocialization) {
+        releaseSummaryParts.push('sosialisasi Portal UMAN');
+      }
+      const releaseSummaryText = releaseSummaryParts.join(', ');
 
       setState((prev) => {
         const doc = prev.documents.find((d) => d.id === docId);
@@ -2338,9 +3343,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           actor: currentUser,
           action: 'release',
           timestamp: nowLabel,
-          previousStatus: 'Menunggu Verifikasi Dokumen Bertanda Tangan',
+          previousStatus: 'Menunggu Verifikasi & Finalisasi QR',
           newStatus: 'Berlaku (Aktif)',
-          details: `Admin QR menyelesaikan seluruh tahapan (3 TTD manual terverifikasi, CC resmi ${stamp} pada Word & PDF, dan UMAN tercatat) lalu merilis dokumen ke unit: ${ccList.join(', ')}.`,
+          details: `Admin QR menyelesaikan ${releaseSummaryText}, lalu merilis dokumen ke unit: ${ccList.join(', ')}.`,
         });
 
         const releaseNotif = makeWorkflowEvent({
@@ -2349,7 +3354,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           actorName: currentUser.name,
           badgeLabel: 'Dokumen Rilis Resmi',
           title: `Dokumen Berhasil Dirilis: ${doc.title}`,
-          description: `${doc.docNumber} (${stamp}) resmi rilis & berlaku aktif untuk seluruh unit terkait.`,
+          description: policy.requiresControlCopy
+            ? `${doc.docNumber} (${copyLabel}) resmi rilis & berlaku aktif untuk seluruh unit terkait.`
+            : `${doc.docNumber} (${policy.displayLabel}) resmi rilis & berlaku aktif untuk seluruh unit terkait.`,
           severity: 'info',
           targetAction: 'document_detail',
           timestamp: nowLabel,
@@ -2364,18 +3371,31 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   stage: 'evaluation',
                   workflowSubStatus: 'rilis',
                   distributed: true,
-                  controlCopyStampCode: stamp,
+                  controlCopyStampCode: undefined,
                   ccUnits: ccList,
                   distributedAt: d.ccAppliedAt || nowLabel,
-                  socialized: true,
-                  linkedUmandId: payload.linkedUmandId || d.linkedUmandId || linkedUmand?.id,
-                  socializedAt: d.socializedAt || nowLabel,
-                  socializedBy: d.socializedBy || linkedUmand?.submittedBy || currentUser.name,
+                  socialized: policy.requiresSocialization ? true : d.socialized,
+                  linkedUmandId: policy.requiresSocialization
+                    ? payload.linkedUmandId || d.linkedUmandId || linkedUmand?.id
+                    : d.linkedUmandId,
+                  socializedAt: policy.requiresSocialization
+                    ? d.socializedAt || nowLabel
+                    : d.socializedAt,
+                  socializedBy: policy.requiresSocialization
+                    ? d.socializedBy || linkedUmand?.submittedBy || currentUser.name
+                    : d.socializedBy,
                   releasedAt: nowLabel,
                   releasedBy: currentUser.name,
                   lastReviewedAt: nowLabel.slice(0, 10),
-                  fileName: d.postCcPdfFileName || d.signedPdfFileName || d.fileName,
-                  uploadedPdfBase64: d.postCcPdfBase64 || d.signedPdfBase64 || d.uploadedPdfBase64,
+                  fileName:
+                    (policy.requiresControlCopy ? d.postCcPdfFileName : undefined) ||
+                    d.signedPdfFileName ||
+                    d.pdfFileName ||
+                    d.fileName,
+                  uploadedPdfBase64:
+                    (policy.requiresControlCopy ? d.postCcPdfBase64 : undefined) ||
+                    d.signedPdfBase64 ||
+                    d.uploadedPdfBase64,
                   history: [
                     ...d.history,
                     {
@@ -2383,7 +3403,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       actorName: currentUser.name,
                       actorRole: currentUser.title,
                       timestamp: nowLabel,
-                      note: `Verifikasi 3 TTD manual, proses CC resmi (${stamp}), dan catatan Portal UMAN selesai. Dokumen resmi RILIS & BERLAKU AKTIF.`,
+                      note: `Tahap ${releaseSummaryText} selesai. Dokumen resmi RILIS & BERLAKU AKTIF.`,
                     },
                   ],
                 }
@@ -2397,7 +3417,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       addToast({
         type: 'success',
         title: 'Dokumen Resmi Rilis & Berlaku Aktif',
-        description: `Stempel Control Copy ${stamp} & bukti UMAN terverifikasi. Dokumen dapat diakses seluruh unit.`,
+        description: `Tahap ${releaseSummaryText} terverifikasi. Dokumen dapat diakses seluruh unit.`,
       });
 
       return { ok: true };
@@ -2408,7 +3428,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const recordDocumentAccess = useCallback(
     (docId: string, action: 'view' | 'preview' | 'download') => {
       if (!currentUser) return;
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       setState((prev) => {
         const target = prev.documents.find((d) => d.id === docId);
         if (!target) return prev;
@@ -2459,8 +3479,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const runPeriodicEvaluation = useCallback(
     (docId: string, decision: 'revision' | 'obsolete', reason: string) => {
       if (!currentUser) return;
-      const nowIso = new Date().toISOString();
-      const nowLabel = nowIso.slice(0, 16).replace('T', ' ');
+      const nowIso = currentUtcTimestamp();
+      const nowLabel = nowIso;
       setState((prev) => {
         const target = prev.documents.find((d) => d.id === docId);
         let auditEntry: DocumentAuditEntry | null = null;
@@ -2512,8 +3532,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const markAnnualReviewVerified = useCallback(
     (docId: string, note: string) => {
       if (!currentUser) return;
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
-      const today = nowLabel.slice(0, 10);
+      const nowLabel = currentUtcTimestamp();
+      const today = currentWibToday();
       setState((prev) => {
         const target = prev.documents.find((d) => d.id === docId);
         const auditEntry = target
@@ -2559,32 +3579,155 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [currentUser, addToast]
   );
 
+  const persistUmandEvidenceMap = (
+    umandId: string,
+    payloads: UmandEvidenceUploadMap | undefined,
+    existingFiles: Partial<Record<UmandEvidenceCategory, UmandPdfAttachment[]>> | undefined,
+    nowLabel: string,
+    actorName: string
+  ): Partial<Record<UmandEvidenceCategory, UmandPdfAttachment[]>> | undefined => {
+    if (!payloads) return existingFiles;
+    const next: Partial<Record<UmandEvidenceCategory, UmandPdfAttachment[]>> = {
+      ...(existingFiles ?? {}),
+    };
+    const categories: UmandEvidenceCategory[] = [
+      'undangan',
+      'materi',
+      'daftar_hadir',
+      'notulen',
+      'dokumentasi',
+    ];
+    for (const cat of categories) {
+      const incoming = payloads[cat];
+      if (!incoming) continue;
+      const savedList: UmandPdfAttachment[] = [];
+      for (const item of incoming) {
+        const cleanName = item.fileName.trim();
+        if (!cleanName || !isValidNotulenPdfFileName(cleanName)) continue;
+        const fileId = item.id || `f-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+        const vaultKey = item.vaultKey || buildUmandEvidenceVaultKey(umandId, cat, fileId);
+        if (item.dataUrl) {
+          void putVaultFile({
+            key: vaultKey,
+            fileName: cleanName,
+            mimeType: 'application/pdf',
+            dataUrl: item.dataUrl.startsWith('data:')
+              ? item.dataUrl
+              : `data:application/pdf;base64,${item.dataUrl}`,
+            updatedAt: nowLabel,
+          });
+        }
+        savedList.push({
+          id: fileId,
+          fileName: cleanName,
+          vaultKey,
+          uploadedAt: nowLabel,
+          uploadedBy: actorName,
+          sizeBytes: item.sizeBytes,
+        });
+      }
+      next[cat] = savedList;
+    }
+    return next;
+  };
+
   const createUmand: AppStoreValue['createUmand'] = useCallback(
     (input) => {
-      const today = new Date().toISOString().slice(0, 10);
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const today = currentWibToday();
+      const nowLabel = currentUtcTimestamp();
       const linkedDoc = input.relatedDocId
         ? state.documents.find((d) => d.id === input.relatedDocId)
         : undefined;
 
+      const { notulenPdfDataUrl, paketPdfDataUrl, evidencePayloads, ...restInput } = input;
+      const newId = `umd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const actorName = currentUser?.name ?? 'User Unit';
+      const isPaketMode = restInput.inputMode === 'upload';
+
+      const evidenceFiles = isPaketMode
+        ? undefined
+        : persistUmandEvidenceMap(newId, evidencePayloads, restInput.evidenceFiles, nowLabel, actorName);
+
+      let paketPdfVaultKey = restInput.paketPdfVaultKey;
+      const cleanBundleName = restInput.uploadedBundleFile?.trim() || undefined;
+      if (isPaketMode && cleanBundleName && paketPdfDataUrl && isValidNotulenPdfFileName(cleanBundleName)) {
+        paketPdfVaultKey = buildUmandPaketVaultKey(newId);
+        void putVaultFile({
+          key: paketPdfVaultKey,
+          fileName: cleanBundleName,
+          mimeType: 'application/pdf',
+          dataUrl: paketPdfDataUrl.startsWith('data:')
+            ? paketPdfDataUrl
+            : `data:application/pdf;base64,${paketPdfDataUrl}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const firstNotulenFromEvidence = evidenceFiles?.notulen?.[0];
+      const cleanNotulenName = isPaketMode
+        ? undefined
+        : firstNotulenFromEvidence?.fileName || restInput.notulenPdfFileName?.trim() || undefined;
+      let notulenVaultKey: string | undefined = isPaketMode
+        ? undefined
+        : firstNotulenFromEvidence?.vaultKey;
+
+      if (!isPaketMode && !notulenVaultKey && cleanNotulenName && notulenPdfDataUrl && isValidNotulenPdfFileName(cleanNotulenName)) {
+        notulenVaultKey = buildUmandNotulenVaultKey(newId);
+        void putVaultFile({
+          key: notulenVaultKey,
+          fileName: cleanNotulenName,
+          mimeType: 'application/pdf',
+          dataUrl: notulenPdfDataUrl.startsWith('data:')
+            ? notulenPdfDataUrl
+            : `data:application/pdf;base64,${notulenPdfDataUrl}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const undanganNames = evidenceFiles?.undangan?.map((f) => f.fileName).join(', ');
+      const materiNames = evidenceFiles?.materi?.map((f) => f.fileName).join(', ');
+      const absensiNames = evidenceFiles?.daftar_hadir?.map((f) => f.fileName).join(', ');
+      const dokumentasiNames = evidenceFiles?.dokumentasi?.map((f) => f.fileName).join(', ');
+
       const record: UmandRecord = {
-        ...input,
-        dokumentasiFile: input.dokumentasiFile?.trim() || '',
-        relatedDocNumber: input.relatedDocNumber ?? linkedDoc?.docNumber,
-        relatedDocTitle: input.relatedDocTitle ?? linkedDoc?.title,
-        relatedDocCategory: input.relatedDocCategory ?? linkedDoc?.category,
-        relatedDocVersion: input.relatedDocVersion ?? linkedDoc?.version,
-        relatedDocDate: input.relatedDocDate ?? linkedDoc?.effectiveDate,
-        inputMode: input.inputMode ?? 'input',
-        picEmail: input.picEmail ?? currentUser?.email,
+        ...restInput,
+        undanganFile: isPaketMode
+          ? cleanBundleName || restInput.undanganFile
+          : undanganNames || restInput.undanganFile,
+        materiFile: isPaketMode
+          ? cleanBundleName || restInput.materiFile
+          : materiNames || restInput.materiFile,
+        absensiFile: isPaketMode
+          ? cleanBundleName || restInput.absensiFile
+          : absensiNames || restInput.absensiFile,
+        notulenSummary: isPaketMode
+          ? `Paket UMAN Lengkap (PDF): ${cleanBundleName || '-'}`
+          : restInput.notulenSummary?.trim() ||
+            (cleanNotulenName ? `Formulir Notulen (PDF): ${cleanNotulenName}` : ''),
+        notulenPdfFileName: cleanNotulenName,
+        notulenPdfVaultKey: notulenVaultKey,
+        uploadedBundleFile: isPaketMode ? cleanBundleName : undefined,
+        paketPdfVaultKey,
+        evidenceFiles,
+        sourceModule: restInput.sourceModule ?? 'portal_uman',
+        dokumentasiFile: isPaketMode ? '' : dokumentasiNames || restInput.dokumentasiFile?.trim() || '',
+        relatedDocNumber: restInput.relatedDocNumber ?? linkedDoc?.docNumber,
+        relatedDocTitle: restInput.relatedDocTitle ?? linkedDoc?.title,
+        relatedDocCategory: restInput.relatedDocCategory ?? linkedDoc?.category,
+        relatedDocVersion: restInput.relatedDocVersion ?? linkedDoc?.version,
+        relatedDocDate: restInput.relatedDocDate ?? linkedDoc?.effectiveDate,
+        inputMode: restInput.inputMode ?? 'input',
+        picEmail: restInput.picEmail ?? currentUser?.email,
         ccStatusSnapshot:
-          input.ccStatusSnapshot ??
+          restInput.ccStatusSnapshot ??
           (linkedDoc?.ccCompleted
-            ? `CC Selesai (${linkedDoc.controlCopyStampCode || 'Resmi'})`
+            ? linkedDoc.copyStampType === 'uncc'
+              ? 'UNCC Selesai'
+              : 'CC Selesai'
             : 'Belum CC'),
         socializationStatusSnapshot: 'Tercatat di Portal UMAN',
-        id: `umd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        submittedBy: currentUser?.name ?? 'User Unit',
+        id: newId,
+        submittedBy: actorName,
         createdAt: today,
       };
       setState((prev) => ({
@@ -2624,36 +3767,45 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, error: 'Dokumen sumber tidak ditemukan.' };
       }
       const isAllowed =
-        currentUser.role === 'admin_qr' ||
-        (canCreateRegulation(currentUser) && currentUser.unit === target.unit);
+        currentUser.role === 'admin_qr' || canInputForUnit(currentUser, target.unit);
       if (!isAllowed) {
         const error =
-          'Hanya Admin QR atau KANIT unit pemilik dokumen yang dapat menginput / mengunggah UMAN untuk dokumen ini.';
+          'Hanya Admin QR, Approver (KADEPT/KADIV) pembina unit, atau KANIT unit pemilik dokumen yang dapat menginput / mengunggah UMAN untuk dokumen ini.';
         addToast({ type: 'warning', title: 'Akses Ditolak', description: error });
         return { ok: false, error };
       }
 
-      if (!input.eventTitle.trim() || !input.notulenSummary.trim()) {
-        return { ok: false, error: 'Judul kegiatan dan ringkasan notulen UMAN wajib diisi.' };
-      }
-      if (
-        input.mode === 'input' &&
-        (!input.undanganFile.trim() || !input.materiFile.trim() || !input.absensiFile.trim())
-      ) {
-        return {
-          ok: false,
-          error:
-            'Elemen wajib UMAN (Undangan, Materi, Absensi, dan Notulen) wajib dilengkapi. Dokumentasi Foto bersifat opsional.',
-        };
-      }
-      if (input.mode === 'upload' && !input.uploadedBundleFile?.trim()) {
-        return {
-          ok: false,
-          error: 'Pilih berkas bukti UMAN untuk diunggah terlebih dahulu.',
-        };
+      if (!input.eventTitle.trim()) {
+        return { ok: false, error: 'Judul kegiatan UMAN wajib diisi.' };
       }
 
-      // Duplicate / double-submit protection: check existing active UMAN for this document
+      const isPaketMode = input.mode === 'upload';
+      if (isPaketMode) {
+        const bundleName = input.uploadedBundleFile?.trim() || '';
+        if (!bundleName || !isValidNotulenPdfFileName(bundleName)) {
+          return {
+            ok: false,
+            error: 'Unggah 1 file Paket UMAN lengkap dalam format PDF (.pdf).',
+          };
+        }
+      } else {
+        const ev = input.evidencePayloads;
+        const hasUndangan = Boolean(ev?.undangan?.length || input.undanganFile.trim());
+        const hasMateri = Boolean(ev?.materi?.length || input.materiFile.trim());
+        const hasAbsensi = Boolean(ev?.daftar_hadir?.length || input.absensiFile.trim());
+        const hasNotulen = Boolean(
+          ev?.notulen?.length || input.notulenPdfFileName?.trim() || input.notulenSummary?.trim()
+        );
+        if (!hasUndangan || !hasMateri || !hasAbsensi || !hasNotulen) {
+          return {
+            ok: false,
+            error:
+              'Bukti kegiatan wajib UMAN (Undangan PDF, Materi PDF, Daftar Hadir/Absensi PDF, dan Notulen PDF) harus diunggah.',
+          };
+        }
+      }
+
+      // Duplicate / double-submit protection
       const existingActive = state.umands.find(
         (u) => u.relatedDocId === docId && !u.cancelledAt
       );
@@ -2670,12 +3822,54 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: true, record: existingActive, deduplicated: true };
       }
 
-      const today = new Date().toISOString().slice(0, 10);
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const today = currentWibToday();
+      const nowLabel = currentUtcTimestamp();
       const bundleName = input.uploadedBundleFile?.trim() || '';
+      const newId = `umd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+
+      const evidenceFiles = isPaketMode
+        ? undefined
+        : persistUmandEvidenceMap(newId, input.evidencePayloads, undefined, nowLabel, currentUser.name);
+
+      let paketPdfVaultKey: string | undefined;
+      if (isPaketMode && bundleName && input.paketPdfDataUrl) {
+        paketPdfVaultKey = buildUmandPaketVaultKey(newId);
+        void putVaultFile({
+          key: paketPdfVaultKey,
+          fileName: bundleName,
+          mimeType: 'application/pdf',
+          dataUrl: input.paketPdfDataUrl.startsWith('data:')
+            ? input.paketPdfDataUrl
+            : `data:application/pdf;base64,${input.paketPdfDataUrl}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const firstNotulen = evidenceFiles?.notulen?.[0];
+      const cleanNotulenName = isPaketMode
+        ? ''
+        : firstNotulen?.fileName || input.notulenPdfFileName?.trim() || '';
+      let notulenVaultKey: string | undefined = isPaketMode ? undefined : firstNotulen?.vaultKey;
+      if (!isPaketMode && !notulenVaultKey && cleanNotulenName && input.notulenPdfDataUrl) {
+        notulenVaultKey = buildUmandNotulenVaultKey(newId);
+        void putVaultFile({
+          key: notulenVaultKey,
+          fileName: cleanNotulenName,
+          mimeType: 'application/pdf',
+          dataUrl: input.notulenPdfDataUrl.startsWith('data:')
+            ? input.notulenPdfDataUrl
+            : `data:application/pdf;base64,${input.notulenPdfDataUrl}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const undanganNames = evidenceFiles?.undangan?.map((f) => f.fileName).join(', ');
+      const materiNames = evidenceFiles?.materi?.map((f) => f.fileName).join(', ');
+      const absensiNames = evidenceFiles?.daftar_hadir?.map((f) => f.fileName).join(', ');
+      const dokumentasiNames = evidenceFiles?.dokumentasi?.map((f) => f.fileName).join(', ');
 
       const record: UmandRecord = {
-        id: `umd-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        id: newId,
         eventTitle: input.eventTitle.trim(),
         unit: target.unit,
         eventDate: input.eventDate || today,
@@ -2687,17 +3881,33 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         relatedDocVersion: target.version,
         relatedDocDate: target.effectiveDate,
         inputMode: input.mode,
-        uploadedBundleFile: bundleName || undefined,
+        sourceModule: 'document_release',
+        uploadedBundleFile: isPaketMode ? bundleName || undefined : undefined,
+        paketPdfVaultKey,
+        evidenceFiles,
         picEmail: currentUser.email,
         ccStatusSnapshot: target.ccCompleted
-          ? `CC Selesai (${target.controlCopyStampCode || 'Resmi'})`
+          ? target.copyStampType === 'uncc'
+            ? 'UNCC Selesai'
+            : 'CC Selesai'
           : 'Menunggu CC',
         socializationStatusSnapshot: 'Tercatat di Portal UMAN',
-        undanganFile: input.undanganFile.trim() || bundleName || `Undangan_${target.docNumber}.pdf`,
-        materiFile: input.materiFile.trim() || bundleName || `Materi_${target.docNumber}.pdf`,
-        absensiFile: input.absensiFile.trim() || bundleName || `Absensi_${target.docNumber}.pdf`,
-        notulenSummary: input.notulenSummary.trim(),
-        dokumentasiFile: input.dokumentasiFile?.trim() || '',
+        undanganFile: isPaketMode
+          ? bundleName
+          : undanganNames || input.undanganFile.trim() || `Undangan_${target.docNumber}.pdf`,
+        materiFile: isPaketMode
+          ? bundleName
+          : materiNames || input.materiFile.trim() || `Materi_${target.docNumber}.pdf`,
+        absensiFile: isPaketMode
+          ? bundleName
+          : absensiNames || input.absensiFile.trim() || `Absensi_${target.docNumber}.pdf`,
+        notulenSummary: isPaketMode
+          ? `Paket UMAN Lengkap (PDF): ${bundleName}`
+          : input.notulenSummary?.trim() ||
+            (cleanNotulenName ? `Formulir Notulen (PDF): ${cleanNotulenName}` : ''),
+        notulenPdfFileName: cleanNotulenName || undefined,
+        notulenPdfVaultKey: notulenVaultKey,
+        dokumentasiFile: isPaketMode ? '' : dokumentasiNames || input.dokumentasiFile?.trim() || '',
         participantCount: Math.max(1, Number(input.participantCount) || 1),
         submittedBy: currentUser.name,
         createdAt: today,
@@ -2715,7 +3925,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           previousStatus: doc.linkedUmandId ? 'UMAN Sebelumnya' : 'Belum UMAN',
           newStatus: 'UMAN Tercatat di Portal UMAN',
           details: `${
-            input.mode === 'upload' ? 'Upload UMAN' : 'Input UMAN Baru'
+            input.mode === 'upload' ? 'Upload Paket UMAN' : 'Upload Bukti UMAN Individual (PDF)'
           } "${record.eventTitle}" (${record.eventDate}) tercatat otomatis ke Portal UMAN dan terhubung ke dokumen ${doc.docNumber}.`,
         });
 
@@ -2750,7 +3960,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       actorRole: currentUser.title,
                       timestamp: nowLabel,
                       note: `${
-                        input.mode === 'upload' ? 'Upload UMAN' : 'Input UMAN Baru'
+                        input.mode === 'upload' ? 'Upload Paket UMAN' : 'Upload Bukti UMAN (PDF)'
                       } ("${record.eventTitle}") tersimpan otomatis di Portal UMAN dan terhubung dengan dokumen.`,
                     },
                   ],
@@ -2779,13 +3989,88 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!existing) return { ok: false, error: 'Data UMAN tidak ditemukan.' };
 
       const isAllowed =
-        currentUser.role === 'admin_qr' ||
-        (canCreateRegulation(currentUser) && currentUser.unit === existing.unit);
+        currentUser.role === 'admin_qr' || canInputForUnit(currentUser, existing.unit);
       if (!isAllowed) {
         return { ok: false, error: 'Anda tidak berwenang mengubah data UMAN unit ini.' };
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const {
+        notulenPdfDataUrl,
+        removeNotulenPdf,
+        paketPdfDataUrl,
+        removePaketPdf,
+        evidencePayloads,
+        ...cleanPatch
+      } = patch;
+      if (cleanPatch.notulenPdfFileName && !isValidNotulenPdfFileName(cleanPatch.notulenPdfFileName)) {
+        return { ok: false, error: 'Formulir Notulen wajib berformat PDF (.pdf).' };
+      }
+      if (cleanPatch.uploadedBundleFile && !isValidNotulenPdfFileName(cleanPatch.uploadedBundleFile)) {
+        return { ok: false, error: 'File Paket UMAN wajib berformat PDF (.pdf).' };
+      }
+
+      const nowLabel = currentUtcTimestamp();
+      const nextEvidenceFiles = evidencePayloads
+        ? persistUmandEvidenceMap(
+            umandId,
+            evidencePayloads,
+            cleanPatch.evidenceFiles ?? existing.evidenceFiles,
+            nowLabel,
+            currentUser.name
+          )
+        : cleanPatch.evidenceFiles ?? existing.evidenceFiles;
+
+      let nextPaketVaultKey = existing.paketPdfVaultKey;
+      let nextBundleName =
+        cleanPatch.uploadedBundleFile !== undefined
+          ? cleanPatch.uploadedBundleFile
+          : existing.uploadedBundleFile;
+      if (removePaketPdf) {
+        if (existing.paketPdfVaultKey) {
+          void deleteVaultFile(existing.paketPdfVaultKey);
+        }
+        nextPaketVaultKey = undefined;
+        nextBundleName = undefined;
+      } else if (nextBundleName && paketPdfDataUrl) {
+        nextPaketVaultKey = buildUmandPaketVaultKey(umandId);
+        void putVaultFile({
+          key: nextPaketVaultKey,
+          fileName: nextBundleName,
+          mimeType: 'application/pdf',
+          dataUrl: paketPdfDataUrl.startsWith('data:')
+            ? paketPdfDataUrl
+            : `data:application/pdf;base64,${paketPdfDataUrl}`,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const firstNotulen = nextEvidenceFiles?.notulen?.[0];
+      let nextVaultKey = firstNotulen?.vaultKey ?? existing.notulenPdfVaultKey;
+      let nextPdfName =
+        firstNotulen?.fileName ??
+        (cleanPatch.notulenPdfFileName !== undefined
+          ? cleanPatch.notulenPdfFileName
+          : existing.notulenPdfFileName);
+
+      if (removeNotulenPdf) {
+        if (existing.notulenPdfVaultKey) {
+          void deleteVaultFile(existing.notulenPdfVaultKey);
+        }
+        nextVaultKey = undefined;
+        nextPdfName = undefined;
+      } else if (nextPdfName && notulenPdfDataUrl) {
+        nextVaultKey = buildUmandNotulenVaultKey(umandId);
+        void putVaultFile({
+          key: nextVaultKey,
+          fileName: nextPdfName,
+          mimeType: 'application/pdf',
+          dataUrl: notulenPdfDataUrl.startsWith('data:')
+            ? notulenPdfDataUrl
+            : `data:application/pdf;base64,${notulenPdfDataUrl}`,
+          updatedAt: nowLabel,
+        });
+      }
+
       setState((prev) => {
         const linkedDoc = existing.relatedDocId
           ? prev.documents.find((d) => d.id === existing.relatedDocId)
@@ -2796,14 +4081,42 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               actor: currentUser,
               action: 'edit',
               timestamp: nowLabel,
-              details: `Perubahan data Portal UMAN (${existing.id}): judul "${patch.eventTitle ?? existing.eventTitle}", tanggal ${patch.eventDate ?? existing.eventDate}.`,
+              details: `Perubahan data Portal UMAN (${existing.id}): judul "${cleanPatch.eventTitle ?? existing.eventTitle}", tanggal ${cleanPatch.eventDate ?? existing.eventDate}.`,
             })
           : null;
+
+        const undanganNames = nextEvidenceFiles?.undangan?.map((f) => f.fileName).join(', ');
+        const materiNames = nextEvidenceFiles?.materi?.map((f) => f.fileName).join(', ');
+        const absensiNames = nextEvidenceFiles?.daftar_hadir?.map((f) => f.fileName).join(', ');
+        const dokumentasiNames = nextEvidenceFiles?.dokumentasi?.map((f) => f.fileName).join(', ');
 
         return {
           ...prev,
           umands: prev.umands.map((u) =>
-            u.id === umandId ? { ...u, ...patch, updatedAt: nowLabel } : u
+            u.id === umandId
+              ? {
+                  ...u,
+                  ...cleanPatch,
+                  evidenceFiles: nextEvidenceFiles,
+                  uploadedBundleFile: nextBundleName,
+                  paketPdfVaultKey: nextPaketVaultKey,
+                  undanganFile: undanganNames || cleanPatch.undanganFile || u.undanganFile,
+                  materiFile: materiNames || cleanPatch.materiFile || u.materiFile,
+                  absensiFile: absensiNames || cleanPatch.absensiFile || u.absensiFile,
+                  dokumentasiFile:
+                    dokumentasiNames !== undefined
+                      ? dokumentasiNames
+                      : cleanPatch.dokumentasiFile ?? u.dokumentasiFile,
+                  notulenPdfFileName: nextPdfName,
+                  notulenPdfVaultKey: nextVaultKey,
+                  notulenSummary: removeNotulenPdf
+                    ? ''
+                    : nextPdfName
+                    ? `Formulir Notulen (PDF): ${nextPdfName}`
+                    : cleanPatch.notulenSummary ?? u.notulenSummary,
+                  updatedAt: nowLabel,
+                }
+              : u
           ),
           auditLogs: auditEntry ? [auditEntry, ...prev.auditLogs].slice(0, 300) : prev.auditLogs,
         };
@@ -2828,13 +4141,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return { ok: false, error: 'Dokumen atau data UMAN tidak ditemukan.' };
       }
       const isAllowed =
-        currentUser.role === 'admin_qr' ||
-        (canCreateRegulation(currentUser) && currentUser.unit === targetDoc.unit);
+        currentUser.role === 'admin_qr' || canInputForUnit(currentUser, targetDoc.unit);
       if (!isAllowed) {
         return { ok: false, error: 'Anda tidak berwenang membatalkan tautan UMAN dokumen ini.' };
       }
 
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       const cleanReason = reason.trim() || 'Pembatalan / perbaikan data sosialisasi UMAN.';
 
       setState((prev) => {
@@ -2998,8 +4310,18 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const downloadUncontrolledCopyPdf: AppStoreValue['downloadUncontrolledCopyPdf'] = useCallback(
     async (docId) => {
+      if (!currentUser || !canManageCopyStamps(currentUser)) {
+        const error = 'Hanya Admin Departemen QR yang berwenang memberikan dan mengunduh Uncontrolled Copy (UNCC).';
+        addToast({ type: 'warning', title: 'Khusus Admin QR', description: error });
+        return { ok: false, error };
+      }
       const target = state.documents.find((d) => d.id === docId);
       if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
+      if (!getDocumentWorkflowPolicy(target.category).requiresControlCopy) {
+        const error = `Uncontrolled Copy (UNCC) hanya berlaku untuk kategori SPO dan Kebijakan, tidak untuk ${target.category}.`;
+        addToast({ type: 'warning', title: 'Tidak Berlaku untuk Kategori Ini', description: error });
+        return { ok: false, error };
+      }
       const ucAsset = officialUcAsset ?? (await loadOfficialUcAsset());
       if (!ucAsset) {
         return { ok: false, error: 'Aset resmi UNCONTROLLED COPY belum tersedia.' };
@@ -3007,36 +4329,37 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       try {
         let sourcePdf =
-          target.signedPdfBase64 ||
-          target.pdfFileBase64 ||
-          target.uploadedPdfBase64 ||
           (await getVaultFile(buildDocFileVaultKey(docId, 'pre_cc_pdf')))?.dataUrl ||
           (await getVaultFile(buildDocFileVaultKey(docId, 'signed_pdf')))?.dataUrl ||
-          (await getVaultFile(buildDocFileVaultKey(docId, 'draft_pdf')))?.dataUrl;
+          target.signedPdfBase64 ||
+          (await getVaultFile(buildDocFileVaultKey(docId, 'draft_pdf')))?.dataUrl ||
+          target.pdfFileBase64 ||
+          target.uploadedPdfBase64;
 
         if (!sourcePdf && target.spoData) {
           sourcePdf = await generateSpoPdfDataUri(target.spoData);
         }
         if (!sourcePdf) {
-          const { buildDocumentPreviewPdfBytes } = await import('../utils/pdfService');
-          const bytes = buildDocumentPreviewPdfBytes(target);
-          sourcePdf = `data:application/pdf;base64,${uint8ArrayToBase64(bytes)}`;
+          const error = 'Belum ada file PDF asli yang diunggah untuk dokumen ini.';
+          addToast({ type: 'warning', title: 'File PDF Belum Diunggah', description: error });
+          return { ok: false, error };
         }
 
         const rawBytes = base64ToUint8Array(sourcePdf);
         const stampedBytes = await applyUcStampToPdfBytes(rawBytes, ucAsset);
         const dataUrl = `data:application/pdf;base64,${uint8ArrayToBase64(stampedBytes)}`;
-        const slug = sanitizeFileSlug(target.docNumber, target.title);
-        triggerFileDownloadFromDataUrl(dataUrl, `${slug}_UNCONTROLLED_COPY.pdf`);
+        const baseName = buildTitleSyncedFileName(target.title, undefined, '.pdf').replace(/\.pdf$/i, '');
+        const ucFileName = `${baseName}_UNCONTROLLED_COPY.pdf`;
+        triggerFileDownloadFromDataUrl(dataUrl, ucFileName);
 
         if (currentUser) {
-          const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+          const nowLabel = currentUtcTimestamp();
           const auditEntry = makeAuditEntry({
             doc: target,
             actor: currentUser,
             action: 'download',
             timestamp: nowLabel,
-            details: `Mengunduh salinan PDF berstempel resmi UNCONTROLLED COPY (${slug}_UNCONTROLLED_COPY.pdf).`,
+            details: `Mengunduh salinan PDF berstempel resmi UNCONTROLLED COPY (${ucFileName}).`,
           });
           setState((prev) => ({
             ...prev,
@@ -3047,7 +4370,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         addToast({
           type: 'info',
           title: 'UNCONTROLLED COPY Diunduh',
-          description: `${slug}_UNCONTROLLED_COPY.pdf — salinan referensi tidak terkendali.`,
+          description: `${ucFileName} — salinan referensi tidak terkendali.`,
         });
         return { ok: true };
       } catch {
@@ -3083,7 +4406,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         passwordSalt,
         id: `usr-${Date.now()}`,
         active: true,
-        createdAt: new Date().toISOString().slice(0, 10),
+        createdAt: currentWibToday(),
       };
       setState((prev) => ({
         ...prev,
@@ -3229,7 +4552,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     (input) => {
       const doc = state.documents.find((d) => d.id === input.docId);
       if (!doc) return;
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       const log: EmailReminderLog = {
         id: `rem-${Date.now()}`,
         docId: doc.id,
@@ -3264,7 +4587,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const syncWithGoogleAppsScript: AppStoreValue['syncWithGoogleAppsScript'] = useCallback(
     async (direction, retryOfId) => {
-      const nowLabel = new Date().toISOString().slice(0, 16).replace('T', ' ');
+      const nowLabel = currentUtcTimestamp();
       const webAppUrl = state.syncConfig.webAppUrl.trim();
       if (!webAppUrl) {
         const msg = 'Masukkan Web App URL Google Apps Script terlebih dahulu sebelum melakukan sinkronisasi.';
@@ -3522,6 +4845,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     createDocument,
     updateDocument,
     updateOfficialSpoMeta,
+    kanitReviseDocument,
+    qrUpdateDocument,
     approverUpdateDocument,
     submitDraftToApprover,
     submitApproverDecision,
@@ -3534,6 +4859,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     applyControlCopyStamp,
     downloadUncontrolledCopyPdf,
     resolveDocBinary,
+    resolveVaultBinaryByKey,
     recordDocumentAccess,
     runPeriodicEvaluation,
     markAnnualReviewVerified,

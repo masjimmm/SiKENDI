@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  AlertCircle,
   CheckCircle2,
   FileSearch,
   Loader2,
@@ -17,7 +16,11 @@ import {
   type HospitalUnit,
   type SmartSearchResponse,
 } from '../../types/qr';
-import { analyzeDocumentHealth, semanticIncidentSearch } from '../../utils/documentLogic';
+import {
+  analyzeDocumentHealth,
+  getDocumentCategoryLabel,
+  semanticIncidentSearch,
+} from '../../utils/documentLogic';
 import { DocumentDetailModal } from './DocumentDetailModal';
 import { PdfPreviewModal } from './PdfPreviewModal';
 
@@ -164,7 +167,7 @@ export const SmartSearchTab: React.FC = () => {
           </h2>
           <p className="mt-1 text-sm text-slate-600">
             Ketik skenario kejadian klinis, darurat fasilitas, nomor dokumen MHKN, atau kata kunci isi
-            SPO. Sistem akan merekomendasikan regulasi relevan beserta langkah tindakan cepat.
+            SPO. Sistem akan menampilkan dokumen regulasi paling relevan secara akurat.
           </p>
 
           <form onSubmit={handleSubmit} className="mt-4 space-y-3">
@@ -233,7 +236,7 @@ export const SmartSearchTab: React.FC = () => {
                 <option value="ALL">Semua Kategori</option>
                 {DOCUMENT_CATEGORIES.map((c) => (
                   <option key={c} value={c}>
-                    {c}
+                    {getDocumentCategoryLabel(c)}
                   </option>
                 ))}
               </select>
@@ -272,44 +275,13 @@ export const SmartSearchTab: React.FC = () => {
       )}
 
       {!loading && result && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Quick Clinical Action Summary */}
-          <div className="lg:col-span-5 glass-panel p-5 sm:p-6 space-y-4">
-            <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-100">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Ringkasan Tindakan Cepat</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Sumber:{' '}
-                  {result.mode === 'gemini'
-                    ? 'Analisis Cerdas Gemini'
-                    : 'Pencocokan Semantik & Tag Insiden Lokal'}
-                </p>
-              </div>
-              <AlertCircle className="w-5 h-5 text-[#0065A4] shrink-0" />
-            </div>
-
-            <p className="text-sm text-slate-700 leading-relaxed">{result.incidentSummary}</p>
-
-            <ol className="space-y-2.5 pt-1">
-              {result.quickActions.map((step, idx) => (
-                <li key={idx} className="flex items-start gap-2.5 text-sm text-slate-800">
-                  <span className="font-mono text-xs font-semibold text-[#004E82] bg-[#0065A4]/10 border border-[#0065A4]/20 rounded-full w-6 h-6 flex items-center justify-center shrink-0 mt-0.5">
-                    {idx + 1}
-                  </span>
-                  <span className="leading-relaxed">{step}</span>
-                </li>
-              ))}
-            </ol>
+        <div className="glass-panel p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <h3 className="text-base font-bold text-slate-900">
+              Dokumen Resmi yang Direkomendasikan ({matchedDocuments.length})
+            </h3>
+            <span className="text-xs text-slate-500">Diurutkan berdasarkan relevansi</span>
           </div>
-
-          {/* Ranked Document Matches */}
-          <div className="lg:col-span-7 glass-panel p-5 sm:p-6 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <h3 className="text-base font-bold text-slate-900">
-                Dokumen Resmi yang Direkomendasikan ({matchedDocuments.length})
-              </h3>
-              <span className="text-xs text-slate-500">Diurutkan berdasarkan relevansi</span>
-            </div>
 
             {matchedDocuments.length === 0 ? (
               <div className="py-10 text-center space-y-2">
@@ -373,7 +345,6 @@ export const SmartSearchTab: React.FC = () => {
                 })}
               </div>
             )}
-          </div>
         </div>
       )}
 

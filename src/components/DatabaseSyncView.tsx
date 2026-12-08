@@ -24,6 +24,7 @@ import {
 import { motion } from 'motion/react';
 import { useAppStore } from '../context/AppStore';
 import { GAS_CODE_GS, GAS_INDEX_HTML } from '../data/gasTemplates';
+import { formatWibDateTime } from '../utils/wibTime';
 import { PageHeroBanner } from './PageHeroBanner';
 
 type SyncTab = 'live' | 'schema' | 'code_gs' | 'index_html';
@@ -62,7 +63,7 @@ const DATABASE_SCHEMA_SPECS: SheetSchemaSpec[] = [
       { name: 'title / category / unit / version', type: 'STRING', desc: 'Judul, jenis regulasi, unit pemilik, versi (v1.0)' },
       { name: 'effectiveDate / expiryDate / lastReviewedAt', type: 'DATE (YYYY-MM-DD)', desc: 'Masa berlaku & evaluasi berkala' },
       { name: 'stage / workflowSubStatus', type: 'ENUM', desc: 'draft → approver_review → qr_review → ready_to_print → pending_verification → evaluation | archived' },
-      { name: 'controlCopyStampCode / ccUnits / ccCompleted', type: 'STRING / CSV / BOOL', desc: 'Kode register CC, unit penerima CC, status CC' },
+      { name: 'copyStampType / ccUnits / ccCompleted', type: 'ENUM / CSV / BOOL', desc: 'Jenis salinan (CC / UNCC), unit penerima, status selesai' },
       { name: 'ccAppliedAt / ccAppliedBy', type: 'DATETIME / STRING', desc: 'Tanggal & PIC pemasangan CC resmi' },
       { name: 'socialized / linkedUmandId / releasedAt / releasedBy', type: 'BOOL / FK / DATETIME', desc: 'Relasi UMAN & pengesahan rilis' },
     ],
@@ -733,7 +734,7 @@ export const DatabaseSyncView: React.FC = () => {
                     {displayedLogs.map((entry) => (
                       <tr key={entry.id} className="hover:bg-white/60">
                         <td className="py-2.5 px-4 font-mono tabular-nums whitespace-nowrap text-slate-600">
-                          {entry.timestamp}
+                          {formatWibDateTime(entry.timestamp)}
                         </td>
                         <td className="py-2.5 px-3 font-semibold uppercase text-slate-700">
                           {entry.direction}

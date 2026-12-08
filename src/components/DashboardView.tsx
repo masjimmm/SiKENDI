@@ -38,6 +38,8 @@ import {
   exportMonthlyReportFromJsonPdf,
 } from '../utils/pdfService';
 import { PageHeroBanner } from './PageHeroBanner';
+import { useServerWibClock } from '../hooks/useServerWibClock';
+import { formatWibDateOnly, getWibDateKey, getWibGreeting } from '../utils/wibTime';
 
 const CATEGORY_ICON_STYLE: Record<
   DocumentCategory,
@@ -65,10 +67,18 @@ export const DashboardView: React.FC = () => {
     addToast,
   } = useAppStore();
 
+  const serverNow = useServerWibClock();
+  const wibDateKey = getWibDateKey(serverNow);
+  const wibGreeting = getWibGreeting(serverNow);
+  const dashboardGreeting = currentUser?.name
+    ? `${wibGreeting}, ${currentUser.name}`
+    : undefined;
+
   const stats = useMemo(() => {
+    const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
     const analyzed = documents.map((doc) => ({
       doc,
-      health: analyzeDocumentHealth(doc),
+      health: analyzeDocumentHealth(doc, refDate),
     }));
 
     const categoryCounts = DOCUMENT_CATEGORIES.map((cat) => ({
@@ -141,7 +151,7 @@ export const DashboardView: React.FC = () => {
       earlyWarnings,
       compliancePct,
     };
-  }, [documents]);
+  }, [documents, wibDateKey]);
 
   const canOpenTimesheets = currentUser ? canAccessModule(currentUser, 'timesheets') : false;
   const canCreateDoc = currentUser ? canCreateRegulation(currentUser) : false;
@@ -176,6 +186,7 @@ export const DashboardView: React.FC = () => {
       <PageHeroBanner
         eyebrow="QR Portal — Mayapada Hospital Kuningan (MHKN) · Experience Better Care"
         icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-200" />}
+        greeting={dashboardGreeting}
         title="Dashboard Mutu & Pengendalian Dokumen"
         subtitle="Pantau kepatuhan dokumen terkendali, alur persetujuan 6 tahap &amp; verifikasi 3 tanda tangan manual, serta peringatan dini masa berlaku secara real-time."
         pills={[
@@ -551,7 +562,7 @@ export const DashboardView: React.FC = () => {
                         {health.statusLabel}
                       </span>
                       <span className="font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
-                        Exp: {doc.expiryDate}
+                        Exp: {formatWibDateOnly(doc.expiryDate, 'Belum ditetapkan')}
                       </span>
                     </div>
                     <p className="mt-1.5 text-sm font-semibold text-slate-900 line-clamp-1">

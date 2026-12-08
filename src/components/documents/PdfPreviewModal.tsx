@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   FileText,
+  FileWarning,
   Loader2,
   Stamp,
   X,
@@ -17,7 +18,10 @@ import { motion } from 'motion/react';
 import { useAppStore } from '../../context/AppStore';
 import type { HospitalDocument } from '../../types/qr';
 import { base64ToUint8Array } from '../../utils/ccStampService';
-import { buildDocumentPreviewPdfBytes } from '../../utils/pdfService';
+import {
+  buildTitleSyncedFileName,
+  getDocumentWorkflowPolicy,
+} from '../../utils/documentLogic';
 import { generateSpoPdfDataUri } from '../../utils/spoGenerator';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -32,12 +36,13 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
   onClose,
 }) => {
   const {
-    umands,
+    currentUser,
     recordDocumentAccess,
     resolveDocBinary,
     downloadUncontrolledCopyPdf,
     addToast,
   } = useAppStore();
+  const isAdminQr = currentUser?.role === 'admin_qr';
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -46,11 +51,16 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
   const renderTaskRef = useRef<pdfjsLib.RenderTask | null>(null);
 
   const [loading, setLoading] = useState(false);
+  const [noPdfUploaded, setNoPdfUploaded] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [pageNumber, setPageNumber] = useState(1);
   const [numPages, setNumPages] = useState(1);
   const [scale, setScale] = useState(1.15);
   const [downloadingUc, setDownloadingUc] = useState(false);
+
+  const policy = doc ? getDocumentWorkflowPolicy(doc.category) : null;
+  const latestRevisionCount = doc?.fileRevisions?.length ?? 0;
+  const historyCount = doc?.history?.length ?? 0;
 
   // Close modal with Escape key
   useEffect(() => {
@@ -62,40 +72,47 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [doc, onClose]);
 
-  // Load PDF document via pdfjs-dist whenever selected document changes
+  // Load real uploaded PDF document via pdfjs-dist whenever selected document changes
   useEffect(() => {
     if (!doc) return;
     let cancelled = false;
+    const docPolicy = getDocumentWorkflowPolicy(doc.category);
 
     const loadPdf = async () => {
       setLoading(true);
+      setNoPdfUploaded(false);
       setErrorMsg('');
       setPageNumber(1);
+      pdfBytesRef.current = null;
 
       try {
-        const linkedUmand = doc.linkedUmandId
-          ? umands.find((u) => u.id === doc.linkedUmandId)
-          : undefined;
-
         const storedBase64 =
-          doc.postCcPdfBase64 ||
-          (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_pdf') : null) ||
+          (docPolicy.requiresControlCopy && doc.ccCompleted
+            ? doc.postCcPdfBase64 || (await resolveDocBinary(doc.id, 'post_cc_pdf'))
+            : null) ||
           doc.signedPdfBase64 ||
           (await resolveDocBinary(doc.id, 'signed_pdf')) ||
           doc.pdfFileBase64 ||
           doc.uploadedPdfBase64 ||
           (await resolveDocBinary(doc.id, 'draft_pdf'));
 
-        let bytes: Uint8Array;
+        let bytes: Uint8Array | null = null;
         if (storedBase64) {
           bytes = base64ToUint8Array(storedBase64);
         } else if (doc.spoData) {
           const spoDataUri = await generateSpoPdfDataUri(doc.spoData);
           bytes = base64ToUint8Array(spoDataUri);
-        } else {
-          bytes = buildDocumentPreviewPdfBytes(doc, linkedUmand);
         }
+
         if (cancelled) return;
+
+        if (!bytes) {
+          setNoPdfUploaded(true);
+          setNumPages(1);
+          setLoading(false);
+          return;
+        }
+
         pdfBytesRef.current = bytes;
 
         if (loadingTaskRef.current) {
@@ -103,7 +120,6 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
           loadingTaskRef.current = null;
         }
 
-        // Pass a copy to pdfjs because worker transfers buffer ownership
         const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
         loadingTaskRef.current = loadingTask;
         const loadedPdf = await loadingTask.promise;
@@ -128,7 +144,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
       }
     };
 
-    loadPdf();
+    void loadPdf();
 
     return () => {
       cancelled = true;
@@ -151,18 +167,29 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
   }, [
     doc?.id,
     doc?.docNumber,
+    doc?.title,
+    doc?.category,
     doc?.ccCompleted,
     doc?.postCcPdfBase64,
+    doc?.postCcPdfFileName,
     doc?.signedPdfBase64,
+    doc?.signedPdfFileName,
     doc?.pdfFileBase64,
+    doc?.pdfFileName,
     doc?.uploadedPdfBase64,
     doc?.spoData,
+    doc?.stage,
+    doc?.version,
+    latestRevisionCount,
+    historyCount,
     resolveDocBinary,
   ]);
 
   // Render active page onto canvas when pageNumber, scale, or loaded document changes
   useEffect(() => {
-    if (!doc || loading || errorMsg || !pdfDocRef.current || !canvasRef.current) return;
+    if (!doc || loading || noPdfUploaded || errorMsg || !pdfDocRef.current || !canvasRef.current) {
+      return;
+    }
     let cancelled = false;
 
     const renderPage = async () => {
@@ -214,17 +241,31 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
       }
     };
 
-    renderPage();
+    void renderPage();
 
     return () => {
       cancelled = true;
     };
-  }, [doc?.id, loading, errorMsg, pageNumber, scale, numPages]);
+  }, [doc?.id, loading, noPdfUploaded, errorMsg, pageNumber, scale, numPages]);
 
   if (!doc || typeof window === 'undefined') return null;
 
+  const syncedPdfName = buildTitleSyncedFileName(
+    doc.title,
+    doc.postCcPdfFileName || doc.signedPdfFileName || doc.pdfFileName,
+    '.pdf'
+  );
+
   const handleDownloadPdf = () => {
-    const bytes = pdfBytesRef.current ?? buildDocumentPreviewPdfBytes(doc);
+    const bytes = pdfBytesRef.current;
+    if (!bytes) {
+      addToast({
+        type: 'warning',
+        title: 'File PDF Belum Tersedia',
+        description: 'Belum ada file PDF asli yang diunggah untuk dokumen ini.',
+      });
+      return;
+    }
     recordDocumentAccess(doc.id, 'download');
     const arrayCopy = new Uint8Array(bytes.byteLength);
     arrayCopy.set(bytes);
@@ -232,7 +273,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
     const url = URL.createObjectURL(blob);
     const link = window.document.createElement('a');
     link.href = url;
-    link.download = `${doc.docNumber.replace(/\//g, '_')}_${doc.version}.pdf`;
+    link.download = syncedPdfName;
     window.document.body.appendChild(link);
     link.click();
     window.document.body.removeChild(link);
@@ -240,8 +281,8 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
 
     addToast({
       type: 'success',
-      title: 'Salinan PDF Diunduh',
-      description: `${doc.docNumber} tercatat pada Audit Log & Control Copy.`,
+      title: 'File PDF Diunduh',
+      description: `${syncedPdfName} berhasil diunduh dan tercatat pada Audit Log.`,
     });
   };
 
@@ -253,6 +294,8 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
       setDownloadingUc(false);
     }
   };
+
+  const hasPdf = !loading && !noPdfUploaded && !errorMsg;
 
   return createPortal(
     <motion.div
@@ -287,7 +330,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
                 Pratinjau Dokumen — {doc.title}
               </h2>
               <p className="text-xs text-sky-100/95 font-mono truncate">
-                {doc.docNumber} · {doc.version} · Unit {doc.unit} · {doc.fileName}
+                {doc.docNumber} · {doc.version} · Unit {doc.unit} · {syncedPdfName}
               </p>
             </div>
           </div>
@@ -308,7 +351,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={pageNumber <= 1 || loading}
+              disabled={pageNumber <= 1 || !hasPdf}
               onClick={() => setPageNumber((p) => Math.max(1, p - 1))}
               aria-label="Halaman sebelumnya"
               className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4]/40 hover:text-[#0065A4] disabled:opacity-45"
@@ -318,12 +361,12 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
             </button>
 
             <span className="font-mono text-xs font-semibold text-slate-700 tabular-nums px-1.5">
-              Hal {pageNumber} / {numPages}
+              {hasPdf ? `Hal ${pageNumber} / ${numPages}` : 'Belum Ada PDF'}
             </span>
 
             <button
               type="button"
-              disabled={pageNumber >= numPages || loading}
+              disabled={pageNumber >= numPages || !hasPdf}
               onClick={() => setPageNumber((p) => Math.min(numPages, p + 1))}
               aria-label="Halaman berikutnya"
               className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4]/40 hover:text-[#0065A4] disabled:opacity-45"
@@ -337,7 +380,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={scale <= 0.7 || loading}
+              disabled={scale <= 0.7 || !hasPdf}
               onClick={() => setScale((s) => Math.max(0.7, Number((s - 0.15).toFixed(2))))}
               aria-label="Perkecil zoom PDF"
               className="rounded-full border border-slate-200 bg-white p-1.5 text-slate-700 hover:text-[#0065A4] disabled:opacity-45"
@@ -349,7 +392,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
             </span>
             <button
               type="button"
-              disabled={scale >= 1.9 || loading}
+              disabled={scale >= 1.9 || !hasPdf}
               onClick={() => setScale((s) => Math.min(1.9, Number((s + 0.15).toFixed(2))))}
               aria-label="Perbesar zoom PDF"
               className="rounded-full border border-slate-200 bg-white p-1.5 text-slate-700 hover:text-[#0065A4] disabled:opacity-45"
@@ -359,24 +402,27 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
 
             <span className="h-4 w-px bg-slate-300 mx-1 hidden sm:inline" aria-hidden="true" />
 
-            <button
-              type="button"
-              disabled={downloadingUc || loading}
-              onClick={() => void handleDownloadUc()}
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
-            >
-              {downloadingUc ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
-              )}
-              <span>Uncontrolled Copy</span>
-            </button>
+            {isAdminQr && policy?.requiresControlCopy && (
+              <button
+                type="button"
+                disabled={downloadingUc || !hasPdf}
+                onClick={() => void handleDownloadUc()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
+              >
+                {downloadingUc ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
+                )}
+                <span>Uncontrolled Copy</span>
+              </button>
+            )}
 
             <button
               type="button"
+              disabled={!hasPdf}
               onClick={handleDownloadPdf}
-              className="btn-shimmer inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:from-[#004E82] hover:to-[#0065A4] shadow-md shadow-[#0065A4]/25 transition-all whitespace-nowrap"
+              className="btn-shimmer inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#0284C7] px-4 py-1.5 text-xs font-semibold text-white hover:from-[#004E82] hover:to-[#0065A4] disabled:opacity-45 shadow-md shadow-[#0065A4]/25 transition-all whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Unduh PDF</span>
@@ -389,7 +435,20 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
           {loading ? (
             <div className="my-auto flex flex-col items-center gap-2 text-slate-600">
               <Loader2 className="w-6 h-6 animate-spin text-[#0065A4]" />
-              <p className="text-xs font-medium">Merender halaman PDF terkendali...</p>
+              <p className="text-xs font-medium">Memuat file PDF yang diunggah...</p>
+            </div>
+          ) : noPdfUploaded ? (
+            <div className="my-auto rounded-2xl border border-slate-200 bg-white/95 backdrop-blur-md p-6 text-center max-w-md space-y-2 shadow-lg">
+              <div className="w-11 h-11 mx-auto rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center">
+                <FileWarning className="w-5 h-5 text-amber-600" />
+              </div>
+              <p className="text-sm font-bold text-slate-800">
+                Belum Ada File PDF yang Diunggah
+              </p>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Dokumen ini belum memiliki file PDF terunggah. Pratinjau PDF hanya menampilkan
+                berkas PDF asli yang diunggah oleh pengguna atau hasil scan TTD basah.
+              </p>
             </div>
           ) : errorMsg ? (
             <div className="my-auto rounded-2xl border border-rose-200 bg-white/90 backdrop-blur-md p-6 text-center max-w-md space-y-2 shadow-lg">
@@ -401,7 +460,7 @@ export const PdfPreviewModal: React.FC<PdfPreviewModalProps> = ({
               <canvas
                 ref={canvasRef}
                 data-testid="pdf-preview-canvas"
-                aria-label={`Halaman ${pageNumber} dari dokumen ${doc.docNumber}`}
+                aria-label={`Halaman ${pageNumber} dari dokumen ${doc.title}`}
                 className="block"
               />
             </div>

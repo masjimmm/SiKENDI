@@ -114,6 +114,26 @@ export function buildDocFileVaultKey(
   return `doc_${docId}_${slot}`;
 }
 
+export function buildRevisionVaultKey(docId: string, revId: string, kind: 'word' | 'pdf'): string {
+  return `doc_${docId}_rev_${revId}_${kind}`;
+}
+
+export function buildUmandNotulenVaultKey(umandId: string): string {
+  return `uman_${umandId}_notulen_pdf`;
+}
+
+export function buildUmandEvidenceVaultKey(
+  umandId: string,
+  category: string,
+  fileId: string
+): string {
+  return `uman_${umandId}_${category}_${fileId}`;
+}
+
+export function buildUmandPaketVaultKey(umandId: string): string {
+  return `uman_${umandId}_paket_pdf`;
+}
+
 export async function saveOfficialCcAsset(record: Omit<VaultBinaryRecord, 'key'>): Promise<void> {
   await putVaultFile({
     ...record,

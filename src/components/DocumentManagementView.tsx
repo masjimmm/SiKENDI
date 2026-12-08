@@ -6,6 +6,7 @@ import {
   FilePlus2,
   FileStack,
   FolderOpen,
+  RotateCcw,
   Sparkles,
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
@@ -15,6 +16,7 @@ import { PageHeroBanner } from './PageHeroBanner';
 import { DocumentFilesTab } from './documents/DocumentFilesTab';
 import { SmartSearchTab } from './documents/SmartSearchTab';
 import { DocumentInputTab } from './documents/DocumentInputTab';
+import { RevisionDocumentsTab } from './documents/RevisionDocumentsTab';
 import { ApprovalQueueTab } from './documents/ApprovalQueueTab';
 import { DocumentAnalyticsTab } from './documents/DocumentAnalyticsTab';
 
@@ -33,6 +35,12 @@ export const DocumentManagementView: React.FC = () => {
         (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr'))
   ).length;
 
+  const revisionCount = visibleDocuments.filter(
+    (d) =>
+      d.stage === 'draft' &&
+      (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr')
+  ).length;
+
   const activeDocsCount = visibleDocuments.filter(
     (d) => analyzeDocumentHealth(d).status === 'berlaku'
   ).length;
@@ -42,21 +50,33 @@ export const DocumentManagementView: React.FC = () => {
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     count?: number;
+    tone?: 'amber';
   }> = [
     { id: 'files', label: 'Files (Per Unit)', icon: FolderOpen },
     { id: 'smart-search', label: 'Smart Document Search', icon: Sparkles },
     { id: 'input', label: 'Input Dokumen', icon: FilePlus2 },
+    ...(canCreate
+      ? [
+          {
+            id: 'revisions' as DocumentSubTab,
+            label: 'Perlu Revisi',
+            icon: RotateCcw,
+            count: revisionCount,
+            tone: 'amber' as const,
+          },
+        ]
+      : []),
     { id: 'approvals', label: 'Alur Persetujuan', icon: CheckSquare, count: pendingCount },
     { id: 'analytics', label: 'Analitik & Tren', icon: BarChart3 },
   ];
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 min-w-0 max-w-full">
       <PageHeroBanner
         eyebrow="Sistem Pengendalian Dokumen · Mayapada Hospital Kuningan (MHKN)"
         icon={<FileStack className="w-3.5 h-3.5 text-sky-100" />}
         title="Document Management"
-        subtitle="Direktori dokumen terkendali per unit, penyusunan SPO langsung (Word + PDF), alur persetujuan 6 tahap berbasis tanda tangan manual, pratinjau PDF in-browser, serta analitik 12 bulan."
+        subtitle="Kelola kebijakan, pedoman, panduan, SPO, SK, dan laporan kerja dalam satu sistem terkendali, dari penyusunan hingga persetujuan."
         pills={[
           { label: 'Dokumen Terlihat', value: visibleDocuments.length },
           { label: 'Berlaku Aktif', value: activeDocsCount },
@@ -104,7 +124,11 @@ export const DocumentManagementView: React.FC = () => {
               {typeof tab.count === 'number' && tab.count > 0 && (
                 <span
                   className={`font-mono text-[11px] font-semibold tabular-nums px-2 py-0.5 rounded-full ${
-                    isActive
+                    tab.tone === 'amber'
+                      ? isActive
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-amber-100 text-amber-800 border border-amber-200'
+                      : isActive
                       ? 'bg-[#0065A4]/12 text-[#0065A4]'
                       : 'bg-white/75 text-slate-700'
                   }`}
@@ -122,10 +146,12 @@ export const DocumentManagementView: React.FC = () => {
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+        className="min-w-0 max-w-full"
       >
         {docSubTab === 'files' && <DocumentFilesTab />}
         {docSubTab === 'smart-search' && <SmartSearchTab />}
         {docSubTab === 'input' && <DocumentInputTab />}
+        {docSubTab === 'revisions' && <RevisionDocumentsTab />}
         {docSubTab === 'approvals' && <ApprovalQueueTab />}
         {docSubTab === 'analytics' && <DocumentAnalyticsTab />}
       </motion.div>

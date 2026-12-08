@@ -2,28 +2,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PDFDocument } from 'pdf-lib';
 import {
+  PENDING_DOC_NUMBER_LABEL,
+  REGULATION_FOLDER_ORDER,
   analyzeDocumentHealth,
   applyEvaluationDecision,
   areAllManualSignaturesVerified,
   buildControlledDocumentUrl,
   buildDepartmentActivity12m,
+  buildDocumentVisitList,
   buildMonthlyUsageTrends,
   buildPortalNotifications,
+  buildRoleLeftNotifications,
+  buildTitleSyncedFileName,
   canAccessModule,
   canApproveForUnit,
   canCreateRegulation,
   canEditUnit,
   canFinalizeDocumentRelease,
+  canInputForUnit,
+  canManageCopyStamps,
+  canManageDocNumber,
+  canManageExpiryDate,
   canReviewQr,
   canViewControlCopyAnalytics,
   canViewDocument,
   createDefaultManualSignatures,
   filterAuditLogs,
+  getAllowedInputUnits,
+  getDocumentCategoryLabel,
+  getDocumentWorkflowPolicy,
   getNextDocumentNumber,
+  getRegulationFolderLabel,
   getReleaseMilestones,
+  getWorkflowStageLabel,
   hasCompleteDraftFilePair,
   hasCompleteSignedReleasePackage,
   incrementVersion,
+  isDuplicateDocumentNumber,
+  isValidNotulenPdfFileName,
   searchGlobalEntities,
   semanticIncidentSearch,
   validateStageTransition,
@@ -47,7 +63,24 @@ import {
   buildAuditLogsExcelWorkbook,
   buildDocumentsExcelWorkbook,
 } from './excelService';
+import {
+  diffInWibCalendarDays,
+  formatWibCompactClock,
+  formatWibDateOnly,
+  formatWibDateTime,
+  formatWibFullDate,
+  formatWibLiveClock,
+  formatWibShortDate,
+  getWibDateKey,
+  getWibGreeting,
+} from './wibTime';
 import { generateSpoDocxBlob } from './spoGenerator';
+import { generateOfficialTemplateDocxBlob } from './officialTemplateDocxGenerator';
+import {
+  mergeUmandEvidencePdfs,
+  uint8ArrayToPdfDataUrl,
+} from './umanPdfMerger';
+import { MAX_UPLOAD_FILE_BYTES, validateUploadFile } from './wordToPdfConverter';
 import type {
   AccreditationItem,
   DocumentAuditEntry,
@@ -253,11 +286,18 @@ test('RBAC enforces KANIT-only creation, Approver managedUnits scoping, Admin QR
   assert.equal(canAccessModule(kanitUser, 'sync_db'), false);
   assert.equal(canViewControlCopyAnalytics(kanitUser), false);
 
-  // ONLY User accounts with jabatan KANIT may create unit regulations (Admin QR reviews/verifies, not creates)
+  // Revisi Ketiga: Admin QR, Approver, and User/KANIT may all create unit regulations (non-KANIT staff still blocked)
   assert.equal(canCreateRegulation(kanitUser), true);
-  assert.equal(canCreateRegulation(adminUser), false);
+  assert.equal(canCreateRegulation(adminUser), true);
+  assert.equal(canCreateRegulation(approverUser), true);
   assert.equal(canCreateRegulation(nonKanitStaffUser), false);
-  assert.equal(canCreateRegulation(approverUser), false);
+  // Expiry date & CC/UNCC management strictly Admin QR only
+  assert.equal(canManageExpiryDate(adminUser), true);
+  assert.equal(canManageExpiryDate(approverUser), false);
+  assert.equal(canManageExpiryDate(kanitUser), false);
+  assert.equal(canManageCopyStamps(adminUser), true);
+  assert.equal(canManageCopyStamps(approverUser), false);
+  assert.equal(canManageCopyStamps(kanitUser), false);
 
   // Approver only approves units in managedUnits
   assert.equal(canApproveForUnit(approverUser, 'IGD'), true);
@@ -269,12 +309,14 @@ test('RBAC enforces KANIT-only creation, Approver managedUnits scoping, Admin QR
   assert.equal(canEditUnit(kanitUser, 'ICU'), false);
   assert.equal(canEditUnit(adminUser, 'ICU'), true);
 
-  // Ready-to-print ("Disetujui QR – Siap Dicetak") visible ONLY to Admin QR & owner-unit KANIT
+  // Ready-to-print ("Disetujui QR – Siap Dicetak") visible to Admin QR, owner-unit KANIT, and managing Approver
   const readyDoc = sampleDoc({ unit: 'IGD', stage: 'ready_to_print', workflowSubStatus: 'disetujui_qr_siap_cetak' });
+  const readyFarmasiDoc = sampleDoc({ unit: 'Farmasi', stage: 'ready_to_print', workflowSubStatus: 'disetujui_qr_siap_cetak' });
   assert.equal(canViewDocument(adminUser, readyDoc), true);
   assert.equal(canViewDocument(kanitUser, readyDoc), true);
+  assert.equal(canViewDocument(approverUser, readyDoc), true);
+  assert.equal(canViewDocument(approverUser, readyFarmasiDoc), false);
   assert.equal(canViewDocument(otherKanitUser, readyDoc), false);
-  assert.equal(canViewDocument(approverUser, readyDoc), false);
   assert.equal(canViewDocument(nonKanitStaffUser, readyDoc), false);
 });
 
@@ -728,9 +770,9 @@ test('canFinalizeDocumentRelease blocks release on CC alone, allows optional emp
   assert.equal(milestones[0].completed, true);
   assert.equal(milestones[1].label, 'Verifikasi QR Selesai');
   assert.equal(milestones[1].completed, true);
-  assert.equal(milestones[2].label, 'CC Selesai');
+  assert.equal(milestones[2].label, 'Pemberian Copy (CC / UNCC)');
   assert.equal(milestones[2].completed, true);
-  assert.equal(milestones[3].label, 'UMAN Tercatat');
+  assert.equal(milestones[3].label, 'Sosialisasi (UMAN)');
   assert.equal(milestones[3].completed, true);
   assert.equal(milestones[4].label, 'Dokumen Rilis');
   assert.equal(milestones[4].completed, false);
@@ -821,4 +863,649 @@ test('buildPortalNotifications merges persisted workflow notifications and File 
   const deleted = await getVaultFile(key);
   assert.equal(deleted, null);
 });
+
+test('Revisi Ketiga & Kelima enforce category-specific manual signature matrix, Word-only non-SPO drafts, and unset expiryDate handling', () => {
+  // 1. Category display labels
+  assert.equal(getDocumentCategoryLabel('SK'), 'SK Tim');
+  assert.equal(getDocumentCategoryLabel('Laporan Evaluasi'), 'Laporan Kerja Evaluasi');
+
+  // 2. Signature policies per category (Revisi Kelima — ALL manual wet-ink)
+  assert.deepEqual(getDocumentWorkflowPolicy('SPO').requiredSigners, ['kanit', 'kadeptKadiv', 'direktur']);
+  assert.equal(getDocumentWorkflowPolicy('SPO').requiresInitialPdfPair, true);
+  assert.equal(getDocumentWorkflowPolicy('SPO').requiresSignedScan, true);
+
+  assert.deepEqual(getDocumentWorkflowPolicy('Kebijakan').requiredSigners, ['kanit', 'kadeptKadiv', 'direktur']);
+  assert.equal(getDocumentWorkflowPolicy('Kebijakan').requiresInitialPdfPair, false);
+  assert.equal(getDocumentWorkflowPolicy('Kebijakan').requiresSignedScan, true);
+
+  assert.deepEqual(getDocumentWorkflowPolicy('Pedoman').requiredSigners, ['direktur']);
+  assert.equal(getDocumentWorkflowPolicy('Pedoman').requiresSignedScan, true);
+
+  assert.deepEqual(getDocumentWorkflowPolicy('Panduan').requiredSigners, ['direktur']);
+  assert.equal(getDocumentWorkflowPolicy('Panduan').requiresSignedScan, true);
+
+  assert.deepEqual(getDocumentWorkflowPolicy('SK').requiredSigners, ['direktur']);
+  assert.equal(getDocumentWorkflowPolicy('SK').requiresSignedScan, true);
+
+  assert.deepEqual(getDocumentWorkflowPolicy('Program Kerja').requiredSigners, ['programPic', 'direktur']);
+  assert.equal(getDocumentWorkflowPolicy('Program Kerja').requiresSignedScan, true);
+
+  assert.deepEqual(getDocumentWorkflowPolicy('Laporan Evaluasi').requiredSigners, ['programPic', 'direktur']);
+  assert.equal(getDocumentWorkflowPolicy('Laporan Evaluasi').requiresSignedScan, true);
+
+  // 3. Pedoman, Panduan, SK require ONLY Direktur signature
+  const dirOnlySigs = createDefaultManualSignatures('IGD', 'KANIT', 'KADEPT', 'dr. Deasy Sugesty, MARS');
+  dirOnlySigs.direktur.status = 'sudah_ditandatangani';
+  assert.equal(areAllManualSignaturesVerified(dirOnlySigs, 'SK'), true);
+  assert.equal(areAllManualSignaturesVerified(dirOnlySigs, 'Pedoman'), true);
+  assert.equal(areAllManualSignaturesVerified(dirOnlySigs, 'Panduan'), true);
+  assert.equal(areAllManualSignaturesVerified(dirOnlySigs, 'SPO'), false);
+  assert.equal(areAllManualSignaturesVerified(dirOnlySigs, 'Kebijakan'), false);
+  assert.equal(areAllManualSignaturesVerified(dirOnlySigs, 'Program Kerja'), false);
+
+  // 4. Program Kerja & Laporan Evaluasi require Ketua Program/PIC + Direktur (2 manual signatures)
+  const progSigs = createDefaultManualSignatures(
+    'IGD',
+    'KANIT',
+    'KADEPT',
+    'dr. Deasy Sugesty, MARS',
+    'menunggu_ttd',
+    'dr. Ketua Program'
+  );
+  progSigs.direktur.status = 'sudah_ditandatangani';
+  assert.equal(areAllManualSignaturesVerified(progSigs, 'Program Kerja'), false);
+  if (progSigs.programPic) {
+    progSigs.programPic.status = 'sudah_ditandatangani';
+  }
+  assert.equal(areAllManualSignaturesVerified(progSigs, 'Program Kerja'), true);
+  assert.equal(areAllManualSignaturesVerified(progSigs, 'Laporan Evaluasi'), true);
+
+  const progDoc = sampleDoc({
+    category: 'Program Kerja',
+    stage: 'qr_review',
+    wordFileName: 'PROKER_IGD.docx',
+    pdfFileName: '',
+    expiryDate: '',
+  });
+  assert.equal(hasCompleteDraftFilePair(progDoc), true);
+  const adminActor: UserAccount = {
+    id: 'adm-1',
+    name: 'Admin QR',
+    email: 'qr@mhkn.co.id',
+    password: 'test',
+    role: 'admin_qr',
+    positionLevel: 'admin_qr',
+    unit: 'IGD',
+    title: 'Admin QR',
+    active: true,
+    createdAt: '2026-01-01',
+  };
+  assert.equal(canInputForUnit(adminActor, 'ICU'), true);
+  assert.equal(validateStageTransition(progDoc, 'ready_to_print', adminActor).ok, true);
+
+  // 5. Empty expiryDate (set by non-Admin at creation) does not report NaN or Expired
+  const noExpiryHealth = analyzeDocumentHealth(
+    sampleDoc({ expiryDate: '', stage: 'evaluation', lastReviewedAt: '2026-10-01' }),
+    new Date('2026-11-15T00:00:00Z')
+  );
+  assert.equal(noExpiryHealth.expiryWindow, null);
+  assert.equal(noExpiryHealth.colorTone, 'green');
+});
+
+test('Revisi Keempat enforces duplicate document number guard, PDF-only Notulen validation, and KANIT revisi_qr resubmission', () => {
+  const existingDocs = [
+    sampleDoc({ id: 'd-1', docNumber: 'SPO/MHKN/IGD/001-00' }),
+    sampleDoc({ id: 'd-2', docNumber: 'DRAFT/SPO/IGD/2026/002' }),
+  ];
+
+  // 1. Duplicate document number check (case-insensitive, excludes self, ignores DRAFT/)
+  assert.equal(isDuplicateDocumentNumber(existingDocs, 'spo/mhkn/igd/001-00'), true);
+  assert.equal(isDuplicateDocumentNumber(existingDocs, 'SPO/MHKN/IGD/001-00', 'd-1'), false);
+  assert.equal(isDuplicateDocumentNumber(existingDocs, 'SPO/MHKN/IGD/009-00'), false);
+  assert.equal(isDuplicateDocumentNumber(existingDocs, 'DRAFT/SPO/IGD/2026/002'), false);
+
+  // 2. Notulen PDF-only validation
+  assert.equal(isValidNotulenPdfFileName('Notulen_Sosialisasi_SPO.pdf'), true);
+  assert.equal(isValidNotulenPdfFileName('FORM_NOTULEN.PDF'), true);
+  assert.equal(isValidNotulenPdfFileName('notulen.docx'), false);
+  assert.equal(isValidNotulenPdfFileName('notulen.png'), false);
+  assert.equal(isValidNotulenPdfFileName(''), false);
+
+  // 3. KANIT can resubmit draft (revisi_qr) directly back to qr_review
+  const kanitActor: UserAccount = {
+    id: 'u-kanit-igd',
+    name: 'Ns. Ratna Dewi, S.Kep',
+    email: 'kanit.igd@mhkn.co.id',
+    password: 'test',
+    role: 'user_unit',
+    positionLevel: 'kanit',
+    unit: 'IGD',
+    title: 'Kepala Unit IGD',
+    active: true,
+    createdAt: '2026-01-01',
+  };
+  const qrReturnedDoc = sampleDoc({
+    id: 'd-qr-ret',
+    unit: 'IGD',
+    stage: 'draft',
+    workflowSubStatus: 'revisi_qr',
+    wordFileName: 'SPO_Revisi.docx',
+    pdfFileName: 'SPO_Revisi.pdf',
+  });
+  assert.equal(validateStageTransition(qrReturnedDoc, 'qr_review', kanitActor).ok, true);
+
+  // Regular draft (not revisi_qr) cannot jump directly to qr_review
+  const freshDraft = sampleDoc({
+    id: 'd-fresh',
+    unit: 'IGD',
+    stage: 'draft',
+    workflowSubStatus: 'draft_unit',
+    wordFileName: 'SPO_Baru.docx',
+    pdfFileName: 'SPO_Baru.pdf',
+  });
+  assert.equal(validateStageTransition(freshDraft, 'qr_review', kanitActor).ok, false);
+});
+
+test('Revisi Kelima verifies Kadept/Kadiv unit scoping, PERLU REVISI label, official DOCX templates, and UMAN PDF merging', async () => {
+  // 1. Kadept/Kadiv input unit scoping strictly limited to managedUnits
+  const allowedApproverUnits = getAllowedInputUnits(approverUser);
+  assert.deepEqual(allowedApproverUnits, ['IGD', 'ICU']);
+  assert.equal(canInputForUnit(approverUser, 'IGD'), true);
+  assert.equal(canInputForUnit(approverUser, 'ICU'), true);
+  assert.equal(canInputForUnit(approverUser, 'Farmasi'), false);
+
+  // 2. Exact Revisi 8 status label when returned by Kadept/Kadiv
+  assert.equal(
+    getWorkflowStageLabel({ stage: 'draft', workflowSubStatus: 'perlu_revisi' }),
+    'PERLU REVISI – KADEPT/KADIV'
+  );
+
+  // 3. Official Word (.docx) templates generate valid OOXML ZIP containers for all categories & Pedoman subcategories
+  const templateCases: Array<{ category: HospitalDocument['category']; sub?: string }> = [
+    { category: 'Kebijakan' },
+    { category: 'Panduan' },
+    { category: 'Pedoman', sub: 'Pedoman Pelayanan' },
+    { category: 'Pedoman', sub: 'Pedoman Pengorganisasian' },
+    { category: 'Pedoman', sub: 'Pedoman Kerja' },
+    { category: 'Program Kerja' },
+    { category: 'SK' },
+    { category: 'Laporan Evaluasi' },
+  ];
+  for (const tc of templateCases) {
+    const { blob, fileName } = await generateOfficialTemplateDocxBlob({
+      category: tc.category,
+      subcategory: tc.sub,
+      unit: 'IGD',
+      title: `Uji Template ${tc.sub ?? tc.category}`,
+      docNumber: '001/TEST/IGD/MHKN/2026',
+      programPicName: 'dr. Hendra Wijaya, MARS',
+    });
+    assert.ok(fileName.endsWith('.docx'), `Template filename must end with .docx (${fileName})`);
+    assert.ok(blob.size > 1500, `DOCX template for ${tc.sub ?? tc.category} must be non-empty`);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    assert.equal(bytes[0], 0x50);
+    assert.equal(bytes[1], 0x4b);
+  }
+
+  // 4. UMAN unified PDF merger ("Lihat Seluruh Bukti UMAN") combines multiple PDFs into one valid multi-page PDF
+  const pdf1 = await PDFDocument.create();
+  pdf1.addPage([595.28, 841.89]);
+  const bytes1 = await pdf1.save();
+
+  const pdf2 = await PDFDocument.create();
+  pdf2.addPage([595.28, 841.89]);
+  const bytes2 = await pdf2.save();
+
+  const merged = await mergeUmandEvidencePdfs([
+    { label: 'Undangan', fileName: 'Undangan.pdf', dataUrl: uint8ArrayToPdfDataUrl(bytes1) },
+    { label: 'Notulen', fileName: 'Notulen.pdf', dataUrl: uint8ArrayToPdfDataUrl(bytes2) },
+  ]);
+  assert.equal(merged.ok, true);
+  assert.equal(merged.mergedFileCount, 2);
+  assert.equal(merged.pageCount, 2);
+  assert.ok(merged.dataUrl?.startsWith('data:application/pdf;base64,'));
+  assert.ok(merged.bytes && Buffer.from(merged.bytes.subarray(0, 5)).toString('ascii') === '%PDF-');
+});
+
+test('Revisi SiKENDI enforces Approver direct-to-QR workflow, Admin-only doc numbering, category CC/UMAN matrix, and title-synced filenames', () => {
+  // 1. Approver can transition draft directly to qr_review (bypassing approver_review)
+  const approverDraft = sampleDoc({
+    id: 'doc-appr-draft',
+    unit: 'IGD',
+    stage: 'draft',
+    workflowSubStatus: 'draft_unit',
+    wordFileName: 'SPO_IGD.docx',
+    pdfFileName: 'SPO_IGD.pdf',
+  });
+  assert.equal(validateStageTransition(approverDraft, 'qr_review', approverUser).ok, true);
+  // KANIT on a fresh draft must still go to approver_review first
+  assert.equal(validateStageTransition(approverDraft, 'qr_review', kanitUser).ok, false);
+  assert.equal(validateStageTransition(approverDraft, 'approver_review', kanitUser).ok, true);
+  // Approver cannot submit for a unit outside managedUnits
+  const outsideDraft = sampleDoc({
+    id: 'doc-farmasi-draft',
+    unit: 'Farmasi',
+    stage: 'draft',
+    workflowSubStatus: 'draft_unit',
+    wordFileName: 'SPO_FAR.docx',
+    pdfFileName: 'SPO_FAR.pdf',
+  });
+  assert.equal(validateStageTransition(outsideDraft, 'qr_review', approverUser).ok, false);
+
+  // 2. Document number input strictly locked to Admin QR; pending placeholder ignored by duplicate check
+  assert.equal(canManageDocNumber(adminUser), true);
+  assert.equal(canManageDocNumber(approverUser), false);
+  assert.equal(canManageDocNumber(kanitUser), false);
+  const docsWithPending = [
+    sampleDoc({ id: 'd-pending', docNumber: PENDING_DOC_NUMBER_LABEL }),
+  ];
+  assert.equal(isDuplicateDocumentNumber(docsWithPending, PENDING_DOC_NUMBER_LABEL), false);
+
+  // 3. Category-specific CC/UNCC & Sosialisasi (UMAN) policy matrix
+  assert.equal(getDocumentWorkflowPolicy('SPO').requiresControlCopy, true);
+  assert.equal(getDocumentWorkflowPolicy('SPO').requiresSocialization, true);
+
+  assert.equal(getDocumentWorkflowPolicy('Kebijakan').requiresControlCopy, true);
+  assert.equal(getDocumentWorkflowPolicy('Kebijakan').requiresSocialization, false);
+
+  for (const cat of ['Pedoman', 'Panduan', 'Program Kerja', 'Laporan Evaluasi', 'SK'] as const) {
+    assert.equal(getDocumentWorkflowPolicy(cat).requiresControlCopy, false, `${cat} must NOT require CC/UNCC`);
+    assert.equal(getDocumentWorkflowPolicy(cat).requiresSocialization, false, `${cat} must NOT require UMAN`);
+  }
+
+  // Kebijakan: 4 release milestones (requires CC/UNCC, NO UMAN) -> releases without UMAN
+  const kebijakanReady = sampleDoc({
+    id: 'doc-keb',
+    category: 'Kebijakan',
+    stage: 'pending_verification',
+    ccCompleted: true,
+    ccAppliedAt: '2026-11-26 10:00',
+    ccAppliedBy: 'dr. Hendra Wijaya',
+    postCcWordFileName: 'Kebijakan_CC.docx',
+    postCcPdfFileName: 'Kebijakan_CC.pdf',
+    qrVerifiedAt: '2026-11-26 09:30',
+    qrVerifiedBy: 'dr. Hendra Wijaya',
+    linkedUmandId: undefined,
+    socialized: false,
+  });
+  assert.equal(getReleaseMilestones(kebijakanReady, undefined).length, 4);
+  assert.equal(canFinalizeDocumentRelease(kebijakanReady, undefined).ok, true);
+
+  // Kebijakan WITHOUT CC must still be blocked
+  const kebijakanNoCc = { ...kebijakanReady, ccCompleted: false, postCcPdfFileName: undefined };
+  assert.equal(canFinalizeDocumentRelease(kebijakanNoCc, undefined).ok, false);
+
+  // Pedoman / Panduan / Program Kerja / Laporan Evaluasi / SK: 3 release milestones (NO CC, NO UMAN)
+  const dirOnlySigs = createDefaultManualSignatures('IGD', 'KANIT', 'KADEPT', 'dr. Deasy Sugesty, MARS');
+  dirOnlySigs.direktur.status = 'sudah_ditandatangani';
+  const panduanReady = sampleDoc({
+    id: 'doc-panduan',
+    category: 'Panduan',
+    stage: 'pending_verification',
+    manualSignatures: dirOnlySigs,
+    qrVerifiedAt: '2026-11-26 09:30',
+    qrVerifiedBy: 'dr. Hendra Wijaya',
+    ccCompleted: false,
+    postCcWordFileName: undefined,
+    postCcPdfFileName: undefined,
+    linkedUmandId: undefined,
+    socialized: false,
+  });
+  assert.equal(getReleaseMilestones(panduanReady, undefined).length, 3);
+  assert.equal(canFinalizeDocumentRelease(panduanReady, undefined).ok, true);
+
+  // 4. Title-synced filenames for Word & PDF downloads/uploads
+  assert.equal(
+    buildTitleSyncedFileName('SPO Tumpah', 'SPO_Pengelolaan_Tumpahan.docx', '.docx'),
+    'SPO_Tumpah.docx'
+  );
+  assert.equal(
+    buildTitleSyncedFileName('SPO Tumpah', 'scan_signed.PDF', '.pdf'),
+    'SPO_Tumpah.pdf'
+  );
+  assert.equal(
+    buildTitleSyncedFileName('Panduan / Asesmen: IGD *2026*', 'old_file.doc', '.docx'),
+    'Panduan_Asesmen_IGD_2026.doc'
+  );
+});
+
+test('Revisi Tampilan verifies 7 regulation folders, audit log date filter, and role-scoped left notifications', () => {
+  // 1. Exact 7 regulation folders order & display labels
+  assert.deepEqual(REGULATION_FOLDER_ORDER, [
+    'Kebijakan',
+    'Pedoman',
+    'Panduan',
+    'SK',
+    'SPO',
+    'Program Kerja',
+    'Laporan Evaluasi',
+  ]);
+  assert.equal(getRegulationFolderLabel('SK'), 'SK Tim');
+  assert.equal(getRegulationFolderLabel('Laporan Evaluasi'), 'Laporan Evaluasi');
+  assert.equal(getRegulationFolderLabel('SPO'), 'SPO');
+
+  // 2. Audit log filtering by dateFrom & dateTo
+  const datedLogs: DocumentAuditEntry[] = [
+    {
+      id: 'l-1',
+      docId: 'doc-a',
+      docNumber: '001/SPO/IGD/MHKN/2026',
+      docTitle: 'SPO Triase',
+      docUnit: 'IGD',
+      action: 'create',
+      actionLabel: 'Input Dokumen',
+      actorId: 'u-igd',
+      actorName: 'Ns. Ratna',
+      actorRole: 'Kanit IGD',
+      actorUnit: 'IGD',
+      timestamp: '2026-10-05 09:00',
+      details: 'Input awal',
+    },
+    {
+      id: 'l-2',
+      docId: 'doc-a',
+      docNumber: '001/SPO/IGD/MHKN/2026',
+      docTitle: 'SPO Triase',
+      docUnit: 'IGD',
+      action: 'review',
+      actionLabel: 'Tinjauan QR',
+      actorId: 'u-admin',
+      actorName: 'dr. Hendra',
+      actorRole: 'Admin QR',
+      actorUnit: 'QR',
+      timestamp: '2026-11-12 11:30',
+      details: 'Review QR',
+    },
+    {
+      id: 'l-3',
+      docId: 'doc-b',
+      docNumber: '002/KEB/FAR/MHKN/2026',
+      docTitle: 'Kebijakan Farmasi',
+      docUnit: 'Farmasi',
+      action: 'release',
+      actionLabel: 'Rilis Dokumen',
+      actorId: 'u-admin',
+      actorName: 'dr. Hendra',
+      actorRole: 'Admin QR',
+      actorUnit: 'QR',
+      timestamp: '2026-11-25 14:00',
+      details: 'Rilis resmi',
+    },
+  ];
+  assert.equal(filterAuditLogs(datedLogs, { dateFrom: '2026-11-01' }).length, 2);
+  assert.equal(filterAuditLogs(datedLogs, { dateTo: '2026-10-31' }).length, 1);
+  assert.equal(
+    filterAuditLogs(datedLogs, { dateFrom: '2026-11-01', dateTo: '2026-11-20' }).length,
+    1
+  );
+  assert.equal(filterAuditLogs(datedLogs, { query: 'Farmasi' }).length, 1);
+
+  // 3. Role-scoped left notifications (review + expiry)
+  const testDocs: HospitalDocument[] = [
+    sampleDoc({
+      id: 'doc-qr-pending',
+      unit: 'Farmasi',
+      category: 'Pedoman',
+      stage: 'qr_review',
+      createdAt: '2026-11-24',
+    }),
+    sampleDoc({
+      id: 'doc-appr-igd',
+      unit: 'IGD',
+      category: 'SPO',
+      stage: 'approver_review',
+      createdAt: '2026-11-24',
+    }),
+    sampleDoc({
+      id: 'doc-rev-igd',
+      unit: 'IGD',
+      category: 'Panduan',
+      stage: 'draft',
+      workflowSubStatus: 'perlu_revisi',
+      createdAt: '2026-11-24',
+    }),
+    sampleDoc({
+      id: 'doc-exp-igd',
+      unit: 'IGD',
+      category: 'SK',
+      stage: 'evaluation',
+      expiryDate: '2026-12-10',
+      lastReviewedAt: '2026-08-01',
+    }),
+    sampleDoc({
+      id: 'doc-exp-far',
+      unit: 'Farmasi',
+      category: 'Kebijakan',
+      stage: 'evaluation',
+      expiryDate: '2026-10-01',
+      lastReviewedAt: '2026-08-01',
+    }),
+  ];
+
+  // Admin QR sees QR review + all expiries (IGD + Farmasi), NOT approver_review/draft revisions
+  const adminNotifs = buildRoleLeftNotifications(testDocs, adminUser, refDate);
+  assert.ok(adminNotifs.some((n) => n.docId === 'doc-qr-pending' && n.kind === 'review'));
+  assert.ok(adminNotifs.some((n) => n.docId === 'doc-exp-igd' && n.kind === 'expiry'));
+  assert.ok(adminNotifs.some((n) => n.docId === 'doc-exp-far' && n.kind === 'expiry'));
+  assert.ok(!adminNotifs.some((n) => n.docId === 'doc-appr-igd'));
+
+  // Approver (IGD, ICU) sees IGD approver_review, IGD revision, and IGD expiry — NOT Farmasi
+  const approverNotifs = buildRoleLeftNotifications(testDocs, approverUser, refDate);
+  assert.ok(approverNotifs.some((n) => n.docId === 'doc-appr-igd' && n.targetSubTab === 'approvals'));
+  assert.ok(approverNotifs.some((n) => n.docId === 'doc-rev-igd' && n.targetSubTab === 'revisions'));
+  assert.ok(approverNotifs.some((n) => n.docId === 'doc-exp-igd' && n.targetSubTab === 'files'));
+  assert.ok(!approverNotifs.some((n) => n.unit === 'Farmasi'));
+
+  // KANIT IGD sees IGD revision + IGD expiry — NOT approver_review or Farmasi
+  const kanitNotifs = buildRoleLeftNotifications(testDocs, kanitUser, refDate);
+  assert.ok(kanitNotifs.some((n) => n.docId === 'doc-rev-igd' && n.targetSubTab === 'revisions'));
+  assert.ok(kanitNotifs.some((n) => n.docId === 'doc-exp-igd' && n.targetSubTab === 'files'));
+  assert.ok(!kanitNotifs.some((n) => n.docId === 'doc-appr-igd'));
+  assert.ok(!kanitNotifs.some((n) => n.unit === 'Farmasi'));
+});
+
+test('Revisi Lanjutan 7 Poin verifies Expired vs Review Tahunan separation, non-SPO PDF upload, upload validation, and Dokumen Visit list', () => {
+  // 1. Expired document MUST NOT also be flagged for annual review (strictly separated)
+  const expiredAndOldReview = analyzeDocumentHealth(
+    sampleDoc({
+      expiryDate: '2026-09-01', // Expired relative to 2026-11-26
+      lastReviewedAt: '2024-01-01', // > 365 days ago
+      stage: 'evaluation',
+    }),
+    refDate
+  );
+  assert.equal(expiredAndOldReview.status, 'expired');
+  assert.equal(expiredAndOldReview.expiryWindow, 'Expired');
+  assert.equal(expiredAndOldReview.annualReviewDue, false);
+
+  // Active non-expired document with > 365 days since last review IS flagged for annual review
+  const annualOnly = analyzeDocumentHealth(
+    sampleDoc({
+      expiryDate: '2028-09-01',
+      lastReviewedAt: '2025-06-01',
+      stage: 'evaluation',
+    }),
+    refDate
+  );
+  assert.equal(annualOnly.status, 'perlu_review');
+  assert.equal(annualOnly.expiryWindow, null);
+  assert.equal(annualOnly.annualReviewDue, true);
+
+  // 2. Non-SPO categories accept Word-only, PDF-only, or both; SPO still requires BOTH Word + PDF
+  assert.equal(
+    hasCompleteDraftFilePair(
+      sampleDoc({ category: 'Kebijakan', wordFileName: undefined, pdfFileName: 'Kebijakan_IGD.pdf' })
+    ),
+    true
+  );
+  assert.equal(
+    hasCompleteDraftFilePair(
+      sampleDoc({ category: 'Pedoman', wordFileName: 'Pedoman.docx', pdfFileName: undefined })
+    ),
+    true
+  );
+  assert.equal(
+    hasCompleteDraftFilePair(
+      sampleDoc({ category: 'Panduan', wordFileName: undefined, pdfFileName: undefined })
+    ),
+    false
+  );
+  assert.equal(
+    hasCompleteDraftFilePair(
+      sampleDoc({ category: 'SPO', wordFileName: undefined, pdfFileName: 'SPO_Only.pdf' })
+    ),
+    false
+  );
+  assert.equal(
+    hasCompleteDraftFilePair(
+      sampleDoc({ category: 'SPO', wordFileName: 'SPO.docx', pdfFileName: 'SPO.pdf' })
+    ),
+    true
+  );
+
+  // 3. Upload file validation enforces accepted formats & 10 MB size limit
+  const makeMockFile = (name: string, size: number) => ({ name, size } as File);
+  assert.equal(validateUploadFile(makeMockFile('kebijakan.docx', 500_000), 'word').ok, true);
+  assert.equal(validateUploadFile(makeMockFile('kebijakan.pdf', 500_000), 'pdf').ok, true);
+  assert.equal(validateUploadFile(makeMockFile('salah.xlsx', 1000), 'word').ok, false);
+  assert.equal(validateUploadFile(makeMockFile('salah.docx', 1000), 'pdf').ok, false);
+  assert.equal(validateUploadFile(makeMockFile('kosong.pdf', 0), 'pdf').ok, false);
+  assert.equal(validateUploadFile(makeMockFile('terlalu_besar.pdf', MAX_UPLOAD_FILE_BYTES + 1), 'pdf').ok, false);
+
+  // 4. Dokumen Visit list aggregates visits, sorts by latest visit descending, and filters by query & dates
+  const visitDocs: HospitalDocument[] = [
+    sampleDoc({
+      id: 'v-1',
+      docNumber: '001/KEB/IGD/MHKN/2026',
+      title: 'Kebijakan Triase IGD',
+      category: 'Kebijakan',
+      unit: 'IGD',
+      visitorsCount: 8,
+      accessLogs: [
+        {
+          id: 'acc-1',
+          userId: 'u-1',
+          userName: 'Ns. Ratna',
+          userUnit: 'IGD',
+          action: 'view',
+          timestamp: '2026-11-20 09:00',
+        },
+      ],
+    }),
+    sampleDoc({
+      id: 'v-2',
+      docNumber: '002/SPO/FAR/MHKN/2026',
+      title: 'SPO High Alert Medication',
+      category: 'SPO',
+      unit: 'Farmasi',
+      visitorsCount: 3,
+      accessLogs: [],
+    }),
+    sampleDoc({
+      id: 'v-3',
+      docNumber: '003/SK/ICU/MHKN/2026',
+      title: 'SK Tim Code Blue',
+      category: 'SK',
+      unit: 'ICU',
+      visitorsCount: 0,
+      accessLogs: [],
+    }),
+  ];
+  const visitAuditLogs: DocumentAuditEntry[] = [
+    {
+      id: 'va-1',
+      docId: 'v-2',
+      docNumber: '002/SPO/FAR/MHKN/2026',
+      docTitle: 'SPO High Alert Medication',
+      docUnit: 'Farmasi',
+      action: 'preview',
+      actionLabel: 'Pratinjau PDF',
+      actorId: 'u-admin',
+      actorName: 'dr. Hendra',
+      actorRole: 'Admin QR',
+      actorUnit: 'QR',
+      timestamp: '2026-11-26 14:30',
+      details: 'Pratinjau PDF',
+    },
+  ];
+
+  const allVisits = buildDocumentVisitList(visitDocs, visitAuditLogs);
+  assert.equal(allVisits.length, 2); // v-3 has 0 visits so excluded
+  assert.equal(allVisits[0].docId, 'v-2'); // 2026-11-26 14:30 > 2026-11-20 09:00
+  assert.equal(allVisits[0].visitCount, 3);
+  assert.equal(allVisits[1].docId, 'v-1');
+  assert.equal(allVisits[1].visitCount, 8);
+
+  assert.equal(buildDocumentVisitList(visitDocs, visitAuditLogs, { query: 'Farmasi' }).length, 1);
+  assert.equal(buildDocumentVisitList(visitDocs, visitAuditLogs, { dateFrom: '2026-11-25' }).length, 1);
+  assert.equal(buildDocumentVisitList(visitDocs, visitAuditLogs, { dateTo: '2026-11-21' }).length, 1);
+});
+
+test('WIB greeting switches accurately across all WIB hour boundaries without reload', () => {
+  const wib = (isoWib: string) => new Date(`${isoWib}+07:00`);
+
+  assert.equal(getWibGreeting(wib('2026-12-08T03:59:59')), 'Selamat malam');
+  assert.equal(getWibGreeting(wib('2026-12-08T04:00:00')), 'Selamat pagi');
+  assert.equal(getWibGreeting(wib('2026-12-08T10:59:59')), 'Selamat pagi');
+  assert.equal(getWibGreeting(wib('2026-12-08T11:00:00')), 'Selamat siang');
+  assert.equal(getWibGreeting(wib('2026-12-08T14:59:59')), 'Selamat siang');
+  assert.equal(getWibGreeting(wib('2026-12-08T15:00:00')), 'Selamat sore');
+  assert.equal(getWibGreeting(wib('2026-12-08T17:59:59')), 'Selamat sore');
+  assert.equal(getWibGreeting(wib('2026-12-08T18:00:00')), 'Selamat malam');
+  assert.equal(getWibGreeting(wib('2026-12-08T23:59:59')), 'Selamat malam');
+  assert.equal(getWibGreeting(wib('2026-12-08T00:00:00')), 'Selamat malam');
+});
+
+test('WIB top-bar date/clock and uniform document timestamp formatting handle UTC, legacy UTC, and date-only safely', () => {
+  const sampleInstant = new Date('2026-12-08T08:41:30.000Z'); // 15:41:30 WIB on Tuesday, 8 Dec 2026
+
+  assert.equal(formatWibFullDate(sampleInstant), 'Selasa, 8 Desember 2026');
+  assert.equal(formatWibShortDate(sampleInstant), '08 Des 2026');
+  assert.equal(formatWibLiveClock(sampleInstant), '15.41.30 WIB');
+  assert.equal(formatWibCompactClock(sampleInstant), '15.41 WIB');
+  assert.equal(getWibDateKey(sampleInstant), '2026-12-08');
+
+  // Uniform WIB timestamp display from UTC ISO and legacy 'YYYY-MM-DD HH:mm' UTC
+  assert.equal(formatWibDateTime('2026-12-08T08:41:30.000Z'), '08 Des 2026, 15.41 WIB');
+  assert.equal(formatWibDateTime('2026-12-08 08:41'), '08 Des 2026, 15.41 WIB');
+
+  // Late UTC evening crosses to next day in WIB (2026-12-08 20:15 UTC = 09 Des 2026, 03.15 WIB)
+  assert.equal(formatWibDateTime('2026-12-08T20:15:00.000Z'), '09 Des 2026, 03.15 WIB');
+
+  // Date-only fields NEVER shift days
+  assert.equal(formatWibDateOnly('2026-12-08'), '08 Des 2026');
+  assert.equal(formatWibDateTime('2026-12-08'), '08 Des 2026');
+  assert.equal(formatWibDateOnly(''), '-');
+  assert.equal(formatWibDateOnly('', 'Belum ditetapkan'), 'Belum ditetapkan');
+});
+
+test('Expiry and annual review calculations roll over strictly at 00:00 WIB midnight boundary', () => {
+  const doc = sampleDoc({
+    id: 'wib-boundary-doc',
+    stage: 'evaluation',
+    expiryDate: '2026-12-08',
+    lastReviewedAt: '2026-06-01',
+  });
+
+  // 2026-12-07 23:59:59 WIB (= 2026-12-07T16:59:59Z) -> 1 day before expiry (still H-1 Bulan, NOT expired)
+  const beforeWibMidnight = new Date('2026-12-07T16:59:59.000Z');
+  assert.equal(diffInWibCalendarDays('2026-12-08', beforeWibMidnight), 1);
+  assert.equal(analyzeDocumentHealth(doc, beforeWibMidnight).expiryWindow, 'H-1 Bulan');
+
+  // 2026-12-08 00:00:00 WIB (= 2026-12-07T17:00:00Z) -> expiry day itself (0 days left)
+  const atExpiryDayWib = new Date('2026-12-07T17:00:00.000Z');
+  assert.equal(diffInWibCalendarDays('2026-12-08', atExpiryDayWib), 0);
+  assert.equal(analyzeDocumentHealth(doc, atExpiryDayWib).expiryWindow, 'H-1 Bulan');
+
+  // 2026-12-09 00:00:00 WIB (= 2026-12-08T17:00:00Z) -> 1 day past expiry -> Expired!
+  const afterExpiryMidnightWib = new Date('2026-12-08T17:00:00.000Z');
+  assert.equal(diffInWibCalendarDays('2026-12-08', afterExpiryMidnightWib), -1);
+  const expiredHealth = analyzeDocumentHealth(doc, afterExpiryMidnightWib);
+  assert.equal(expiredHealth.expiryWindow, 'Expired');
+  assert.equal(expiredHealth.status, 'expired');
+});
+
+
+
+
 

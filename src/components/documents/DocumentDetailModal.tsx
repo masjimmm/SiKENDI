@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useAppStore, type DocBinarySlot } from '../../context/AppStore';
 import type {
+  CopyStampType,
   HospitalDocument,
   LifecycleStage,
   ManualSignatureStatus,
@@ -30,21 +31,28 @@ import type {
 } from '../../types/qr';
 import {
   analyzeDocumentHealth,
+  buildTitleSyncedFileName,
   canEditUnit,
   canViewControlCopyAnalytics,
-  generateTemplateDocumentHtml,
+  getDocumentCategoryLabel,
+  getDocumentWorkflowPolicy,
   getReleaseMilestones,
   MANUAL_SIGNATURE_STATUS_LABELS,
 } from '../../utils/documentLogic';
 import {
   generateSpoDocxBlob,
   generateSpoPdfDataUri,
-  sanitizeFileSlug,
   triggerBlobDownload,
   triggerFileDownloadFromDataUrl,
 } from '../../utils/spoGenerator';
+import {
+  loadOfficialCcAsset,
+  loadOfficialUcAsset,
+  processOfficialCcForDocument,
+} from '../../utils/ccStampService';
 import { ControlledDocumentQrCard } from '../ControlledDocumentQrCard';
 import { EmbeddedPdfViewer } from './EmbeddedPdfViewer';
+import { formatWibDateOnly, formatWibDateTime } from '../../utils/wibTime';
 
 interface DocumentDetailModalProps {
   document: HospitalDocument | null;
@@ -81,11 +89,15 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   const {
     currentUser,
     umands,
+    officialCcAsset,
+    officialUcAsset,
     recordDocumentAccess,
     updateDocument,
     updateOfficialSpoMeta,
+    applyControlCopyStamp,
     downloadUncontrolledCopyPdf,
     resolveDocBinary,
+    resolveVaultBinaryByKey,
     addToast,
   } = useAppStore();
   const [activeTab, setActiveTab] = useState<'detail' | 'preview' | 'control-copy' | 'history'>(
@@ -105,11 +117,32 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   const [savingQrMeta, setSavingQrMeta] = useState(false);
   const [downloadingUc, setDownloadingUc] = useState(false);
 
+  // Revisi 10: Admin QR-only CC / UNCC Finalization & External Copy panel (unselected by default)
+  const [selectedCopyChoice, setSelectedCopyChoice] = useState<CopyStampType | null>(null);
+  const [copyPreviewLoading, setCopyPreviewLoading] = useState(false);
+  const [copyPreviewBlobUrl, setCopyPreviewBlobUrl] = useState<string | null>(null);
+  const [copySaving, setCopySaving] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState('');
+
+  useEffect(() => {
+    return () => {
+      if (copyPreviewBlobUrl) {
+        URL.revokeObjectURL(copyPreviewBlobUrl);
+      }
+    };
+  }, [copyPreviewBlobUrl]);
+
   useEffect(() => {
     if (doc) {
       setActiveTab(initialTab);
       setEditing(false);
       setEditingQrMeta(false);
+      setSelectedCopyChoice(null);
+      setCopyFeedback('');
+      setCopyPreviewBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
       setEditTitle(doc.title);
       setEditDesc(doc.description);
       setEditExpiry(doc.expiryDate);
@@ -141,7 +174,9 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   }, [doc, onClose]);
 
   const isAdminQr = currentUser?.role === 'admin_qr';
-  const canSeeControlCopy = currentUser ? canViewControlCopyAnalytics(currentUser) : false;
+  const docRequiresCc = doc ? getDocumentWorkflowPolicy(doc.category).requiresControlCopy : false;
+  const canSeeControlCopy =
+    currentUser && docRequiresCc ? canViewControlCopyAnalytics(currentUser) : false;
   const canEditThisDoc = currentUser && doc ? canEditUnit(currentUser, doc.unit) : false;
 
   const analytics = useMemo(() => {
@@ -162,6 +197,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   if (!doc || typeof window === 'undefined') return null;
 
   const health = analyzeDocumentHealth(doc);
+  const policy = getDocumentWorkflowPolicy(doc.category);
   const currentIdx = getStageIndex(doc.stage);
   const linkedUmand = umands.find(
     (u) => (u.id === doc.linkedUmandId || u.relatedDocId === doc.id) && !u.cancelledAt
@@ -181,7 +217,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
     updateDocument(doc.id, {
       title: editTitle.trim(),
       description: editDesc.trim(),
-      expiryDate: editExpiry || doc.expiryDate,
+      expiryDate: isAdminQr ? editExpiry.trim() : doc.expiryDate,
     });
     setEditing(false);
   };
@@ -213,14 +249,17 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
 
   const handleDownloadWord = async () => {
     recordDocumentAccess(doc.id, 'download');
-    const fileName =
-      doc.postCcWordFileName ||
-      doc.finalWordFileName ||
-      doc.wordFileName ||
-      `${sanitizeFileSlug(doc.docNumber, doc.title)}.docx`;
+    const fileName = buildTitleSyncedFileName(
+      doc.title,
+      (policy.requiresControlCopy ? doc.postCcWordFileName : undefined) ||
+        doc.finalWordFileName ||
+        doc.wordFileName,
+      '.docx'
+    );
     const resolved =
-      doc.postCcWordBase64 ||
-      (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_word') : null) ||
+      (policy.requiresControlCopy && doc.ccCompleted
+        ? doc.postCcWordBase64 || (await resolveDocBinary(doc.id, 'post_cc_word'))
+        : null) ||
       doc.finalWordBase64 ||
       (await resolveDocBinary(doc.id, 'final_word')) ||
       doc.wordFileBase64 ||
@@ -234,11 +273,18 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
       const blob = await generateSpoDocxBlob(doc.spoData);
       triggerBlobDownload(blob, fileName);
     } else {
-      const html = generateTemplateDocumentHtml(doc.category, doc.docNumber, doc.title, doc.unit);
-      triggerBlobDownload(
-        new Blob([html], { type: 'application/msword;charset=utf-8' }),
-        fileName.replace(/\.docx$/i, '.doc')
+      const { generateOfficialTemplateDocxBlob } = await import(
+        '../../utils/officialTemplateDocxGenerator'
       );
+      const { blob } = await generateOfficialTemplateDocxBlob({
+        category: doc.category,
+        subcategory: doc.documentSubcategory,
+        unit: doc.unit,
+        title: doc.title,
+        docNumber: doc.docNumber,
+        programPicName: doc.programPicName,
+      });
+      triggerBlobDownload(blob, fileName);
     }
 
     addToast({
@@ -249,21 +295,24 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   };
 
   const handleDownloadPdf = async () => {
-    recordDocumentAccess(doc.id, 'download');
-    const fileName =
-      doc.postCcPdfFileName ||
-      doc.signedPdfFileName ||
-      doc.pdfFileName ||
-      `${sanitizeFileSlug(doc.docNumber, doc.title)}.pdf`;
+    const fileName = buildTitleSyncedFileName(
+      doc.title,
+      (policy.requiresControlCopy ? doc.postCcPdfFileName : undefined) ||
+        doc.signedPdfFileName ||
+        doc.pdfFileName,
+      '.pdf'
+    );
     const base64 =
-      doc.postCcPdfBase64 ||
-      (doc.ccCompleted ? await resolveDocBinary(doc.id, 'post_cc_pdf') : null) ||
+      (policy.requiresControlCopy && doc.ccCompleted
+        ? doc.postCcPdfBase64 || (await resolveDocBinary(doc.id, 'post_cc_pdf'))
+        : null) ||
       doc.signedPdfBase64 ||
       (await resolveDocBinary(doc.id, 'signed_pdf')) ||
       doc.pdfFileBase64 ||
       doc.uploadedPdfBase64 ||
       (await resolveDocBinary(doc.id, 'draft_pdf'));
     if (base64) {
+      recordDocumentAccess(doc.id, 'download');
       const dataUrl = base64.startsWith('data:') ? base64 : `data:application/pdf;base64,${base64}`;
       triggerFileDownloadFromDataUrl(dataUrl, fileName);
       addToast({
@@ -274,6 +323,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
       return;
     }
     if (doc.spoData) {
+      recordDocumentAccess(doc.id, 'download');
       const dataUri = await generateSpoPdfDataUri(doc.spoData);
       triggerFileDownloadFromDataUrl(dataUri, fileName);
       addToast({
@@ -283,7 +333,11 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
       });
       return;
     }
-    setActiveTab('preview');
+    addToast({
+      type: 'warning',
+      title: 'File PDF Belum Diunggah',
+      description: 'Belum ada file PDF asli yang diunggah untuk dokumen ini.',
+    });
   };
 
   const handleSaveQrMeta = async (e: React.FormEvent) => {
@@ -311,6 +365,100 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
     } finally {
       setDownloadingUc(false);
     }
+  };
+
+  const handleSelectCopyChoice = (choice: CopyStampType) => {
+    setSelectedCopyChoice(choice);
+    setCopyFeedback('');
+    setCopyPreviewBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  };
+
+  const handlePreviewStampedCopy = async () => {
+    if (!isAdminQr || !selectedCopyChoice) return;
+    setCopyPreviewLoading(true);
+    setCopyFeedback('');
+    try {
+      const asset =
+        selectedCopyChoice === 'uncc'
+          ? officialUcAsset ?? (await loadOfficialUcAsset())
+          : officialCcAsset ?? (await loadOfficialCcAsset());
+      if (!asset) {
+        setCopyFeedback('Aset gambar stempel resmi belum tersedia.');
+        return;
+      }
+      // Hydrate strictly from pristine unstamped master so preview NEVER double-stamps
+      const pristinePrePdf =
+        (await resolveDocBinary(doc.id, 'pre_cc_pdf')) ||
+        (await resolveDocBinary(doc.id, 'signed_pdf')) ||
+        doc.signedPdfBase64 ||
+        (await resolveDocBinary(doc.id, 'draft_pdf')) ||
+        doc.pdfFileBase64;
+      const hydrated: HospitalDocument = {
+        ...doc,
+        signedPdfBase64: pristinePrePdf ?? doc.signedPdfBase64,
+      };
+      const result = await processOfficialCcForDocument(hydrated, asset, selectedCopyChoice);
+      const commaIdx = result.postCcPdfDataUrl.indexOf(',');
+      const b64 = commaIdx >= 0 ? result.postCcPdfDataUrl.slice(commaIdx + 1) : result.postCcPdfDataUrl;
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      setCopyPreviewBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return blobUrl;
+      });
+    } catch {
+      setCopyFeedback('Gagal menyusun pratinjau hasil stempel PDF.');
+    } finally {
+      setCopyPreviewLoading(false);
+    }
+  };
+
+  const handleSaveFinalCopy = async () => {
+    if (!isAdminQr || !selectedCopyChoice) return;
+    setCopySaving(true);
+    setCopyFeedback('');
+    try {
+      const res = await applyControlCopyStamp(doc.id, {
+        copyType: selectedCopyChoice,
+        ccUnits: doc.ccUnits,
+      });
+      if (!res.ok) {
+        setCopyFeedback(res.error || 'Gagal menyimpan finalisasi salinan.');
+      } else {
+        setCopyFeedback(
+          `Salinan ${selectedCopyChoice === 'uncc' ? 'UNCC (Uncontrolled Copy)' : 'CC (Controlled Copy)'} berhasil disimpan final tanpa mengubah dokumen master asli.`
+        );
+      }
+    } finally {
+      setCopySaving(false);
+    }
+  };
+
+  const handleDownloadRevisionVault = async (
+    vaultKey: string | undefined,
+    fileName: string,
+    mime: string
+  ) => {
+    if (!vaultKey) return;
+    const dataUrl = await resolveVaultBinaryByKey(vaultKey);
+    if (!dataUrl) {
+      addToast({
+        type: 'warning',
+        title: 'Arsip Versi Tidak Ditemukan',
+        description: `Berkas ${fileName} belum tersimpan pada penyimpanan lokal browser.`,
+      });
+      return;
+    }
+    recordDocumentAccess(doc.id, 'download');
+    const resolved = dataUrl.startsWith('data:') ? dataUrl : `data:${mime};base64,${dataUrl}`;
+    triggerFileDownloadFromDataUrl(resolved, fileName);
   };
 
   const statusToneClasses = {
@@ -513,19 +661,21 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                     <Download className="w-3.5 h-3.5" />
                     <span>Unduh PDF</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={downloadingUc}
-                    onClick={() => void handleDownloadUc()}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
-                  >
-                    {downloadingUc ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
-                    )}
-                    <span>Uncontrolled Copy</span>
-                  </button>
+                  {isAdminQr && policy.requiresControlCopy && (
+                    <button
+                      type="button"
+                      disabled={downloadingUc}
+                      onClick={() => void handleDownloadUc()}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] disabled:opacity-50 transition-all whitespace-nowrap"
+                    >
+                      {downloadingUc ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Stamp className="w-3.5 h-3.5 text-[#0065A4]" />
+                      )}
+                      <span>Uncontrolled Copy</span>
+                    </button>
+                  )}
                   {doc.externalLink && (
                     <a
                       href={doc.externalLink}
@@ -717,16 +867,27 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                   </div>
                   <div className="max-w-xs">
                     <label htmlFor="edit-doc-exp" className="block text-xs font-semibold text-slate-700">
-                      Tanggal Masa Berlaku
+                      Tanggal Kadaluarsa / Masa Berlaku{' '}
+                      <span className="text-[11px] font-normal text-[#0065A4]">(Khusus Admin QR)</span>
                     </label>
-                    <input
-                      id="edit-doc-exp"
-                      type="date"
-                      required
-                      value={editExpiry}
-                      onChange={(e) => setEditExpiry(e.target.value)}
-                      className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
-                    />
+                    {isAdminQr ? (
+                      <input
+                        id="edit-doc-exp"
+                        type="date"
+                        value={editExpiry}
+                        onChange={(e) => setEditExpiry(e.target.value)}
+                        className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+                      />
+                    ) : (
+                      <div className="mt-1 rounded-xl border border-slate-200 bg-slate-100/80 px-3 py-2 text-xs text-slate-600">
+                        <span className="font-mono font-semibold">
+                          {formatWibDateOnly(doc.expiryDate, 'Belum ditetapkan oleh Admin QR')}
+                        </span>
+                        <span className="block text-[10px] text-slate-500 mt-0.5">
+                          Hanya Admin QR yang berwenang mengisi atau mengubah tanggal kadaluarsa.
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <div className="flex justify-end gap-2 pt-1">
                     <button
@@ -768,43 +929,69 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs text-slate-500">Penyusun (KANIT) / Pemilik Unit</dt>
+                  <dt className="text-xs text-slate-500">PIC PENGINPUT DOKUMEN / Pemilik Unit</dt>
                   <dd className="mt-0.5 text-slate-900 font-medium">
-                    {doc.createdBy} · {doc.unit}
+                    {doc.picInputName || doc.createdBy} · Unit {doc.unit}
+                  </dd>
+                </div>
+                {doc.programPicName && (
+                  <div>
+                    <dt className="text-xs text-slate-500">Ketua Program / PIC Penanggung Jawab</dt>
+                    <dd className="mt-0.5 text-slate-900 font-semibold">
+                      {doc.programPicName}
+                    </dd>
+                  </div>
+                )}
+                <div>
+                  <dt className="text-xs text-slate-500">Kategori &amp; Jenis Dokumen</dt>
+                  <dd className="mt-0.5 text-xs font-semibold text-slate-900">
+                    {getDocumentCategoryLabel(doc.category)}
+                    {doc.documentSubcategory ? ` · ${doc.documentSubcategory}` : ''}
+                    <span className="text-slate-400 mx-1.5">·</span>
+                    <span className="font-normal text-slate-600">{policy.signatureSummary}</span>
                   </dd>
                 </div>
                 <div>
                   <dt className="text-xs text-slate-500">Tanggal Berlaku &amp; Kedaluwarsa</dt>
                   <dd className="mt-0.5 font-mono text-xs text-slate-900 tabular-nums">
-                    {doc.effectiveDate} s/d {doc.expiryDate}
+                    {formatWibDateOnly(doc.effectiveDate)} s/d{' '}
+                    {formatWibDateOnly(doc.expiryDate, 'Belum ditetapkan oleh Admin QR')}
                   </dd>
                 </div>
                 <div>
                   <dt className="text-xs text-slate-500">Review Tahunan Terakhir</dt>
                   <dd className="mt-0.5 font-mono text-xs text-slate-900 tabular-nums">
-                    {doc.lastReviewedAt} ({health.daysSinceLastReview} hari lalu)
+                    {formatWibDateOnly(doc.lastReviewedAt)} ({health.daysSinceLastReview} hari lalu)
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-xs text-slate-500">Stempel Control Copy &amp; CC Unit</dt>
-                  <dd className="mt-0.5 text-xs text-slate-900">
-                    <span className="font-mono font-semibold text-[#0065A4]">
-                      {doc.controlCopyStampCode ?? 'Belum Distempel'}
-                    </span>
-                    <span className="text-slate-400 mx-1.5">·</span>
-                    <span>CC: {doc.ccUnits.join(', ')}</span>
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-slate-500">Sosialisasi Portal UMAN</dt>
-                  <dd className="mt-0.5 text-xs text-slate-900">
-                    {linkedUmand
-                      ? `${linkedUmand.eventTitle} (${linkedUmand.eventDate})`
-                      : doc.socialized
-                      ? `Tersosialisasi (${doc.socializedAt ?? '-'})`
-                      : 'Belum ditautkan Portal UMAN'}
-                  </dd>
-                </div>
+                {isAdminQr && policy.requiresControlCopy && (
+                  <div>
+                    <dt className="text-xs text-slate-500">Status Salinan (CC / UNCC) &amp; Distribusi</dt>
+                    <dd className="mt-0.5 text-xs text-slate-900">
+                      <span className="font-semibold text-[#0065A4]">
+                        {doc.copyStampType === 'uncc'
+                          ? 'UNCC – Uncontrolled Copy'
+                          : doc.ccCompleted
+                          ? 'CC – Controlled Copy'
+                          : 'Belum Diberikan Copy'}
+                      </span>
+                      <span className="text-slate-400 mx-1.5">·</span>
+                      <span>Unit: {doc.ccUnits.join(', ')}</span>
+                    </dd>
+                  </div>
+                )}
+                {policy.requiresSocialization && (
+                  <div>
+                    <dt className="text-xs text-slate-500">Sosialisasi Portal UMAN</dt>
+                    <dd className="mt-0.5 text-xs text-slate-900">
+                      {linkedUmand
+                        ? `${linkedUmand.eventTitle} (${formatWibDateOnly(linkedUmand.eventDate)})`
+                        : doc.socialized
+                        ? `Tersosialisasi (${formatWibDateTime(doc.socializedAt)})`
+                        : 'Belum ditautkan Portal UMAN'}
+                    </dd>
+                  </div>
+                )}
               </dl>
 
               {doc.obsoleteReason && (
@@ -814,58 +1001,114 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                 </div>
               )}
 
-              {/* 3 Manual Signature Verification Cards (NO Director QR Signature Barcode) */}
+              {doc.reviewFeedback && (
+                <div className="rounded-2xl border border-amber-300 bg-amber-50/85 p-4 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-200/80 border border-amber-300 px-2.5 py-0.5 text-[11px] font-bold text-amber-950">
+                      {doc.reviewFeedback.returnedBy === 'approver'
+                        ? 'PERLU REVISI – KADEPT/KADIV'
+                        : 'REVISI QR'}
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-900">
+                      Waktu: {formatWibDateTime(doc.reviewFeedback.date)}
+                    </span>
+                  </div>
+                  <p className="text-xs text-amber-950">
+                    <strong>Reviewer:</strong> {doc.reviewFeedback.reviewerName} ({doc.reviewFeedback.reviewerRole})
+                  </p>
+                  <p className="text-xs text-slate-900 bg-white/80 rounded-xl border border-amber-200 px-3 py-2 whitespace-pre-wrap">
+                    {doc.reviewFeedback.note}
+                  </p>
+                </div>
+              )}
+
+              {/* Category-Specific Manual Signature Verification Cards (NO Director QR Signature Barcode) */}
               <div className="pt-4 border-t border-slate-100 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-bold text-slate-900">
-                    Status Tiga Tanda Tangan Manual (Dokumen Cetak → Scan PDF Terverifikasi)
+                    Status Pengesahan Tanda Tangan Manual — {policy.signatureSummary}
                   </p>
                   <span className="text-[11px] text-slate-500">
                     Tanpa tanda tangan elektronik / barcode TTD
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {(['kanit', 'kadeptKadiv', 'direktur'] as const).map((key) => {
-                    const sig = doc.manualSignatures[key];
-                    return (
-                      <div
-                        key={key}
-                        className="rounded-2xl border border-slate-200 bg-slate-50/50 p-3.5 space-y-1.5"
-                      >
-                        <p className="text-[11px] font-bold text-[#0065A4]">{sig.roleLabel}</p>
-                        <p className="text-xs font-semibold text-slate-900">{sig.signerName}</p>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                            SIG_BADGE_CLASS[sig.status]
-                          }`}
+                {policy.requiredSigners.length === 0 ? (
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-900 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      Dokumen <strong>{getDocumentCategoryLabel(doc.category)}</strong> cukup melalui
+                      review KADEPT/KADIV &amp; Departemen QR tanpa tanda tangan manual.
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className={`grid grid-cols-1 gap-3 ${
+                      policy.requiredSigners.length === 1
+                        ? 'sm:grid-cols-1 max-w-sm'
+                        : policy.requiredSigners.length === 2
+                        ? 'sm:grid-cols-2'
+                        : 'sm:grid-cols-3'
+                    }`}
+                  >
+                    {policy.requiredSigners.map((key) => {
+                      const sig =
+                        doc.manualSignatures[key] ??
+                        (key === 'programPic'
+                          ? {
+                              roleLabel: 'Ketua Program / PIC Penanggung Jawab',
+                              signerName: doc.programPicName || doc.picInputName || doc.createdBy,
+                              signerTitle: `Ketua Program / PIC Unit ${doc.unit}`,
+                              status: 'belum_diproses' as const,
+                            }
+                          : doc.manualSignatures.direktur);
+                      return (
+                        <div
+                          key={key}
+                          className="rounded-2xl border border-slate-200 bg-slate-50/50 p-3.5 space-y-1.5"
                         >
-                          {sig.status === 'sudah_ditandatangani' && (
-                            <CheckCircle2 className="w-3 h-3" />
+                          <p className="text-[11px] font-bold text-[#0065A4]">{sig.roleLabel}</p>
+                          <p className="text-xs font-semibold text-slate-900">{sig.signerName}</p>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                              SIG_BADGE_CLASS[sig.status]
+                            }`}
+                          >
+                            {sig.status === 'sudah_ditandatangani' && (
+                              <CheckCircle2 className="w-3 h-3" />
+                            )}
+                            <span>{MANUAL_SIGNATURE_STATUS_LABELS[sig.status]}</span>
+                          </span>
+                          {sig.verifiedAt && (
+                            <p className="text-[10px] text-slate-500 font-mono">
+                              Verifikasi QR: {formatWibDateTime(sig.verifiedAt)}
+                            </p>
                           )}
-                          <span>{MANUAL_SIGNATURE_STATUS_LABELS[sig.status]}</span>
-                        </span>
-                        {sig.verifiedAt && (
-                          <p className="text-[10px] text-slate-500 font-mono">
-                            Verifikasi QR: {sig.verifiedAt}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              {/* 5-Step Final Tracking Strip */}
+              {/* Dynamic Final Tracking Strip */}
               <div className="pt-4 border-t border-slate-100 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-bold text-slate-900">
-                    Status Pelacakan 5 Tahapan Akhir (Tanggal · PIC · Status)
+                    Status Pelacakan {milestones.length} Tahapan Akhir (Tanggal · PIC · Status)
                   </p>
                   <span className="font-mono text-[11px] font-semibold text-[#0065A4]">
-                    {milestones.filter((m) => m.completed).length}/5 Selesai
+                    {milestones.filter((m) => m.completed).length}/{milestones.length} Selesai
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                <div
+                  className={`grid grid-cols-1 sm:grid-cols-2 gap-2 ${
+                    milestones.length === 3
+                      ? 'lg:grid-cols-3'
+                      : milestones.length === 4
+                      ? 'lg:grid-cols-4'
+                      : 'lg:grid-cols-5'
+                  }`}
+                >
                   {milestones.map((m, idx) => (
                     <div
                       key={m.key}
@@ -887,22 +1130,224 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                       </div>
                       <p className="text-[10px] font-semibold">{m.statusLabel}</p>
                       <p className="text-[10px] opacity-85 truncate">PIC: {m.pic || '-'}</p>
-                      <p className="font-mono text-[10px] opacity-80 truncate">Tgl: {m.date || '-'}</p>
+                      <p className="font-mono text-[10px] opacity-80 truncate">
+                        Waktu: {formatWibDateTime(m.date)}
+                      </p>
                     </div>
                   ))}
                 </div>
               </div>
 
-              {/* Pre-CC & Post-CC Version Downloads */}
-              {doc.ccCompleted && (
+              {/* Revisi 10: Admin QR-Only CC / UNCC Finalization & External Distribution Panel (SPO & Kebijakan ONLY) */}
+              {isAdminQr && policy.requiresControlCopy && (
+                <div className="rounded-2xl border border-[#0065A4]/25 bg-gradient-to-br from-[#F0F6FC]/90 to-white p-4 space-y-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-[#004E82] flex items-center gap-1.5">
+                        <Stamp className="w-4 h-4 text-[#0065A4]" />
+                        <span>Finalisasi &amp; Distribusi Salinan (CC / UNCC) — Khusus Admin QR</span>
+                      </p>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        Pilih jenis salinan terlebih dahulu (belum ada stempel yang aktif sebelum dipilih).
+                        Setelah disimpan final, berkas berstempel akan menggantikan versi sebelum stempel.
+                      </p>
+                    </div>
+                    <span className="rounded-full border border-[#0065A4]/20 bg-white px-2.5 py-0.5 text-[10px] font-semibold text-[#004E82]">
+                      {doc.copyStampType === 'uncc'
+                        ? 'Aktif: UNCC'
+                        : doc.ccCompleted
+                        ? 'Aktif: CC'
+                        : 'Belum Berstempel'}
+                    </span>
+                  </div>
+
+                  {/* Radio Choice: Unselected by Default */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCopyChoice('cc')}
+                      className={`text-left rounded-xl border p-3 transition-all ${
+                        selectedCopyChoice === 'cc'
+                          ? 'border-[#0065A4] bg-[#0065A4]/10 shadow-xs'
+                          : 'border-slate-200 bg-white hover:border-[#0065A4]/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          CC – Controlled Copy
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                            selectedCopyChoice === 'cc'
+                              ? 'border-[#0065A4] bg-[#0065A4]'
+                              : 'border-slate-300'
+                          }`}
+                        >
+                          {selectedCopyChoice === 'cc' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Salinan resmi terkendali untuk distribusi internal unit rumah sakit.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCopyChoice('uncc')}
+                      className={`text-left rounded-xl border p-3 transition-all ${
+                        selectedCopyChoice === 'uncc'
+                          ? 'border-[#00A63E] bg-[#00A63E]/10 shadow-xs'
+                          : 'border-slate-200 bg-white hover:border-[#00A63E]/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          UNCC – Uncontrolled Copy
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                            selectedCopyChoice === 'uncc'
+                              ? 'border-[#00A63E] bg-[#00A63E]'
+                              : 'border-slate-300'
+                          }`}
+                        >
+                          {selectedCopyChoice === 'uncc' && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Salinan tidak terkendali khusus untuk kebutuhan distribusi / pihak eksternal.
+                      </p>
+                    </button>
+                  </div>
+
+                  {/* Stamp Asset Reference Preview — ONLY shown after Admin explicitly chooses CC or UNCC */}
+                  {selectedCopyChoice && (
+                    <div className="rounded-xl border border-slate-200 bg-white p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <img
+                          src={
+                            selectedCopyChoice === 'uncc'
+                              ? '/assets/cc/uc-stamp-reference.png'
+                              : '/assets/cc/cc-stamp-reference.png'
+                          }
+                          alt={
+                            selectedCopyChoice === 'uncc'
+                              ? 'Referensi Resmi UNCONTROLLED COPY'
+                              : 'Referensi Resmi CONTROLLED COPY'
+                          }
+                          className="h-9 w-auto object-contain rounded border border-slate-100 bg-white p-1"
+                        />
+                        <div className="text-[11px] text-slate-600">
+                          <p className="font-bold text-slate-900">
+                            {selectedCopyChoice === 'uncc'
+                              ? 'Stempel Resmi UNCONTROLLED COPY'
+                              : 'Stempel Resmi CONTROLLED COPY'}
+                          </p>
+                          <p>Dipasang proporsional di kanan bawah setiap halaman tanpa kode registrasi.</p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={copyPreviewLoading}
+                          onClick={() => void handlePreviewStampedCopy()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-[#0065A4]/10 px-3 py-1.5 text-[11px] font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white disabled:opacity-50 transition-all"
+                        >
+                          {copyPreviewLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                          <span>Pratinjau Stempel</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={copySaving}
+                          onClick={() => void handleSaveFinalCopy()}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#004E82] disabled:opacity-50 transition-all"
+                        >
+                          {copySaving ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Save className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            Simpan Final {selectedCopyChoice === 'uncc' ? 'UNCC' : 'CC'}
+                          </span>
+                        </button>
+
+                        {selectedCopyChoice === 'uncc' && (
+                          <button
+                            type="button"
+                            disabled={downloadingUc}
+                            onClick={() => void handleDownloadUc()}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#00A63E] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#008C34] disabled:opacity-50 transition-all"
+                          >
+                            {downloadingUc ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5" />
+                            )}
+                            <span>Unduh PDF UNCC (Eksternal)</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {copyFeedback && (
+                    <p className="text-[11px] font-semibold text-[#004E82] bg-white/90 border border-[#0065A4]/20 rounded-xl px-3 py-2">
+                      {copyFeedback}
+                    </p>
+                  )}
+
+                  {copyPreviewBlobUrl && (
+                    <div className="rounded-xl border border-slate-300 bg-white p-2 space-y-2">
+                      <div className="flex items-center justify-between px-1">
+                        <span className="text-[11px] font-bold text-slate-800">
+                          Pratinjau PDF Hasil Stempel{' '}
+                          {selectedCopyChoice === 'uncc' ? 'UNCC' : 'CC'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            URL.revokeObjectURL(copyPreviewBlobUrl);
+                            setCopyPreviewBlobUrl(null);
+                          }}
+                          className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                        >
+                          Tutup Pratinjau
+                        </button>
+                      </div>
+                      <iframe
+                        src={copyPreviewBlobUrl}
+                        title="Pratinjau Hasil Stempel CC / UNCC"
+                        className="w-full h-[380px] rounded-lg border border-slate-200"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Post-Copy Final Stamped Downloads (Admin QR Only, SPO & Kebijakan ONLY) */}
+              {isAdminQr && policy.requiresControlCopy && doc.ccCompleted && (
                 <div className="rounded-2xl border border-[#0065A4]/20 bg-[#0065A4]/[0.04] p-3.5 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-bold text-[#004E82] flex items-center gap-1.5">
                       <Stamp className="w-3.5 h-3.5" />
-                      <span>Penelusuran Versi Sebelum CC &amp; Sesudah CC (Word Editable &amp; PDF)</span>
+                      <span>
+                        Berkas Final Berstempel{' '}
+                        {doc.copyStampType === 'uncc' ? 'UNCC' : 'CC'} (Word Editable &amp; PDF)
+                      </span>
                     </p>
                     <span className="font-mono text-[11px] text-emerald-700 font-semibold">
-                      {doc.controlCopyStampCode} · {doc.ccAppliedAt}
+                      {doc.copyStampType === 'uncc' ? 'UNCC' : 'CC'} · {formatWibDateTime(doc.ccAppliedAt)}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -910,46 +1355,18 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                       type="button"
                       onClick={() =>
                         void handleDownloadSlot(
-                          'pre_cc_word',
-                          doc.finalWordBase64,
-                          doc.preCcWordFileName || doc.finalWordFileName || 'Sebelum_CC.docx',
-                          'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-                        )
-                      }
-                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>Word Sebelum CC</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleDownloadSlot(
-                          'pre_cc_pdf',
-                          doc.signedPdfBase64,
-                          doc.preCcPdfFileName || doc.signedPdfFileName || 'Sebelum_CC.pdf',
-                          'application/pdf'
-                        )
-                      }
-                      className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>PDF Sebelum CC</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleDownloadSlot(
                           'post_cc_word',
                           doc.postCcWordBase64,
-                          doc.postCcWordFileName || 'Sesudah_CC.docx',
+                          doc.postCcWordFileName || 'Sesudah_Copy.docx',
                           'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
                         )
                       }
                       className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-600 hover:text-white"
                     >
                       <Download className="w-3 h-3" />
-                      <span>Word Sesudah CC (Editable)</span>
+                      <span>
+                        Word {doc.copyStampType === 'uncc' ? 'UNCC' : 'CC'} (Editable)
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -957,14 +1374,14 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                         void handleDownloadSlot(
                           'post_cc_pdf',
                           doc.postCcPdfBase64,
-                          doc.postCcPdfFileName || 'Sesudah_CC.pdf',
+                          doc.postCcPdfFileName || 'Sesudah_Copy.pdf',
                           'application/pdf'
                         )
                       }
                       className="inline-flex items-center gap-1 rounded-full bg-[#00A63E] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#008C34]"
                     >
                       <Download className="w-3 h-3" />
-                      <span>PDF Sesudah CC</span>
+                      <span>PDF {doc.copyStampType === 'uncc' ? 'UNCC' : 'CC'}</span>
                     </button>
                   </div>
                 </div>
@@ -1026,7 +1443,9 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                             {c.authorName}{' '}
                             <span className="font-normal text-slate-500">({c.authorRole})</span>
                           </span>
-                          <span className="font-mono text-[11px] text-slate-500">{c.timestamp}</span>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {formatWibDateTime(c.timestamp)}
+                          </span>
                         </div>
                         <p className="text-slate-700 leading-relaxed">{c.comment}</p>
                         {c.editedFields && c.editedFields.length > 0 && (
@@ -1118,8 +1537,8 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                                 {log.action === 'download' ? 'Download Salinan' : 'Melihat Dokumen'}
                               </span>
                             </td>
-                            <td className="py-2.5 px-3 font-mono text-slate-500 text-right tabular-nums">
-                              {log.timestamp}
+                            <td className="py-2.5 px-3 font-mono text-slate-500 text-right tabular-nums whitespace-nowrap">
+                              {formatWibDateTime(log.timestamp)}
                             </td>
                           </tr>
                         ))
@@ -1139,7 +1558,9 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                     Riwayat Versi Berkas (Word &amp; PDF Tersimpan Tanpa Menimpa)
                   </h3>
                   <div className="space-y-2">
-                    {doc.fileRevisions.map((rev) => (
+                    {doc.fileRevisions
+                      .filter((rev) => !(doc.ccCompleted && rev.ccStage === 'pre_cc'))
+                      .map((rev) => (
                       <div
                         key={rev.id}
                         className="rounded-xl border border-slate-200 bg-white/80 p-3 text-xs space-y-1"
@@ -1152,22 +1573,55 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                                 Scan TTD Manual
                               </span>
                             )}
-                            {rev.ccStage === 'pre_cc' && (
-                              <span className="ml-2 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[10px] text-slate-700">
-                                Sebelum CC
-                              </span>
-                            )}
                             {rev.ccStage === 'post_cc' && (
                               <span className="ml-2 rounded-full bg-sky-50 border border-sky-200 px-2 py-0.5 text-[10px] text-[#004E82]">
-                                Sesudah CC
+                                Berstempel {doc.copyStampType === 'uncc' ? 'UNCC' : 'CC'}
                               </span>
                             )}
                           </span>
-                          <span className="font-mono text-slate-500">{rev.uploadedAt}</span>
+                          <span className="font-mono text-slate-500">
+                            {formatWibDateTime(rev.uploadedAt)}
+                          </span>
                         </div>
                         <p className="font-mono text-[11px] text-slate-600">
                           Word: {rev.wordFileName || '-'} · PDF: {rev.pdfFileName || '-'}
                         </p>
+                        {(rev.wordVaultKey || rev.pdfVaultKey) && (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            {rev.wordVaultKey && rev.wordFileName && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDownloadRevisionVault(
+                                    rev.wordVaultKey,
+                                    rev.wordFileName!,
+                                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-full border border-[#0065A4]/25 bg-[#0065A4]/10 px-2.5 py-0.5 text-[10px] font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-all"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>Unduh Word Versi Ini</span>
+                              </button>
+                            )}
+                            {rev.pdfVaultKey && rev.pdfFileName && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDownloadRevisionVault(
+                                    rev.pdfVaultKey,
+                                    rev.pdfFileName!,
+                                    'application/pdf'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-full border border-[#00A63E]/25 bg-[#00A63E]/10 px-2.5 py-0.5 text-[10px] font-semibold text-[#007E2E] hover:bg-[#00A63E] hover:text-white transition-all"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>Unduh PDF Versi Ini</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
                         {rev.note && <p className="text-slate-600">{rev.note}</p>}
                       </div>
                     ))}
@@ -1190,7 +1644,9 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                           <span className="font-semibold text-slate-900">
                             {c.authorName} · <span className="font-normal text-slate-600">{c.authorRole}</span>
                           </span>
-                          <span className="font-mono text-slate-500">{c.timestamp}</span>
+                          <span className="font-mono text-slate-500">
+                            {formatWibDateTime(c.timestamp)}
+                          </span>
                         </div>
                         <p className="text-slate-700 leading-relaxed">{c.comment}</p>
                         {c.editedFields && c.editedFields.length > 0 && (
@@ -1225,7 +1681,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                             <span className="font-normal text-slate-600">{entry.actorRole}</span>
                           </span>
                           <span className="font-mono text-slate-500 tabular-nums">
-                            {entry.timestamp}
+                            {formatWibDateTime(entry.timestamp)}
                           </span>
                         </div>
                         <p className="mt-1 text-xs text-slate-700 leading-relaxed">{entry.note}</p>

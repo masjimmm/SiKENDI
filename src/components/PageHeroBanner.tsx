@@ -9,6 +9,7 @@ export interface HeroGlassPill {
 interface PageHeroBannerProps {
   title: string;
   subtitle: string;
+  greeting?: string;
   eyebrow?: string;
   icon?: React.ReactNode;
   pills?: HeroGlassPill[];
@@ -18,6 +19,7 @@ interface PageHeroBannerProps {
 export const PageHeroBanner: React.FC<PageHeroBannerProps> = ({
   title,
   subtitle,
+  greeting,
   eyebrow,
   icon,
   pills = [],
@@ -63,6 +65,14 @@ export const PageHeroBanner: React.FC<PageHeroBannerProps> = ({
               {icon}
               <span>{eyebrow}</span>
             </div>
+          )}
+          {greeting && (
+            <p
+              title={greeting}
+              className="mb-1 text-sm sm:text-[15px] font-semibold text-sky-100/95 truncate"
+            >
+              {greeting}
+            </p>
           )}
           <h1 className="text-2xl sm:text-[28px] font-extrabold tracking-tight text-white leading-tight text-balance drop-shadow-[0_1px_2px_rgba(0,60,110,0.2)]">
             {title}

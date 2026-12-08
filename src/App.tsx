@@ -30,7 +30,7 @@ const PortalRouter: React.FC = () => {
       {activeModule === 'project' && <ProjectView />}
       {activeModule === 'accounts' && <AccountsView />}
       {activeModule === 'timesheets' && <TimesheetsView />}
-      {activeModule === 'audit_log' && <AuditLogView />}
+      {activeModule === 'audit_log' && currentUser.role === 'admin_qr' && <AuditLogView />}
       {activeModule === 'sync_db' && <DatabaseSyncView />}
       <ToastContainer />
     </LayoutShell>

@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Award,
   BookOpen,
@@ -6,28 +7,66 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Download,
+  Eye,
   FileText,
   FileUp,
+  Layers,
+  Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
+  Search,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { motion } from 'motion/react';
-import { useAppStore } from '../context/AppStore';
+import { useAppStore, type UmandEvidenceUploadMap } from '../context/AppStore';
 import {
   HOSPITAL_UNITS,
   type HospitalUnit,
   type ProjectSubTab,
   type QrTraining,
+  type UmandEvidenceCategory,
+  type UmandPdfAttachment,
   type UmandRecord,
 } from '../types/qr';
-import { analyzeDocumentHealth, canCreateRegulation } from '../utils/documentLogic';
+import {
+  analyzeDocumentHealth,
+  canCreateRegulation,
+  canInputForUnit,
+} from '../utils/documentLogic';
 import { triggerFileDownloadFromDataUrl } from '../utils/spoGenerator';
+import {
+  UMAND_EVIDENCE_CATEGORY_META,
+  isPdfFileName,
+  mergeUmandEvidencePdfs,
+  type MergeablePdfSource,
+} from '../utils/umanPdfMerger';
 import { PageHeroBanner } from './PageHeroBanner';
 import { UmandFormPanel } from './UmandFormPanel';
+import { formatWibDateOnly, formatWibDateTime } from '../utils/wibTime';
+
+function getSourceBadge(rec: UmandRecord): { label: string; className: string } {
+  if (rec.sourceModule === 'training_qr' || rec.linkedTrainingId) {
+    return {
+      label: 'Training QR',
+      className: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    };
+  }
+  if (rec.sourceModule === 'document_release') {
+    return {
+      label: 'Rilis Dokumen',
+      className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    };
+  }
+  return {
+    label: 'Portal UMAN',
+    className: 'bg-sky-50 text-[#004E82] border-sky-200',
+  };
+}
 
 export const ProjectView: React.FC = () => {
   const {
@@ -40,6 +79,7 @@ export const ProjectView: React.FC = () => {
     currentUser,
     linkAccreditationDocument,
     updateUmandRecord,
+    resolveVaultBinaryByKey,
     createTraining,
     updateTraining,
     toggleTrainingStatus,
@@ -47,17 +87,30 @@ export const ProjectView: React.FC = () => {
     addToast,
   } = useAppStore();
 
-  // Portal UMAN Form & Inline Edit State
+  // Portal UMAN Form, Search, Detail Modal & Unified PDF Preview State
   const [showUmandForm, setShowUmandForm] = useState(false);
+  const [umanSearchQuery, setUmanSearchQuery] = useState('');
+  const [selectedUmandId, setSelectedUmandId] = useState<string | null>(null);
+  const [activePdfPreview, setActivePdfPreview] = useState<{
+    title: string;
+    fileName: string;
+    dataUrl: string;
+    subtitle?: string;
+  } | null>(null);
+  const [isMergingAllPdf, setIsMergingAllPdf] = useState(false);
+
   const [editingUmandId, setEditingUmandId] = useState<string | null>(null);
   const [editUmandDraft, setEditUmandDraft] = useState<{
     eventTitle: string;
     eventDate: string;
     location: string;
     participantCount: string;
-    notulenSummary: string;
-    dokumentasiFile: string;
   } | null>(null);
+
+  // Training QR Search & Input UMAN (Unified Database) State
+  const [trainingSearchQuery, setTrainingSearchQuery] = useState('');
+  const [showTrainingUmandForm, setShowTrainingUmandForm] = useState(false);
+  const [selectedTrainingForUmand, setSelectedTrainingForUmand] = useState<QrTraining | null>(null);
 
   // Training Form State (Admin QR — Create & Edit)
   const [showTrainingForm, setShowTrainingForm] = useState(false);
@@ -77,6 +130,195 @@ export const ProjectView: React.FC = () => {
   const isAdmin = currentUser?.role === 'admin_qr';
   const isKanit = canCreateRegulation(currentUser);
 
+  const selectedUmand = useMemo(
+    () => umands.find((u) => u.id === selectedUmandId) ?? null,
+    [umands, selectedUmandId]
+  );
+
+  // Signature that changes whenever any UMAN PDF source is added, replaced, or removed
+  const selectedUmandPdfSignature = useMemo(() => {
+    if (!selectedUmand) return '';
+    const evidenceSig = UMAND_EVIDENCE_CATEGORY_META.map((cat) => {
+      const list = selectedUmand.evidenceFiles?.[cat.key] ?? [];
+      return `${cat.key}:${list.map((a) => `${a.id}:${a.vaultKey ?? ''}:${a.fileName}`).join(',')}`;
+    }).join('|');
+    return `${selectedUmand.id}::${selectedUmand.inputMode ?? 'input'}::${selectedUmand.paketPdfVaultKey ?? ''}::${selectedUmand.notulenPdfVaultKey ?? ''}::${evidenceSig}`;
+  }, [selectedUmand]);
+
+  // Auto-load Paket PDF or auto-merge all individual UMAN PDFs into ONE unified preview whenever detail modal opens or source files change
+  useEffect(() => {
+    if (!selectedUmand) {
+      setActivePdfPreview(null);
+      setIsMergingAllPdf(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const buildUnifiedPreview = async () => {
+      setIsMergingAllPdf(true);
+      try {
+        if (selectedUmand.inputMode === 'upload') {
+          const key = selectedUmand.paketPdfVaultKey || selectedUmand.notulenPdfVaultKey;
+          const name =
+            selectedUmand.uploadedBundleFile || selectedUmand.notulenPdfFileName || 'Paket_UMAN.pdf';
+          if (!key) {
+            if (!cancelled) setActivePdfPreview(null);
+            return;
+          }
+          const bin = await resolveVaultBinaryByKey(key);
+          if (cancelled) return;
+          if (!bin) {
+            setActivePdfPreview(null);
+            return;
+          }
+          setActivePdfPreview({
+            title: 'PDF Paket UMAN Gabungan',
+            fileName: name,
+            dataUrl: bin.startsWith('data:') ? bin : `data:application/pdf;base64,${bin}`,
+          });
+          return;
+        }
+
+        const sources: MergeablePdfSource[] = [];
+        for (const cat of UMAND_EVIDENCE_CATEGORY_META) {
+          const directList = selectedUmand.evidenceFiles?.[cat.key];
+          const items: UmandPdfAttachment[] =
+            directList && directList.length > 0
+              ? directList
+              : cat.key === 'notulen' && selectedUmand.notulenPdfVaultKey
+              ? [
+                  {
+                    id: 'legacy-notulen-pdf',
+                    fileName: selectedUmand.notulenPdfFileName || 'Notulen_UMAN.pdf',
+                    vaultKey: selectedUmand.notulenPdfVaultKey,
+                    uploadedAt: selectedUmand.createdAt || '',
+                  },
+                ]
+              : [];
+          for (const item of items) {
+            if (!item.vaultKey) continue;
+            const bin = await resolveVaultBinaryByKey(item.vaultKey);
+            if (bin) {
+              sources.push({
+                label: cat.shortLabel,
+                fileName: item.fileName,
+                dataUrl: bin.startsWith('data:') ? bin : `data:application/pdf;base64,${bin}`,
+              });
+            }
+          }
+        }
+
+        if (cancelled) return;
+        if (sources.length === 0) {
+          setActivePdfPreview(null);
+          return;
+        }
+
+        const merged = await mergeUmandEvidencePdfs(sources);
+        if (cancelled) return;
+        if (!merged.ok || !merged.dataUrl) {
+          setActivePdfPreview(null);
+          return;
+        }
+
+        const safeSlug = selectedUmand.eventTitle
+          .replace(/[^a-zA-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 48);
+        setActivePdfPreview({
+          title: 'PDF Gabungan Seluruh Bukti UMAN (Otomatis)',
+          fileName: `UMAN_${safeSlug || selectedUmand.id}.pdf`,
+          dataUrl: merged.dataUrl,
+          subtitle: `${merged.mergedFileCount} berkas PDF digabung otomatis · ${merged.pageCount} halaman${
+            merged.skippedFiles.length > 0
+              ? ` (${merged.skippedFiles.length} file dilewati)`
+              : ''
+          }`,
+        });
+      } finally {
+        if (!cancelled) setIsMergingAllPdf(false);
+      }
+    };
+
+    void buildUnifiedPreview();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedUmandPdfSignature, resolveVaultBinaryByKey]);
+
+  // Escape closes UMAN Detail Modal
+  useEffect(() => {
+    if (!selectedUmandId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedUmandId(null);
+        setEditingUmandId(null);
+        setEditUmandDraft(null);
+        setActivePdfPreview(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedUmandId]);
+
+  const filteredUmands = useMemo(() => {
+    const q = umanSearchQuery.trim().toLowerCase();
+    if (!q) return umands;
+    return umands.filter((rec) => {
+      const linkedDoc = rec.relatedDocId
+        ? visibleDocuments.find((d) => d.id === rec.relatedDocId)
+        : undefined;
+      const haystack = [
+        rec.eventTitle,
+        rec.unit,
+        rec.relatedDocNumber ?? linkedDoc?.docNumber ?? '',
+        rec.relatedDocTitle ?? linkedDoc?.title ?? '',
+        rec.submittedBy,
+        rec.location,
+        rec.linkedTrainingTitle ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [umands, umanSearchQuery, visibleDocuments]);
+
+  // Revisi 9: Search filter for Training QR
+  const filteredTrainings = useMemo(() => {
+    const q = trainingSearchQuery.trim().toLowerCase();
+    if (!q) return trainings;
+    return trainings.filter((trn) => {
+      const haystack = [
+        trn.title,
+        trn.targetUnits.join(' '),
+        trn.trainer,
+        trn.date,
+        trn.status,
+        trn.materialFile,
+        trn.notes,
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [trainings, trainingSearchQuery]);
+
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') resolve(reader.result);
+        else reject(new Error('Gagal membaca file PDF.'));
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('Gagal membaca file PDF.'));
+      reader.readAsDataURL(file);
+    });
+
+  const normalizePdfDataUrl = (raw: string): string =>
+    raw.startsWith('data:') ? raw : `data:application/pdf;base64,${raw}`;
+
   const startEditUmand = (rec: UmandRecord) => {
     setEditingUmandId(rec.id);
     setEditUmandDraft({
@@ -84,9 +326,361 @@ export const ProjectView: React.FC = () => {
       eventDate: rec.eventDate,
       location: rec.location,
       participantCount: String(rec.participantCount),
-      notulenSummary: rec.notulenSummary,
-      dokumentasiFile: rec.dokumentasiFile ?? '',
     });
+  };
+
+  const getCategoryAttachments = (
+    rec: UmandRecord,
+    category: UmandEvidenceCategory
+  ): UmandPdfAttachment[] => {
+    const direct = rec.evidenceFiles?.[category];
+    if (direct && direct.length > 0) return direct;
+    // Backward compatibility for legacy records that only stored notulenPdfVaultKey
+    if (category === 'notulen' && rec.notulenPdfFileName) {
+      return [
+        {
+          id: `legacy-notulen-${rec.id}`,
+          fileName: rec.notulenPdfFileName,
+          vaultKey: rec.notulenPdfVaultKey ?? '',
+          uploadedAt: rec.updatedAt || rec.createdAt,
+        },
+      ];
+    }
+    return [];
+  };
+
+  const getLegacyFilenameForCategory = (
+    rec: UmandRecord,
+    category: UmandEvidenceCategory
+  ): string | undefined => {
+    if (category === 'undangan') return rec.undanganFile || undefined;
+    if (category === 'materi') return rec.materiFile || undefined;
+    if (category === 'daftar_hadir') return rec.absensiFile || undefined;
+    if (category === 'notulen') return rec.notulenPdfFileName || undefined;
+    if (category === 'dokumentasi') return rec.dokumentasiFile || undefined;
+    return undefined;
+  };
+
+  const handlePreviewVaultPdf = async (
+    title: string,
+    fileName: string,
+    vaultKey?: string
+  ) => {
+    if (!vaultKey) {
+      addToast({
+        type: 'warning',
+        title: 'File PDF Belum Tersedia di Vault',
+        description: `Silakan unggah ulang file PDF (${fileName}) agar dapat dipratinjau dan diunduh.`,
+      });
+      return;
+    }
+    const bin = await resolveVaultBinaryByKey(vaultKey);
+    if (!bin) {
+      addToast({
+        type: 'warning',
+        title: 'File PDF Tidak Ditemukan Lokal',
+        description: `Unggah ulang file PDF (${fileName}) untuk menyimpannya di File Vault perangkat ini.`,
+      });
+      return;
+    }
+    setActivePdfPreview({
+      title,
+      fileName,
+      dataUrl: normalizePdfDataUrl(bin),
+    });
+  };
+
+  const handleDownloadVaultPdf = async (fileName: string, vaultKey?: string) => {
+    if (!vaultKey) {
+      addToast({
+        type: 'warning',
+        title: 'File PDF Belum Tersimpan',
+        description: `Unggah file PDF untuk ${fileName} terlebih dahulu.`,
+      });
+      return;
+    }
+    const bin = await resolveVaultBinaryByKey(vaultKey);
+    if (!bin) {
+      addToast({
+        type: 'warning',
+        title: 'File PDF Tidak Ditemukan',
+        description: 'Silakan unggah ulang file PDF untuk menyimpannya kembali di File Vault.',
+      });
+      return;
+    }
+    triggerFileDownloadFromDataUrl(normalizePdfDataUrl(bin), fileName);
+    addToast({
+      type: 'success',
+      title: 'File PDF Diunduh',
+      description: `${fileName} berhasil diunduh.`,
+    });
+  };
+
+  // Revisi 10: "Lihat Seluruh Bukti UMAN" — merges all uploaded individual PDFs via pdf-lib or opens Paket PDF
+  const handlePreviewAllUmandEvidence = async (rec: UmandRecord) => {
+    if (rec.inputMode === 'upload') {
+      const key = rec.paketPdfVaultKey || rec.notulenPdfVaultKey;
+      const name = rec.uploadedBundleFile || rec.notulenPdfFileName || 'Paket_UMAN.pdf';
+      await handlePreviewVaultPdf('Seluruh Bukti UMAN — Paket PDF', name, key);
+      return;
+    }
+
+    setIsMergingAllPdf(true);
+    try {
+      const sources: MergeablePdfSource[] = [];
+      for (const cat of UMAND_EVIDENCE_CATEGORY_META) {
+        const items = getCategoryAttachments(rec, cat.key);
+        for (const item of items) {
+          if (!item.vaultKey) continue;
+          const bin = await resolveVaultBinaryByKey(item.vaultKey);
+          if (bin) {
+            sources.push({
+              label: cat.shortLabel,
+              fileName: item.fileName,
+              dataUrl: normalizePdfDataUrl(bin),
+            });
+          }
+        }
+      }
+
+      if (sources.length === 0) {
+        addToast({
+          type: 'warning',
+          title: 'Belum Ada File PDF Bukti UMAN',
+          description:
+            'Unggah file PDF bukti UMAN pada kategori yang tersedia agar dapat digabungkan dan dipratinjau.',
+        });
+        return;
+      }
+
+      const merged = await mergeUmandEvidencePdfs(sources);
+      if (!merged.ok || !merged.dataUrl) {
+        addToast({
+          type: 'warning',
+          title: 'Gagal Menggabungkan Preview PDF',
+          description: merged.error ?? 'Pastikan seluruh berkas yang diunggah berupa PDF yang valid.',
+        });
+        return;
+      }
+
+      const safeSlug = rec.eventTitle
+        .replace(/[^a-zA-Z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 48);
+      setActivePdfPreview({
+        title: 'Seluruh Bukti UMAN (Gabungan PDF)',
+        fileName: `Seluruh_Bukti_UMAN_${safeSlug || rec.id}.pdf`,
+        dataUrl: merged.dataUrl,
+        subtitle: `${merged.mergedFileCount} berkas PDF digabung · ${merged.pageCount} halaman${
+          merged.skippedFiles.length > 0
+            ? ` (${merged.skippedFiles.length} file dilewati)`
+            : ''
+        }`,
+      });
+    } finally {
+      setIsMergingAllPdf(false);
+    }
+  };
+
+  const buildUpdatedEvidencePayload = (
+    rec: UmandRecord,
+    category: UmandEvidenceCategory,
+    nextCategoryItems: Array<{
+      id: string;
+      fileName: string;
+      vaultKey?: string;
+      dataUrl?: string;
+      sizeBytes?: number;
+    }>
+  ): UmandEvidenceUploadMap => {
+    const map: UmandEvidenceUploadMap = {};
+    for (const meta of UMAND_EVIDENCE_CATEGORY_META) {
+      if (meta.key === category) {
+        map[meta.key] = nextCategoryItems;
+      } else {
+        const existing = getCategoryAttachments(rec, meta.key);
+        map[meta.key] = existing.map((a) => ({
+          id: a.id,
+          fileName: a.fileName,
+          vaultKey: a.vaultKey,
+          sizeBytes: a.sizeBytes,
+        }));
+      }
+    }
+    return map;
+  };
+
+  const handleAddCategoryPdfsInDetail = async (
+    rec: UmandRecord,
+    category: UmandEvidenceCategory,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const invalid = files.filter((f) => !isPdfFileName(f.name));
+    if (invalid.length > 0) {
+      addToast({
+        type: 'warning',
+        title: 'Format Tidak Valid',
+        description: 'Semua berkas bukti UMAN wajib berformat PDF (.pdf).',
+      });
+      return;
+    }
+
+    try {
+      const loaded = await Promise.all(
+        files.map(async (file, idx) => ({
+          id: `${category}-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          fileName: file.name,
+          dataUrl: await readFileAsDataUrl(file),
+          sizeBytes: file.size,
+        }))
+      );
+      const existing = getCategoryAttachments(rec, category).map((a) => ({
+        id: a.id,
+        fileName: a.fileName,
+        vaultKey: a.vaultKey,
+        sizeBytes: a.sizeBytes,
+      }));
+      const nextList = [...existing, ...loaded];
+      const payload = buildUpdatedEvidencePayload(rec, category, nextList);
+      updateUmandRecord(rec.id, {
+        evidencePayloads: payload,
+        ...(category === 'notulen' && loaded[0]
+          ? {
+              notulenPdfFileName: loaded[0].fileName,
+              notulenPdfDataUrl: loaded[0].dataUrl,
+              removeNotulenPdf: false,
+            }
+          : {}),
+      });
+    } catch {
+      addToast({
+        type: 'warning',
+        title: 'Gagal Membaca File PDF',
+        description: 'Silakan coba unggah ulang berkas PDF.',
+      });
+    }
+  };
+
+  const handleReplaceCategoryPdfInDetail = async (
+    rec: UmandRecord,
+    category: UmandEvidenceCategory,
+    targetId: string,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isPdfFileName(file.name)) {
+      addToast({
+        type: 'warning',
+        title: 'Format Tidak Valid',
+        description: 'Berkas bukti UMAN wajib berformat PDF (.pdf).',
+      });
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const existing = getCategoryAttachments(rec, category);
+      const nextList = existing.map((a) =>
+        a.id === targetId
+          ? {
+              id: `${category}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              fileName: file.name,
+              dataUrl,
+              sizeBytes: file.size,
+            }
+          : {
+              id: a.id,
+              fileName: a.fileName,
+              vaultKey: a.vaultKey,
+              sizeBytes: a.sizeBytes,
+            }
+      );
+      const payload = buildUpdatedEvidencePayload(rec, category, nextList);
+      updateUmandRecord(rec.id, {
+        evidencePayloads: payload,
+        ...(category === 'notulen'
+          ? {
+              notulenPdfFileName: file.name,
+              notulenPdfDataUrl: dataUrl,
+              removeNotulenPdf: false,
+            }
+          : {}),
+      });
+      setActivePdfPreview(null);
+    } catch {
+      addToast({
+        type: 'warning',
+        title: 'Gagal Mengganti File PDF',
+        description: 'Silakan coba unggah ulang berkas PDF.',
+      });
+    }
+  };
+
+  const handleDeleteCategoryPdfInDetail = (
+    rec: UmandRecord,
+    category: UmandEvidenceCategory,
+    targetId: string
+  ) => {
+    const existing = getCategoryAttachments(rec, category);
+    const nextList = existing
+      .filter((a) => a.id !== targetId)
+      .map((a) => ({
+        id: a.id,
+        fileName: a.fileName,
+        vaultKey: a.vaultKey,
+        sizeBytes: a.sizeBytes,
+      }));
+    const payload = buildUpdatedEvidencePayload(rec, category, nextList);
+    updateUmandRecord(rec.id, {
+      evidencePayloads: payload,
+      ...(category === 'notulen' && nextList.length === 0 ? { removeNotulenPdf: true } : {}),
+    });
+    setActivePdfPreview(null);
+  };
+
+  const handleReplacePaketPdfInDetail = async (
+    rec: UmandRecord,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isPdfFileName(file.name)) {
+      addToast({
+        type: 'warning',
+        title: 'Format Tidak Valid',
+        description: 'Paket UMAN wajib berformat PDF (.pdf).',
+      });
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      updateUmandRecord(rec.id, {
+        inputMode: 'upload',
+        uploadedBundleFile: file.name,
+        undanganFile: file.name,
+        materiFile: file.name,
+        absensiFile: file.name,
+        paketPdfDataUrl: dataUrl,
+        removePaketPdf: false,
+      });
+      setActivePdfPreview({
+        title: 'Paket UMAN Gabungan (PDF)',
+        fileName: file.name,
+        dataUrl,
+      });
+    } catch {
+      addToast({
+        type: 'warning',
+        title: 'Gagal Membaca Paket UMAN',
+        description: 'Silakan coba unggah ulang file PDF Paket UMAN.',
+      });
+    }
   };
 
   const accreditationStats = useMemo(() => {
@@ -144,6 +738,7 @@ export const ProjectView: React.FC = () => {
     setTrnUnits(trn.targetUnits);
     setTrnError('');
     setShowTrainingForm(true);
+    setShowTrainingUmandForm(false);
   };
 
   const handleTrainingMaterialFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -176,7 +771,6 @@ export const ProjectView: React.FC = () => {
       return;
     }
 
-    // Generate authentic MHKN Training Material Summary PDF for seeded records without uploaded binary
     const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     pdf.setFillColor(0, 101, 164);
     pdf.rect(0, 0, 210, 30, 'F');
@@ -266,12 +860,549 @@ export const ProjectView: React.FC = () => {
     { id: 'training', label: 'Training dari QR', icon: BookOpen },
   ];
 
+  const renderUmandDetailModal = () => {
+    if (!selectedUmand || typeof window === 'undefined') return null;
+
+    const linkedDoc = selectedUmand.relatedDocId
+      ? visibleDocuments.find((d) => d.id === selectedUmand.relatedDocId)
+      : undefined;
+    const hasDokumentasi = Boolean(
+      (selectedUmand.evidenceFiles?.dokumentasi?.length ?? 0) > 0 ||
+        (selectedUmand.dokumentasiFile && selectedUmand.dokumentasiFile.trim())
+    );
+    const canEditRec =
+      !selectedUmand.cancelledAt &&
+      (isAdmin || canInputForUnit(currentUser, selectedUmand.unit));
+    const isEditingThis = editingUmandId === selectedUmand.id && editUmandDraft !== null;
+    const sourceBadge = getSourceBadge(selectedUmand);
+    const docNumberBadge = selectedUmand.relatedDocNumber || linkedDoc?.docNumber;
+    const isPaketMode = selectedUmand.inputMode === 'upload';
+
+    return createPortal(
+      <motion.div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="uman-detail-title"
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ duration: 0.16 }}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            setSelectedUmandId(null);
+            setEditingUmandId(null);
+            setEditUmandDraft(null);
+            setActivePdfPreview(null);
+          }
+        }}
+        className="fixed inset-0 z-[60] bg-[#003254]/30 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 overflow-y-auto"
+      >
+        <motion.div
+          initial={{ opacity: 0, scale: 0.95, y: 12 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+          className="ios-sheet rounded-[28px] w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden"
+        >
+          {/* Header */}
+          <div className="px-5 sm:px-6 py-4 border-b border-white/80 bg-white/60 flex items-start justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold text-[#0065A4]">Unit {selectedUmand.unit}</span>
+                <span className="text-slate-300">·</span>
+                <span className="font-mono text-slate-600">{formatWibDateOnly(selectedUmand.eventDate)}</span>
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold ${sourceBadge.className}`}
+                >
+                  {sourceBadge.label}
+                </span>
+                {selectedUmand.cancelledAt ? (
+                  <span className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                    Dibatalkan
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>
+                      {isPaketMode
+                        ? 'Paket UMAN (PDF)'
+                        : hasDokumentasi
+                        ? 'UMAN + Dokumentasi'
+                        : 'Tercatat'}
+                    </span>
+                  </span>
+                )}
+              </div>
+              <h2
+                id="uman-detail-title"
+                className="text-base sm:text-lg font-extrabold text-slate-900 leading-snug break-words"
+              >
+                {selectedUmand.eventTitle}
+              </h2>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedUmandId(null);
+                setEditingUmandId(null);
+                setEditUmandDraft(null);
+                setActivePdfPreview(null);
+              }}
+              aria-label="Tutup detail UMAN"
+              className="rounded-full p-2 text-slate-500 bg-white/80 border border-white/90 hover:bg-white hover:text-[#0065A4] transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Body */}
+          <div className="p-5 sm:p-6 overflow-y-auto flex-1 space-y-4">
+            {/* Action strip (Auto-Merged Unified PDF + Ubah Metadata) */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isMergingAllPdf}
+                  onClick={() => void handlePreviewAllUmandEvidence(selectedUmand)}
+                  className="inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95 disabled:opacity-60 transition-all"
+                >
+                  {isMergingAllPdf ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Layers className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isMergingAllPdf
+                      ? 'Menggabungkan PDF UMAN...'
+                      : 'Muat Ulang PDF Gabungan UMAN'}
+                  </span>
+                </button>
+                {activePdfPreview && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerFileDownloadFromDataUrl(
+                        activePdfPreview.dataUrl,
+                        activePdfPreview.fileName
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-[#F0F6FC] px-4 py-2 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download PDF Gabungan</span>
+                  </button>
+                )}
+              </div>
+
+              {canEditRec && !isEditingThis && (
+                <button
+                  type="button"
+                  onClick={() => startEditUmand(selectedUmand)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Ubah Info Kegiatan</span>
+                </button>
+              )}
+            </div>
+
+            {/* Unified Auto-Merged PDF Preview Pane (Paket PDF or Auto-Merged Individual PDFs) */}
+            {isMergingAllPdf && !activePdfPreview ? (
+              <div className="rounded-2xl border border-[#0065A4]/20 bg-[#F0F6FC]/60 p-8 flex flex-col items-center justify-center gap-2 text-xs text-[#004E82]">
+                <Loader2 className="w-5 h-5 animate-spin text-[#0065A4]" />
+                <span className="font-semibold">
+                  Menggabungkan seluruh file PDF bukti UMAN menjadi 1 dokumen pratinjau...
+                </span>
+              </div>
+            ) : activePdfPreview ? (
+              <div className="rounded-2xl border border-[#0065A4]/30 bg-white overflow-hidden shadow-sm">
+                <div className="px-4 py-2.5 bg-[#F0F6FC] border-b border-[#0065A4]/20 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-[#0065A4]">
+                      {activePdfPreview.title}
+                    </p>
+                    <p className="text-xs font-mono font-semibold text-slate-900 truncate">
+                      {activePdfPreview.fileName}
+                      {activePdfPreview.subtitle ? ` · ${activePdfPreview.subtitle}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        triggerFileDownloadFromDataUrl(
+                          activePdfPreview.dataUrl,
+                          activePdfPreview.fileName
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full bg-[#0065A4] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#004E82]"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Download PDF Gabungan</span>
+                    </button>
+                  </div>
+                </div>
+                <iframe
+                  src={activePdfPreview.dataUrl}
+                  title={`Pratinjau ${activePdfPreview.fileName}`}
+                  className="w-full h-[460px] border-0 bg-slate-100"
+                />
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
+                Belum ada file PDF bukti UMAN yang tersimpan di perangkat ini. Unggah file PDF pada
+                kategori di bawah untuk menampilkan pratinjau PDF gabungan secara otomatis.
+              </div>
+            )}
+
+            {/* Key Info Grid */}
+            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs rounded-2xl border border-slate-200/80 bg-white/80 p-4">
+              <div>
+                <dt className="text-slate-500">PIC / Penginput</dt>
+                <dd className="mt-0.5 font-semibold text-slate-900">{selectedUmand.submittedBy}</dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Lokasi &amp; Peserta</dt>
+                <dd className="mt-0.5 font-semibold text-slate-900">
+                  {selectedUmand.location} · {selectedUmand.participantCount} peserta
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Dokumen Terkait</dt>
+                <dd className="mt-0.5 text-slate-900">
+                  {docNumberBadge ? (
+                    <span className="font-mono font-bold text-[#0065A4]">
+                      {docNumberBadge}
+                      {selectedUmand.relatedDocTitle || linkedDoc?.title
+                        ? ` — ${selectedUmand.relatedDocTitle || linkedDoc?.title}`
+                        : ''}
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">Kegiatan Umum / Non-Dokumen</span>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500">Mode Input &amp; Waktu Catat</dt>
+                <dd className="mt-0.5 font-mono text-slate-800">
+                  {isPaketMode ? 'Upload Paket UMAN (PDF)' : 'Upload per Kategori (PDF)'} ·{' '}
+                  {formatWibDateTime(selectedUmand.createdAt)}
+                </dd>
+              </div>
+              {selectedUmand.linkedTrainingTitle && (
+                <div className="sm:col-span-2">
+                  <dt className="text-slate-500">Sesi Training QR Terkait</dt>
+                  <dd className="mt-0.5 font-semibold text-indigo-800">
+                    {selectedUmand.linkedTrainingTitle}
+                  </dd>
+                </div>
+              )}
+            </dl>
+
+            {/* Revisi 10: Evidence Files Viewer — Paket UMAN Mode vs 5-Category Individual Mode */}
+            {isPaketMode ? (
+              <div className="rounded-2xl border border-[#00A63E]/30 bg-emerald-50/45 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#007E2E] flex items-center gap-1.5">
+                      <FileText className="w-4 h-4 shrink-0" />
+                      <span>Berkas Paket UMAN Gabungan (PDF)</span>
+                    </p>
+                    <p className="mt-0.5 text-xs font-mono text-slate-900 break-all">
+                      {selectedUmand.uploadedBundleFile ||
+                        selectedUmand.undanganFile ||
+                        'Belum ada berkas Paket UMAN yang diunggah.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handlePreviewVaultPdf(
+                          'Paket UMAN Gabungan (PDF)',
+                          selectedUmand.uploadedBundleFile || 'Paket_UMAN.pdf',
+                          selectedUmand.paketPdfVaultKey || selectedUmand.notulenPdfVaultKey
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-[#0065A4]/30 bg-white px-3 py-1.5 text-[11px] font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Preview PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleDownloadVaultPdf(
+                          selectedUmand.uploadedBundleFile || 'Paket_UMAN.pdf',
+                          selectedUmand.paketPdfVaultKey || selectedUmand.notulenPdfVaultKey
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full bg-[#0065A4] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#004E82]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download</span>
+                    </button>
+                    {canEditRec && (
+                      <label className="inline-flex items-center gap-1 rounded-full border border-[#00A63E]/35 bg-white px-3 py-1.5 text-[11px] font-semibold text-[#007E2E] hover:bg-[#00A63E] hover:text-white cursor-pointer transition-colors">
+                        <FileUp className="w-3.5 h-3.5" />
+                        <span>Ganti File (PDF)</span>
+                        <input
+                          type="file"
+                          accept=".pdf,application/pdf"
+                          onChange={(e) => void handleReplacePaketPdfInDetail(selectedUmand, e)}
+                          className="sr-only"
+                        />
+                      </label>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-slate-200/80 bg-white/85 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-slate-900">
+                    Sumber Berkas Bukti UMAN per Kategori (Otomatis Digabung ke Preview PDF di Atas)
+                  </p>
+                  <span className="text-[11px] text-slate-500">
+                    Menambah, mengganti, atau menghapus berkas akan langsung memperbarui PDF gabungan.
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  {UMAND_EVIDENCE_CATEGORY_META.map((cat) => {
+                    const attachments = getCategoryAttachments(selectedUmand, cat.key);
+                    const legacyName = getLegacyFilenameForCategory(selectedUmand, cat.key);
+
+                    return (
+                      <div
+                        key={cat.key}
+                        className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <FileText className="w-3.5 h-3.5 text-[#0065A4] shrink-0" />
+                            <span className="text-xs font-bold text-slate-900">{cat.label}</span>
+                            {attachments.length > 0 && (
+                              <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                {attachments.length} file
+                              </span>
+                            )}
+                          </div>
+                          {canEditRec && (
+                            <label className="inline-flex items-center gap-1 rounded-full border border-[#0065A4]/30 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white cursor-pointer transition-colors">
+                              <FileUp className="w-3 h-3" />
+                              <span>{attachments.length > 0 ? 'Tambah PDF' : 'Unggah PDF'}</span>
+                              <input
+                                type="file"
+                                accept=".pdf,application/pdf"
+                                multiple
+                                onChange={(e) =>
+                                  void handleAddCategoryPdfsInDetail(selectedUmand, cat.key, e)
+                                }
+                                className="sr-only"
+                              />
+                            </label>
+                          )}
+                        </div>
+
+                        {attachments.length > 0 ? (
+                          <ul className="space-y-1.5">
+                            {attachments.map((att) => (
+                              <li
+                                key={att.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                              >
+                                <span className="font-mono text-[11px] font-semibold text-slate-800 break-all">
+                                  {att.fileName}
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleDownloadVaultPdf(att.fileName, att.vaultKey)
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-full bg-[#0065A4] px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-[#004E82]"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>Unduh</span>
+                                  </button>
+                                  {canEditRec && (
+                                    <>
+                                      <label className="inline-flex items-center gap-1 rounded-full border border-[#00A63E]/30 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-[#007E2E] hover:bg-[#00A63E] hover:text-white cursor-pointer transition-colors">
+                                        <FileUp className="w-3 h-3" />
+                                        <span>Ganti</span>
+                                        <input
+                                          type="file"
+                                          accept=".pdf,application/pdf"
+                                          onChange={(e) =>
+                                            void handleReplaceCategoryPdfInDetail(
+                                              selectedUmand,
+                                              cat.key,
+                                              att.id,
+                                              e
+                                            )
+                                          }
+                                          className="sr-only"
+                                        />
+                                      </label>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleDeleteCategoryPdfInDetail(
+                                            selectedUmand,
+                                            cat.key,
+                                            att.id
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                                        title="Hapus file PDF"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : legacyName ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-amber-300 bg-amber-50/60 px-2.5 py-1.5 text-[11px]">
+                            <span className="font-mono text-slate-700 break-all">
+                              {legacyName}{' '}
+                              <span className="font-sans text-amber-800">
+                                (arsip nama berkas lama — unggah PDF untuk mengaktifkan preview)
+                              </span>
+                            </span>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-400 italic">
+                            {cat.required
+                              ? 'Belum ada berkas PDF diunggah.'
+                              : 'Tidak dilampirkan (opsional).'}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {selectedUmand.cancelledAt && selectedUmand.cancelReason && (
+              <p className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+                <strong>Alasan Pembatalan ({selectedUmand.cancelledAt}):</strong>{' '}
+                {selectedUmand.cancelReason}
+              </p>
+            )}
+
+            {/* Inline Metadata Edit Form inside Detail Modal */}
+            {isEditingThis && editUmandDraft && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const res = updateUmandRecord(selectedUmand.id, {
+                    eventTitle: editUmandDraft.eventTitle.trim() || selectedUmand.eventTitle,
+                    eventDate: editUmandDraft.eventDate || selectedUmand.eventDate,
+                    location: editUmandDraft.location.trim() || selectedUmand.location,
+                    participantCount: Math.max(
+                      1,
+                      Number.parseInt(editUmandDraft.participantCount, 10) ||
+                        selectedUmand.participantCount
+                    ),
+                  });
+                  if (res.ok) {
+                    setEditingUmandId(null);
+                    setEditUmandDraft(null);
+                  }
+                }}
+                className="rounded-2xl border border-[#0065A4]/25 bg-white p-4 space-y-3 text-xs"
+              >
+                <p className="font-bold text-[#004E82]">Edit Informasi Kegiatan UMAN</p>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700">
+                    Judul UMAN
+                  </label>
+                  <input
+                    type="text"
+                    value={editUmandDraft.eventTitle}
+                    onChange={(e) =>
+                      setEditUmandDraft({ ...editUmandDraft, eventTitle: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-1.5 font-semibold"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700">
+                      Tanggal
+                    </label>
+                    <input
+                      type="date"
+                      value={editUmandDraft.eventDate}
+                      onChange={(e) =>
+                        setEditUmandDraft({ ...editUmandDraft, eventDate: e.target.value })
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700">Lokasi</label>
+                    <input
+                      type="text"
+                      value={editUmandDraft.location}
+                      onChange={(e) =>
+                        setEditUmandDraft({ ...editUmandDraft, location: e.target.value })
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-2.5 py-1.5"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700">
+                      Peserta
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={editUmandDraft.participantCount}
+                      onChange={(e) =>
+                        setEditUmandDraft({ ...editUmandDraft, participantCount: e.target.value })
+                      }
+                      className="mt-1 w-full rounded-xl border border-slate-200 px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingUmandId(null);
+                      setEditUmandDraft(null);
+                    }}
+                    className="rounded-full border border-slate-200 px-3.5 py-1.5 font-semibold text-slate-700"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-full bg-[#0065A4] px-4 py-1.5 font-semibold text-white hover:bg-[#004E82]"
+                  >
+                    Simpan Perubahan
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </motion.div>
+      </motion.div>,
+      window.document.body
+    );
+  };
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 max-w-full">
       <PageHeroBanner
         eyebrow="Project Mutu, Akreditasi STARKES &amp; Portal UMAN"
         title="Project"
-        subtitle="Pemantauan kelengkapan dokumen wajib akreditasi, pelaporan kegiatan di Portal UMAN (Undangan, Materi, Absensi, Notulen), serta jadwal pelatihan dari Departemen QR."
+        subtitle="Pemantauan kelengkapan dokumen wajib akreditasi, pelaporan kegiatan di Portal UMAN (Undangan, Materi, Absensi, Notulen PDF), serta jadwal pelatihan dari Departemen QR."
         pills={[
           { label: 'Kesiapan STARKES', value: `${accreditationStats.readinessPct}%` },
           { label: 'Portal UMAN', value: `${umands.length} kegiatan` },
@@ -283,7 +1414,7 @@ export const ProjectView: React.FC = () => {
       <div
         role="tablist"
         aria-label="Sub-menu Project"
-        className="no-scrollbar ios-segmented flex items-center gap-1 overflow-x-auto p-1.5"
+        className="no-scrollbar ios-segmented flex items-center gap-1 overflow-x-auto p-1.5 max-w-full"
       >
         {tabs.map((tab) => {
           const Icon = tab.icon;
@@ -315,7 +1446,7 @@ export const ProjectView: React.FC = () => {
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.24 }}
-          className="space-y-5"
+          className="space-y-5 min-w-0 max-w-full"
         >
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="glass-panel p-4">
@@ -344,8 +1475,8 @@ export const ProjectView: React.FC = () => {
             </div>
           </div>
 
-          <div className="glass-panel overflow-hidden">
-            <div className="overflow-x-auto">
+          <div className="glass-panel overflow-hidden max-w-full">
+            <div className="overflow-x-auto w-full">
               <table className="w-full min-w-[680px] text-left border-collapse">
                 <thead className="bg-white/60 border-b border-slate-200/70 text-xs text-slate-500">
                   <tr>
@@ -425,23 +1556,24 @@ export const ProjectView: React.FC = () => {
         </motion.div>
       )}
 
-      {/* TAB 2: PORTAL UMAN */}
+      {/* TAB 2: PORTAL UMAN (Revisi 5: Compact Row Table + Search + Detail Modal) */}
       {projectSubTab === 'umand' && (
         <motion.div
           key="proj-umand"
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.24 }}
-          className="space-y-5"
+          className="space-y-4 min-w-0 max-w-full"
         >
           <div className="glass-panel p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
+            <div className="min-w-0">
               <h2 className="text-base font-bold text-slate-900">
                 Portal UMAN — Daftar Kegiatan &amp; Sosialisasi ({umands.length})
               </h2>
               <p className="text-xs text-slate-500">
-                Lengkapi 4 elemen wajib UMAN (Undangan, Materi, Absensi, dan Notulen). Dokumentasi
-                Foto bersifat opsional.
+                Satu database terpadu untuk Portal UMAN, Training QR, dan Rilis Dokumen. Klik{' '}
+                <strong>Lihat Detail</strong> pada tiap baris untuk melihat berkas dan Formulir
+                Notulen (PDF).
               </p>
             </div>
             <button
@@ -455,262 +1587,231 @@ export const ProjectView: React.FC = () => {
           </div>
 
           {showUmandForm && (
-            <UmandFormPanel onSaved={() => setShowUmandForm(false)} />
+            <UmandFormPanel sourceModule="portal_uman" onSaved={() => setShowUmandForm(false)} />
           )}
 
-          {/* Portal UMAN Records List */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {umands.map((rec) => {
-              const linkedDoc = rec.relatedDocId
-                ? visibleDocuments.find((d) => d.id === rec.relatedDocId)
-                : undefined;
-              const hasPhoto = Boolean(rec.dokumentasiFile && rec.dokumentasiFile.trim());
-              const canEditRec =
-                !rec.cancelledAt && (isAdmin || (isKanit && currentUser?.unit === rec.unit));
-              const isEditingThis = editingUmandId === rec.id && editUmandDraft !== null;
-              const docNumberBadge = rec.relatedDocNumber || linkedDoc?.docNumber;
-              const docCategoryBadge = rec.relatedDocCategory || linkedDoc?.category;
-              const docVersionBadge = rec.relatedDocVersion || linkedDoc?.version;
-
-              return (
-                <article
-                  key={rec.id}
-                  className={`glass-panel p-5 space-y-3 hover:-translate-y-0.5 transition-all ${
-                    rec.cancelledAt ? 'opacity-70 border-rose-200' : ''
-                  }`}
+          {/* Top Search Bar (Revisi 5) */}
+          <div className="glass-panel p-3.5 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-[#0065A4] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={umanSearchQuery}
+                onChange={(e) => setUmanSearchQuery(e.target.value)}
+                placeholder="Cari UMAN berdasarkan judul, unit, nomor dokumen, atau PIC..."
+                aria-label="Cari UMAN berdasarkan judul, unit, nomor dokumen, atau PIC"
+                className="w-full rounded-full border border-slate-200 bg-white/90 pl-10 pr-4 py-2 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0065A4] focus:outline-none focus:ring-2 focus:ring-[#0065A4]/15"
+              />
+            </div>
+            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+              <span className="text-xs text-slate-500 font-mono tabular-nums">
+                {filteredUmands.length} / {umands.length} data
+              </span>
+              {umanSearchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setUmanSearchQuery('')}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        <span className="font-semibold text-[#0065A4]">Unit {rec.unit}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{rec.eventDate}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{rec.participantCount} peserta</span>
-                        {rec.inputMode && (
-                          <span className="rounded-full bg-[#0065A4]/10 border border-[#0065A4]/20 px-2 py-0.5 text-[10px] font-semibold text-[#004E82]">
-                            {rec.inputMode === 'upload' ? 'Upload UMAN' : 'Input UMAN'}
-                          </span>
-                        )}
-                      </div>
-                      <h3 className="mt-1 text-base font-bold text-slate-900 leading-snug">
-                        {rec.eventTitle}
-                      </h3>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {rec.location} · PIC: {rec.submittedBy}
-                      </p>
-                    </div>
-                    <div className="flex flex-col items-end gap-1 shrink-0">
-                      {rec.cancelledAt ? (
-                        <span className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-bold text-rose-700">
-                          Dibatalkan
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          {hasPhoto ? 'UMAN + Foto' : '4/4 Wajib UMAN'}
-                        </span>
-                      )}
-                      {canEditRec && !isEditingThis && (
-                        <button
-                          type="button"
-                          onClick={() => startEditUmand(rec)}
-                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
-                        >
-                          <Pencil className="w-3 h-3" />
-                          <span>Ubah</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset</span>
+                </button>
+              )}
+            </div>
+          </div>
 
-                  {docNumberBadge && (
-                    <div className="rounded-xl border border-[#0065A4]/15 bg-[#0065A4]/[0.04] px-3 py-2 text-[11px] text-slate-700 space-y-0.5">
-                      <p>
-                        Dokumen terhubung:{' '}
-                        <span className="font-mono font-bold text-[#004E82]">{docNumberBadge}</span>
-                        {docCategoryBadge && <span> · {docCategoryBadge}</span>}
-                        {docVersionBadge && <span className="font-mono"> · {docVersionBadge}</span>}
-                      </p>
-                      {(rec.relatedDocTitle || linkedDoc?.title) && (
-                        <p className="text-slate-600 truncate">
-                          {rec.relatedDocTitle || linkedDoc?.title}
-                        </p>
-                      )}
-                      {rec.ccStatusSnapshot && (
-                        <p className="text-[10px] text-emerald-700 font-semibold">
-                          Status CC saat pencatatan: {rec.ccStatusSnapshot}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {rec.cancelledAt && rec.cancelReason && (
-                    <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] text-rose-800">
-                      <strong>Alasan Pembatalan ({rec.cancelledAt}):</strong> {rec.cancelReason}
-                    </p>
-                  )}
-
-                  {isEditingThis && editUmandDraft ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const res = updateUmandRecord(rec.id, {
-                          eventTitle: editUmandDraft.eventTitle.trim() || rec.eventTitle,
-                          eventDate: editUmandDraft.eventDate || rec.eventDate,
-                          location: editUmandDraft.location.trim() || rec.location,
-                          participantCount: Math.max(
-                            1,
-                            Number.parseInt(editUmandDraft.participantCount, 10) || rec.participantCount
-                          ),
-                          notulenSummary: editUmandDraft.notulenSummary.trim() || rec.notulenSummary,
-                          dokumentasiFile: editUmandDraft.dokumentasiFile.trim(),
-                        });
-                        if (res.ok) {
-                          setEditingUmandId(null);
-                          setEditUmandDraft(null);
-                        }
-                      }}
-                      className="rounded-xl border border-[#0065A4]/25 bg-white/95 p-3 space-y-2.5 text-xs"
-                    >
-                      <input
-                        type="text"
-                        value={editUmandDraft.eventTitle}
-                        onChange={(e) =>
-                          setEditUmandDraft({ ...editUmandDraft, eventTitle: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-semibold"
-                      />
-                      <div className="grid grid-cols-2 gap-2">
-                        <input
-                          type="date"
-                          value={editUmandDraft.eventDate}
-                          onChange={(e) =>
-                            setEditUmandDraft({ ...editUmandDraft, eventDate: e.target.value })
-                          }
-                          className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
-                        />
-                        <input
-                          type="number"
-                          min={1}
-                          value={editUmandDraft.participantCount}
-                          onChange={(e) =>
-                            setEditUmandDraft({ ...editUmandDraft, participantCount: e.target.value })
-                          }
-                          className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
-                        />
-                      </div>
-                      <input
-                        type="text"
-                        value={editUmandDraft.dokumentasiFile}
-                        onChange={(e) =>
-                          setEditUmandDraft({ ...editUmandDraft, dokumentasiFile: e.target.value })
-                        }
-                        placeholder="Dokumentasi Foto (Opsional)"
-                        className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
-                      />
-                      <textarea
-                        rows={2}
-                        value={editUmandDraft.notulenSummary}
-                        onChange={(e) =>
-                          setEditUmandDraft({ ...editUmandDraft, notulenSummary: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
-                      />
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingUmandId(null);
-                            setEditUmandDraft(null);
-                          }}
-                          className="rounded-full border border-slate-200 px-3 py-1 font-semibold text-slate-700"
-                        >
-                          Batal
-                        </button>
-                        <button
-                          type="submit"
-                          className="rounded-full bg-[#0065A4] px-3.5 py-1 font-semibold text-white hover:bg-[#004E82]"
-                        >
-                          Simpan Perubahan
-                        </button>
-                      </div>
-                    </form>
+          {/* Portal UMAN Compact Single-Row Table */}
+          <div className="glass-panel overflow-hidden max-w-full">
+            <div className="overflow-x-auto w-full">
+              <table className="w-full min-w-[760px] text-left border-collapse">
+                <thead className="bg-white/65 border-b border-slate-200/75 text-[11px] uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th className="py-3 px-3.5 font-bold w-12">No.</th>
+                    <th className="py-3 px-3.5 font-bold min-w-[230px]">Judul UMAN</th>
+                    <th className="py-3 px-3 font-bold whitespace-nowrap">Unit</th>
+                    <th className="py-3 px-3 font-bold whitespace-nowrap">Tanggal</th>
+                    <th className="py-3 px-3 font-bold whitespace-nowrap">PIC</th>
+                    <th className="py-3 px-3 font-bold min-w-[160px]">Dokumen Terkait</th>
+                    <th className="py-3 px-3 font-bold whitespace-nowrap">Status</th>
+                    <th className="py-3 px-3.5 font-bold text-right whitespace-nowrap">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {filteredUmands.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-10 text-center text-sm font-medium text-slate-500">
+                        Data UMAN tidak ditemukan.
+                      </td>
+                    </tr>
                   ) : (
-                    <p className="text-xs text-slate-700 leading-relaxed">{rec.notulenSummary}</p>
-                  )}
+                    filteredUmands.map((rec, index) => {
+                      const linkedDoc = rec.relatedDocId
+                        ? visibleDocuments.find((d) => d.id === rec.relatedDocId)
+                        : undefined;
+                      const docNumberBadge = rec.relatedDocNumber || linkedDoc?.docNumber;
+                      const sourceBadge = getSourceBadge(rec);
+                      const hasUploadedEvidence = Boolean(
+                        rec.paketPdfVaultKey ||
+                          rec.notulenPdfFileName ||
+                          (rec.evidenceFiles &&
+                            Object.values(rec.evidenceFiles).some((arr) => (arr?.length ?? 0) > 0))
+                      );
 
-                  <dl className="grid grid-cols-2 gap-2 pt-3 border-t border-slate-100 text-[11px] text-slate-600">
-                    <div className="truncate">
-                      <dt className="text-slate-400">Undangan</dt>
-                      <dd className="font-mono text-slate-800 truncate">{rec.undanganFile}</dd>
-                    </div>
-                    <div className="truncate">
-                      <dt className="text-slate-400">Materi</dt>
-                      <dd className="font-mono text-slate-800 truncate">{rec.materiFile}</dd>
-                    </div>
-                    <div className="truncate">
-                      <dt className="text-slate-400">Absensi</dt>
-                      <dd className="font-mono text-slate-800 truncate">{rec.absensiFile}</dd>
-                    </div>
-                    <div className="truncate">
-                      <dt className="text-slate-400">Dokumentasi Foto (Opsional)</dt>
-                      <dd className="font-mono text-slate-800 truncate">
-                        {hasPhoto ? rec.dokumentasiFile : 'Tidak dilampirkan'}
-                      </dd>
-                    </div>
-                  </dl>
-                </article>
-              );
-            })}
+                      return (
+                        <tr
+                          key={rec.id}
+                          className={`hover:bg-[#0065A4]/[0.03] transition-colors ${
+                            rec.cancelledAt ? 'opacity-65' : ''
+                          }`}
+                        >
+                          <td className="py-3 px-3.5 font-mono text-slate-500 tabular-nums align-middle">
+                            {index + 1}
+                          </td>
+                          <td className="py-3 px-3.5 align-middle">
+                            <p className="font-bold text-slate-900 leading-snug line-clamp-2">
+                              {rec.eventTitle}
+                            </p>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${sourceBadge.className}`}
+                              >
+                                {sourceBadge.label}
+                              </span>
+                              <span className="text-[10px] text-slate-500">
+                                {rec.participantCount} peserta
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-semibold text-[#004E82] whitespace-nowrap align-middle">
+                            {rec.unit}
+                          </td>
+                          <td className="py-3 px-3 font-mono text-slate-700 whitespace-nowrap tabular-nums align-middle">
+                            {formatWibDateOnly(rec.eventDate)}
+                          </td>
+                          <td className="py-3 px-3 text-slate-700 max-w-[160px] truncate align-middle">
+                            {rec.submittedBy}
+                          </td>
+                          <td className="py-3 px-3 align-middle">
+                            {docNumberBadge ? (
+                              <span className="font-mono text-[11px] font-semibold text-[#0065A4] block truncate max-w-[180px]">
+                                {docNumberBadge}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">-</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap align-middle">
+                            {rec.cancelledAt ? (
+                              <span className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-bold text-rose-700">
+                                Dibatalkan
+                              </span>
+                            ) : hasUploadedEvidence ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                                <CheckCircle2 className="w-3 h-3" />
+                                <span>
+                                  {rec.inputMode === 'upload' ? 'Paket PDF' : 'Lengkap (PDF)'}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-[#004E82]">
+                                Tercatat
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3.5 text-right whitespace-nowrap align-middle">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedUmandId(rec.id);
+                                setEditingUmandId(null);
+                                setEditUmandDraft(null);
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Lihat Detail</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </motion.div>
       )}
 
-      {/* TAB 3: TRAINING DARI QR */}
+      {/* TAB 3: TRAINING DARI QR (Revisi 8: Integrated Input UMAN -> Same Unified Database) */}
       {projectSubTab === 'training' && (
         <motion.div
           key="proj-training"
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.24 }}
-          className="space-y-5"
+          className="space-y-5 min-w-0 max-w-full"
         >
           <div className="glass-panel p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
+            <div className="min-w-0">
               <h2 className="text-base font-bold text-slate-900">
                 Jadwal &amp; Materi Training Departemen QR ({trainings.length})
               </h2>
               <p className="text-xs text-slate-500">
                 Pelatihan pengendalian dokumen, manajemen risiko klinis, RCA/FMEA, dan kesiapan
-                akreditasi.
+                akreditasi. Input UMAN dari Training QR otomatis tersimpan di Portal UMAN.
               </p>
             </div>
-            {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => {
-                  if (showTrainingForm) {
-                    resetTrainingForm();
-                    setShowTrainingForm(false);
-                  } else {
-                    resetTrainingForm();
-                    setShowTrainingForm(true);
-                  }
+                  setSelectedTrainingForUmand(null);
+                  setShowTrainingUmandForm((v) => !v);
+                  setShowTrainingForm(false);
                 }}
-                className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:opacity-95 shadow-[0_6px_18px_rgba(0,101,164,0.28)] transition-all whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-white px-4 py-2 text-xs sm:text-sm font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-all whitespace-nowrap"
               >
-                <Plus className="w-4 h-4" />
-                <span>{showTrainingForm ? 'Tutup Form' : 'Tambah Jadwal Training'}</span>
+                <ClipboardCheck className="w-4 h-4" />
+                <span>{showTrainingUmandForm ? 'Tutup Form UMAN' : 'Input UMAN'}</span>
               </button>
-            )}
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowTrainingUmandForm(false);
+                    if (showTrainingForm) {
+                      resetTrainingForm();
+                      setShowTrainingForm(false);
+                    } else {
+                      resetTrainingForm();
+                      setShowTrainingForm(true);
+                    }
+                  }}
+                  className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:opacity-95 shadow-[0_6px_18px_rgba(0,101,164,0.28)] transition-all whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{showTrainingForm ? 'Tutup Form' : 'Tambah Jadwal Training'}</span>
+                </button>
+              )}
+            </div>
           </div>
 
+          {/* Shared Unified Input UMAN Form directly inside Training QR */}
+          {showTrainingUmandForm && (
+            <UmandFormPanel
+              initialTraining={selectedTrainingForUmand}
+              sourceModule="training_qr"
+              onSaved={() => {
+                setShowTrainingUmandForm(false);
+                setSelectedTrainingForUmand(null);
+              }}
+            />
+          )}
+
           {isAdmin && showTrainingForm && (
-            <form
-              onSubmit={handleTrainingSubmit}
-              className="glass-panel p-5 space-y-4"
-            >
+            <form onSubmit={handleTrainingSubmit} className="glass-panel p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
                 <h3 className="text-sm font-bold text-slate-900">
                   {editingTrainingId
@@ -892,118 +1993,184 @@ export const ProjectView: React.FC = () => {
             </form>
           )}
 
+          {/* Revisi 9: Search Bar on Training QR */}
+          <div className="glass-panel p-3.5 sm:p-4 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 text-[#0065A4] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={trainingSearchQuery}
+                onChange={(e) => setTrainingSearchQuery(e.target.value)}
+                placeholder="Cari Training QR berdasarkan judul, unit, narasumber/PIC, tanggal, status, atau catatan..."
+                aria-label="Cari Training QR berdasarkan judul, unit, narasumber, tanggal, atau status"
+                className="w-full rounded-full border border-slate-200 bg-white/90 pl-10 pr-4 py-2 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0065A4] focus:outline-none focus:ring-2 focus:ring-[#0065A4]/15"
+              />
+            </div>
+            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+              <span className="text-xs text-slate-500 font-mono tabular-nums">
+                {filteredTrainings.length} / {trainings.length} data
+              </span>
+              {trainingSearchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setTrainingSearchQuery('')}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset</span>
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="space-y-3">
-            {trainings.length === 0 ? (
-              <div className="glass-panel p-8 text-center text-sm text-slate-500">
-                Belum ada jadwal pelatihan Departemen QR yang tercatat.
+            {filteredTrainings.length === 0 ? (
+              <div className="glass-panel p-8 text-center text-sm font-medium text-slate-500">
+                Data Training QR tidak ditemukan.
               </div>
             ) : (
-              trainings.map((trn) => (
-                <article
-                  key={trn.id}
-                  className="glass-panel p-5 flex flex-col lg:flex-row lg:items-start justify-between gap-4 hover:-translate-y-0.5 transition-all"
-                >
-                  <div className="space-y-1.5 flex-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                      <span
-                        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                          trn.status === 'Selesai'
-                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                            : 'border-sky-200 bg-sky-50 text-sky-700'
-                        }`}
-                      >
-                        {trn.status}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                        <Calendar className="w-3.5 h-3.5" />
-                        {trn.date}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="inline-flex items-center gap-1">
-                        <Users className="w-3.5 h-3.5" />
-                        {trn.participants} peserta
-                      </span>
-                    </div>
-                    <h3 className="text-base font-bold text-slate-900">{trn.title}</h3>
-                    <p className="text-xs text-slate-600">
-                      Narasumber: <strong className="text-slate-800">{trn.trainer}</strong> · Unit:{' '}
-                      {trn.targetUnits.join(', ')}
-                    </p>
-                    <p className="text-xs text-slate-700 leading-relaxed pt-1">{trn.notes}</p>
-                  </div>
+              filteredTrainings.map((trn) => {
+                const linkedUmands = umands.filter(
+                  (u) => !u.cancelledAt && u.linkedTrainingId === trn.id
+                );
+                const linkedUmandCount = linkedUmands.length;
 
-                  <div className="shrink-0 flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadTrainingMaterial(trn)}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/25 bg-white/85 px-3.5 py-2 text-xs font-semibold text-[#004E82] hover:bg-gradient-to-r hover:from-[#0065A4] hover:to-[#00A63E] hover:text-white hover:border-transparent transition-all whitespace-nowrap"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <FileText className="w-3.5 h-3.5" />
-                      <span className="max-w-[200px] truncate">{trn.materialFile}</span>
-                    </button>
-
-                    {isAdmin && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => toggleTrainingStatus(trn.id)}
-                          title="Ubah status Terjadwal / Selesai"
-                          className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-600 hover:text-white transition-colors whitespace-nowrap"
+                return (
+                  <article
+                    key={trn.id}
+                    className="glass-panel p-5 flex flex-col lg:flex-row lg:items-start justify-between gap-4 hover:-translate-y-0.5 transition-all"
+                  >
+                    <div className="space-y-1.5 flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                            trn.status === 'Selesai'
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                              : 'border-sky-200 bg-sky-50 text-sky-700'
+                          }`}
                         >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>{trn.status === 'Selesai' ? 'Buka Kembali' : 'Tandai Selesai'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => startEditTraining(trn)}
-                          className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] transition-colors"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        {confirmDeleteTrnId === trn.id ? (
-                          <div className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                deleteTraining(trn.id);
-                                setConfirmDeleteTrnId(null);
-                              }}
-                              className="text-xs font-bold text-rose-700 hover:underline"
-                            >
-                              Ya, Hapus
-                            </button>
-                            <span className="text-slate-300">|</span>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteTrnId(null)}
-                              className="text-xs font-semibold text-slate-600 hover:text-slate-900"
-                            >
-                              Batal
-                            </button>
-                          </div>
-                        ) : (
+                          {trn.status}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                          <Calendar className="w-3.5 h-3.5" />
+                          {formatWibDateOnly(trn.date)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1">
+                          <Users className="w-3.5 h-3.5" />
+                          {trn.participants} peserta
+                        </span>
+                        {linkedUmandCount > 0 && (
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteTrnId(trn.id)}
-                            aria-label={`Hapus training ${trn.title}`}
-                            className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 transition-colors"
+                            onClick={() => {
+                              setSelectedUmandId(linkedUmands[0].id);
+                              setEditingUmandId(null);
+                              setEditUmandDraft(null);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700 hover:bg-emerald-600 hover:text-white transition-colors"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Hapus</span>
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>{linkedUmandCount} UMAN Tercatat — Lihat Bukti</span>
                           </button>
                         )}
-                      </>
-                    )}
-                  </div>
-                </article>
-              ))
+                      </div>
+                      <h3 className="text-base font-bold text-slate-900">{trn.title}</h3>
+                      <p className="text-xs text-slate-600">
+                        Narasumber: <strong className="text-slate-800">{trn.trainer}</strong> · Unit:{' '}
+                        {trn.targetUnits.join(', ')}
+                      </p>
+                      <p className="text-xs text-slate-700 leading-relaxed pt-1">{trn.notes}</p>
+                    </div>
+
+                    <div className="shrink-0 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTrainingForUmand(trn);
+                          setShowTrainingUmandForm(true);
+                          setShowTrainingForm(false);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-600 hover:text-white transition-colors whitespace-nowrap"
+                      >
+                        <ClipboardCheck className="w-3.5 h-3.5" />
+                        <span>Input UMAN</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadTrainingMaterial(trn)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/25 bg-white/85 px-3.5 py-2 text-xs font-semibold text-[#004E82] hover:bg-gradient-to-r hover:from-[#0065A4] hover:to-[#00A63E] hover:text-white hover:border-transparent transition-all whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <FileText className="w-3.5 h-3.5" />
+                        <span className="max-w-[180px] truncate">{trn.materialFile}</span>
+                      </button>
+
+                      {isAdmin && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => toggleTrainingStatus(trn.id)}
+                            title="Ubah status Terjadwal / Selesai"
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-600 hover:text-white transition-colors whitespace-nowrap"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>{trn.status === 'Selesai' ? 'Buka Kembali' : 'Tandai Selesai'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEditTraining(trn)}
+                            className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:border-[#0065A4] hover:text-[#0065A4] transition-colors"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                          {confirmDeleteTrnId === trn.id ? (
+                            <div className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  deleteTraining(trn.id);
+                                  setConfirmDeleteTrnId(null);
+                                }}
+                                className="text-xs font-bold text-rose-700 hover:underline"
+                              >
+                                Ya, Hapus
+                              </button>
+                              <span className="text-slate-300">|</span>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTrnId(null)}
+                                className="text-xs font-semibold text-slate-600 hover:text-slate-900"
+                              >
+                                Batal
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteTrnId(trn.id)}
+                              aria-label={`Hapus training ${trn.title}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Hapus</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </article>
+                );
+              })
             )}
           </div>
         </motion.div>
       )}
+
+      {renderUmandDetailModal()}
     </div>
   );
 };

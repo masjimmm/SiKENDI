@@ -120,27 +120,27 @@ function buildOfficialRepeatingHeaderTable(spo: SpoDocumentData, logoBytes?: Uin
     logoCellChildren.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
-        spacing: { after: 20 },
+        spacing: { before: 20, after: 20 },
         children: [
           new ImageRun({
             data: logoBytes,
-            transformation: { width: 42, height: 42 },
+            transformation: { width: 112, height: 33 },
             type: 'png',
           }),
         ],
       })
     );
+  } else {
+    logoCellChildren.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        spacing: { line: 220, after: 0 },
+        children: [
+          makeTextRun('mayapada hospital', { bold: true, size: FONT_SIZE_10PT, color: '0065A4' }),
+        ],
+      })
+    );
   }
-  logoCellChildren.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { line: 220, after: 0 },
-      children: [
-        makeTextRun('mayapada', { bold: true, size: FONT_SIZE_10PT, color: '0065A4' }),
-        makeTextRun(' healthcare', { bold: true, size: FONT_SIZE_10PT, color: '00A63E' }),
-      ],
-    })
-  );
 
   const levelOptions: Array<{ value: SpoLevel; label: string }> = [
     { value: 'System', label: 'System' },
@@ -572,8 +572,8 @@ function buildOfficialBodyFrameTable(spo: SpoDocumentData): Table {
     { heading: 'KEBIJAKAN :', value: spo.policy },
     { heading: 'PROSEDUR :', value: spo.procedure },
     { heading: 'UNIT TERKAIT :', value: spo.relatedUnits },
-    { heading: 'REFERENSI :', value: spo.references },
-    { heading: 'DOKUMEN TERKAIT :', value: spo.relatedDocuments },
+    { heading: 'REFERENSI :', value: spo.references.trim() || 'Nil' },
+    { heading: 'DOKUMEN TERKAIT :', value: spo.relatedDocuments.trim() || 'Nil' },
   ];
 
   const bodyChildren: Array<Paragraph | Table> = [];
@@ -621,7 +621,7 @@ function buildOfficialBodyFrameTable(spo: SpoDocumentData): Table {
 export async function fetchMhknLogoBytes(): Promise<Uint8Array | undefined> {
   if (typeof window === 'undefined' || typeof fetch === 'undefined') return undefined;
   try {
-    const res = await fetch('/assets/aistudio/LOGO_684a4f40.png');
+    const res = await fetch('/assets/aistudio/LOGO_684a4f40_684a4f40.png');
     if (!res.ok) return undefined;
     const buffer = await res.arrayBuffer();
     return new Uint8Array(buffer);
@@ -784,17 +784,61 @@ export async function generateSpoPdfDataUri(
   const marginX = 14;
   const contentWidth = pageWidth - marginX * 2; // 182mm
 
-  // Official Repeating Header geometry (42mm tall, starting at y=10mm -> bottom at y=52mm)
+  // Official Repeating Header geometry (43mm tall, starting at y=10mm -> bottom at y=53mm)
   const headerTopY = 10;
-  const row1H = 17;
+  const row1H = 20;
   const row2H = 23;
-  const headerTotalH = row1H + row2H; // 40mm
-  const headerBottomY = headerTopY + headerTotalH; // 50mm
+  const headerTotalH = row1H + row2H; // 43mm
+  const headerBottomY = headerTopY + headerTotalH; // 53mm
 
   const col1W = contentWidth * 0.23; // ~41.86mm
   const col2W = contentWidth * 0.25; // ~45.5mm
   const col3W = contentWidth * 0.26; // ~47.32mm
   const col4W = contentWidth - col1W - col2W - col3W; // ~47.32mm
+
+  const fitLinesInBox = (
+    text: string,
+    maxW: number,
+    fontStyle: 'normal' | 'bold',
+    sizes: number[],
+    maxLines: number
+  ): { fontSize: number; lines: string[] } => {
+    for (const sz of sizes) {
+      pdf.setFont('times', fontStyle);
+      pdf.setFontSize(sz);
+      const wrapped: string[] = pdf.splitTextToSize(text, maxW);
+      if (wrapped.length <= maxLines) {
+        return { fontSize: sz, lines: wrapped };
+      }
+    }
+    const smallest = sizes[sizes.length - 1];
+    pdf.setFont('times', fontStyle);
+    pdf.setFontSize(smallest);
+    const wrapped: string[] = pdf.splitTextToSize(text, maxW);
+    return { fontSize: smallest, lines: wrapped.slice(0, maxLines) };
+  };
+
+  const safeBreakLongTokens = (input: string, maxW: number): string => {
+    const tokens = input.split(' ');
+    const out: string[] = [];
+    for (const tok of tokens) {
+      if (pdf.getTextWidth(tok) <= maxW) {
+        out.push(tok);
+        continue;
+      }
+      let chunk = '';
+      for (const ch of tok) {
+        if (pdf.getTextWidth(chunk + ch) > maxW - 1) {
+          if (chunk) out.push(chunk);
+          chunk = ch;
+        } else {
+          chunk += ch;
+        }
+      }
+      if (chunk) out.push(chunk);
+    }
+    return out.join(' ');
+  };
 
   const drawCheckbox = (x: number, y: number, checked: boolean, label: string) => {
     pdf.setDrawColor(0, 0, 0);
@@ -832,44 +876,67 @@ export async function generateSpoPdfDataUri(
     pdf.line(xCol3, row2Y, xCol3, headerBottomY); // Row 1 merges Col 2 & Col 3 for Judul
     pdf.line(xCol4, headerTopY, xCol4, headerBottomY);
 
-    // Cell (1,1): Logo + mayapada healthcare
+    // Cell (1,1): Official Mayapada Hospital full lockup logo (1122x329 -> 3.41:1 natural aspect ratio)
     if (resolvedLogo) {
       try {
-        pdf.addImage(resolvedLogo, 'PNG', marginX + 3, headerTopY + 3.2, 10.5, 10.5);
+        const logoDrawW = 36;
+        const logoDrawH = 10.56;
+        const logoX = marginX + (col1W - logoDrawW) / 2;
+        const logoY = headerTopY + (row1H - logoDrawH) / 2;
+        pdf.addImage(resolvedLogo, 'PNG', logoX, logoY, logoDrawW, logoDrawH);
       } catch {
-        // Fallback text-only
+        pdf.setFont('times', 'bold');
+        pdf.setFontSize(9.5);
+        pdf.setTextColor(0, 101, 164);
+        pdf.text('mayapada hospital', marginX + col1W / 2, headerTopY + 11, { align: 'center' });
       }
+    } else {
+      pdf.setFont('times', 'bold');
+      pdf.setFontSize(9.5);
+      pdf.setTextColor(0, 101, 164);
+      pdf.text('mayapada hospital', marginX + col1W / 2, headerTopY + 11, { align: 'center' });
     }
-    pdf.setFont('times', 'bold');
-    pdf.setFontSize(9.5);
-    pdf.setTextColor(0, 101, 164);
-    pdf.text('mayapada', marginX + 15, headerTopY + 8.3);
-    pdf.setTextColor(0, 166, 62);
-    pdf.text('healthcare', marginX + 15, headerTopY + 12.1);
 
-    // Cell (1,2+3): Judul: + Title centered
+    // Cell (1,2+3): Judul: + Title centered with dynamic auto-scaling so long titles never clip
     pdf.setTextColor(0, 0, 0);
     pdf.setFont('times', 'bold');
-    pdf.setFontSize(9.5);
-    pdf.text('Judul:', xCol2 + 2.5, headerTopY + 4.8);
-    pdf.setFont('times', 'normal');
-    pdf.setFontSize(10);
-    const titleLines = pdf.splitTextToSize(
+    pdf.setFontSize(9);
+    pdf.text('Judul:', xCol2 + 2.5, headerTopY + 4.3);
+    const titleFitted = fitLinesInBox(
       (spo.title || 'JUDUL STANDAR PROSEDUR OPERASIONAL').toUpperCase(),
-      col2W + col3W - 8
+      col2W + col3W - 6,
+      'normal',
+      [9.8, 8.8, 7.8, 7.0],
+      4
     );
-    pdf.text(titleLines.slice(0, 2), xCol2 + (col2W + col3W) / 2, headerTopY + 9.2, {
-      align: 'center',
+    pdf.setFont('times', 'normal');
+    pdf.setFontSize(titleFitted.fontSize);
+    const titleStep = titleFitted.fontSize * 0.42;
+    const titleBlockH = titleFitted.lines.length * titleStep;
+    const titleStartY = headerTopY + 5.8 + Math.max(0, (row1H - 6.5 - titleBlockH) / 2) + titleStep * 0.72;
+    titleFitted.lines.forEach((line, idx) => {
+      pdf.text(line, xCol2 + (col2W + col3W) / 2, titleStartY + idx * titleStep, {
+        align: 'center',
+      });
     });
 
-    // Cell (1,4): No: + Document Number
+    // Cell (1,4): No: + Document Number with dynamic auto-scaling
     pdf.setFont('times', 'bold');
-    pdf.setFontSize(9.5);
-    pdf.text('No:', xCol4 + 2.5, headerTopY + 4.8);
+    pdf.setFontSize(9);
+    pdf.text('No:', xCol4 + 2.5, headerTopY + 4.3);
+    const noFitted = fitLinesInBox(
+      spo.docNumber || 'Menunggu Penomoran QR',
+      col4W - 4.5,
+      'normal',
+      [9.2, 8.2, 7.4],
+      3
+    );
     pdf.setFont('times', 'normal');
-    pdf.setFontSize(9.5);
-    const noLines = pdf.splitTextToSize(spo.docNumber || 'Menunggu Penomoran QR', col4W - 5);
-    pdf.text(noLines.slice(0, 2), xCol4 + 2.5, headerTopY + 9.4);
+    pdf.setFontSize(noFitted.fontSize);
+    const noStep = noFitted.fontSize * 0.43;
+    noFitted.lines.forEach((line, idx) => {
+      pdf.text(line, xCol4 + 2.5, headerTopY + 9.0 + idx * noStep);
+    });
 
     // Cell (2,1): STANDAR PROSEDUR OPERASIONAL
     pdf.setFont('times', 'bold');
@@ -915,10 +982,10 @@ export async function generateSpoPdfDataUri(
 
   // --- PAGE 1 SIGNATURE & DATES TABLE (Directly connected under header) ---
   const sigTopY = headerBottomY;
-  const sigRow1H = 11;
-  const sigRow2H = 23;
+  const sigRow1H = 13.5;
+  const sigRow2H = 24;
   const sigRow3H = 11;
-  const sigTotalH = sigRow1H + sigRow2H + sigRow3H; // 45mm
+  const sigTotalH = sigRow1H + sigRow2H + sigRow3H; // 48.5mm
 
   const xCol2 = marginX + col1W;
   const xCol3 = xCol2 + col2W;
@@ -942,32 +1009,33 @@ export async function generateSpoPdfDataUri(
   pdf.line(xCol3, sigTopY, xCol3, sigTopY + sigTotalH);
   pdf.line(xCol4, sigTopY, xCol4, sigTopY + sigRow1H + sigRow2H);
 
-  // Row 1 labels
+  // Row 1 labels with auto-fitted wrapping so long titles never overflow cells
   pdf.setFont('times', 'bold');
   pdf.setFontSize(9.5);
-  pdf.text('JABATAN', marginX + col1W / 2, sigTopY + 6.5, { align: 'center' });
+  pdf.text('JABATAN', marginX + col1W / 2, sigTopY + 7.5, { align: 'center' });
 
   const preparedRole = (spo.preparedBy.title?.trim() || `KANIT ${spo.unit}`).toUpperCase();
   const approvedRole = (spo.approvedBy.title?.trim() || 'KADEPT / KADIV').toUpperCase();
+  const directorRole = (spo.establishedBy.title?.trim() || 'DIREKTUR').toUpperCase();
 
-  pdf.text('DISIAPKAN OLEH:', xCol2 + col2W / 2, sigTopY + 4.8, { align: 'center' });
-  pdf.setFont('times', 'normal');
-  pdf.setFontSize(8.5);
-  pdf.text(preparedRole.slice(0, 28), xCol2 + col2W / 2, sigTopY + 9, { align: 'center' });
-
-  pdf.setFont('times', 'bold');
-  pdf.setFontSize(9.5);
-  pdf.text('DISETUJUI OLEH:', xCol3 + col3W / 2, sigTopY + 4.8, { align: 'center' });
-  pdf.setFont('times', 'normal');
-  pdf.setFontSize(8.5);
-  pdf.text(approvedRole.slice(0, 28), xCol3 + col3W / 2, sigTopY + 9, { align: 'center' });
-
-  pdf.setFont('times', 'bold');
-  pdf.setFontSize(9.5);
-  pdf.text('DITETAPKAN OLEH:', xCol4 + col4W / 2, sigTopY + 4.8, { align: 'center' });
-  pdf.setFont('times', 'normal');
-  pdf.setFontSize(8.5);
-  pdf.text('DIREKTUR', xCol4 + col4W / 2, sigTopY + 9, { align: 'center' });
+  const roleCells = [
+    { heading: 'DISIAPKAN OLEH:', role: preparedRole, cx: xCol2 + col2W / 2, maxW: col2W - 3.5 },
+    { heading: 'DISETUJUI OLEH:', role: approvedRole, cx: xCol3 + col3W / 2, maxW: col3W - 3.5 },
+    { heading: 'DITETAPKAN OLEH:', role: directorRole, cx: xCol4 + col4W / 2, maxW: col4W - 3.5 },
+  ];
+  roleCells.forEach((cell) => {
+    pdf.setFont('times', 'bold');
+    pdf.setFontSize(8.8);
+    pdf.text(cell.heading, cell.cx, sigTopY + 4.3, { align: 'center' });
+    const fitted = fitLinesInBox(cell.role, cell.maxW, 'normal', [8.0, 7.2, 6.5], 2);
+    pdf.setFont('times', 'normal');
+    pdf.setFontSize(fitted.fontSize);
+    const step = fitted.fontSize * 0.42;
+    const baseY = fitted.lines.length > 1 ? sigTopY + 8.0 : sigTopY + 9.4;
+    fitted.lines.forEach((ln, idx) => {
+      pdf.text(ln, cell.cx, baseY + idx * step, { align: 'center' });
+    });
+  });
 
   // Row 2: NAMA DAN TANDA TANGAN + 3 signer names at bottom of wet-ink box
   const sigNameRowY = sigTopY + sigRow1H;
@@ -976,21 +1044,24 @@ export async function generateSpoPdfDataUri(
   pdf.text('NAMA DAN', marginX + col1W / 2, sigNameRowY + 10.5, { align: 'center' });
   pdf.text('TANDA TANGAN', marginX + col1W / 2, sigNameRowY + 15, { align: 'center' });
 
-  pdf.setFont('times', 'normal');
-  pdf.setFontSize(9);
   const signers = [
-    { name: spo.preparedBy.name || '......................', cx: xCol2 + col2W / 2, maxW: col2W - 4 },
-    { name: spo.approvedBy.name || '......................', cx: xCol3 + col3W / 2, maxW: col3W - 4 },
+    { name: spo.preparedBy.name || '......................', cx: xCol2 + col2W / 2, maxW: col2W - 3.5 },
+    { name: spo.approvedBy.name || '......................', cx: xCol3 + col3W / 2, maxW: col3W - 3.5 },
     {
-      name: spo.establishedBy.name || 'dr. Sari Kusumawardani, Sp.PD, MARS',
+      name: spo.establishedBy.name || 'dr. Deasy Sugesty, MARS',
       cx: xCol4 + col4W / 2,
-      maxW: col4W - 4,
+      maxW: col4W - 3.5,
     },
   ];
   signers.forEach((s) => {
-    const lines = pdf.splitTextToSize(s.name, s.maxW).slice(0, 2);
-    const startY = lines.length > 1 ? sigNameRowY + 17.5 : sigNameRowY + 20.5;
-    pdf.text(lines, s.cx, startY, { align: 'center' });
+    const fitted = fitLinesInBox(s.name, s.maxW, 'normal', [8.8, 7.8, 7.0], 2);
+    pdf.setFont('times', 'normal');
+    pdf.setFontSize(fitted.fontSize);
+    const step = fitted.fontSize * 0.43;
+    const startY = fitted.lines.length > 1 ? sigNameRowY + 17.8 : sigNameRowY + 21.2;
+    fitted.lines.forEach((ln, idx) => {
+      pdf.text(ln, s.cx, startY + idx * step, { align: 'center' });
+    });
   });
 
   // Row 3: TANGGAL TERBIT | TANGGAL EFEKTIF
@@ -1007,45 +1078,60 @@ export async function generateSpoPdfDataUri(
   pdf.text(formatSlashDate(spo.effectiveDate), xCol3 + 2.5, dateRowY + 9.2);
 
   // --- BODY CONTENT WITH OUTER RECTANGULAR FRAME PER PAGE ---
-  const bodyBottomLimit = pageHeight - 15;
+  const bodyBottomLimit = pageHeight - 16;
   const pageFrameStartY: Record<number, number> = {
     1: sigTopY + sigTotalH + 4,
   };
 
-  let cursorY = pageFrameStartY[1] + 6;
-  const textLeftX = marginX + 4;
-  const textMaxW = contentWidth - 8;
-  const lineH = 5.2; // Times 11pt * 1.15 spacing
+  let cursorY = pageFrameStartY[1] + 6.5;
+  const textLeftX = marginX + 4.5;
+  const textMaxW = contentWidth - 9;
+  const lineH = 5.65; // Times New Roman 12pt * 1.15 spacing (≈ 4.23mm * 1.33 baseline)
 
   const ensureSpace = (neededMm: number) => {
     if (cursorY + neededMm > bodyBottomLimit - 4) {
       pdf.addPage();
       const currentPage = pdf.getNumberOfPages();
       pageFrameStartY[currentPage] = headerBottomY + 4;
-      cursorY = pageFrameStartY[currentPage] + 6;
+      cursorY = pageFrameStartY[currentPage] + 6.5;
     }
   };
 
   const renderSection = (heading: string, content: string) => {
-    ensureSpace(14);
+    ensureSpace(15);
     pdf.setFont('times', 'bold');
-    pdf.setFontSize(10.5);
+    pdf.setFontSize(12);
     pdf.setTextColor(0, 0, 0);
     pdf.text(heading, textLeftX, cursorY);
-    cursorY += 5.2;
+    cursorY += 5.8;
 
     pdf.setFont('times', 'normal');
-    pdf.setFontSize(10.5);
+    pdf.setFontSize(12);
     const rawLines = (content.trim() || '-').split(/\r?\n/);
     for (const rawLine of rawLines) {
-      const wrapped: string[] = pdf.splitTextToSize(rawLine.trim() || ' ', textMaxW);
-      for (const line of wrapped) {
-        ensureSpace(lineH + 1);
-        pdf.text(line, textLeftX, cursorY);
-        cursorY += lineH;
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        cursorY += 2.6;
+        continue;
       }
+      const safeParagraph = safeBreakLongTokens(trimmed, textMaxW);
+      const wrapped: string[] = pdf.splitTextToSize(safeParagraph, textMaxW);
+      wrapped.forEach((line, lineIdx) => {
+        ensureSpace(lineH + 1);
+        const isLastLineOfParagraph = lineIdx === wrapped.length - 1;
+        const hasMultipleWords = line.trim().includes(' ');
+        if (!isLastLineOfParagraph && hasMultipleWords) {
+          pdf.text(line, textLeftX, cursorY, {
+            align: 'justify',
+            maxWidth: textMaxW,
+          });
+        } else {
+          pdf.text(line, textLeftX, cursorY);
+        }
+        cursorY += lineH;
+      });
     }
-    cursorY += 3.5;
+    cursorY += 3.2;
   };
 
   renderSection('DEFINISI :', spo.definition);
@@ -1053,15 +1139,15 @@ export async function generateSpoPdfDataUri(
   renderSection('KEBIJAKAN :', spo.policy);
   renderSection('PROSEDUR :', spo.procedure);
   renderSection('UNIT TERKAIT :', spo.relatedUnits);
-  renderSection('REFERENSI :', spo.references);
-  renderSection('DOKUMEN TERKAIT :', spo.relatedDocuments);
+  renderSection('REFERENSI :', spo.references.trim() || 'Nil');
+  renderSection('DOKUMEN TERKAIT :', spo.relatedDocuments.trim() || 'Nil');
 
   // Revision History Table inside body frame
-  ensureSpace(26);
+  ensureSpace(30);
   pdf.setFont('times', 'normal');
-  pdf.setFontSize(10.5);
-  pdf.text('Riwayat Perubahan :', textLeftX + 2, cursorY);
-  cursorY += 3;
+  pdf.setFontSize(12);
+  pdf.text('Riwayat Perubahan :', textLeftX, cursorY);
+  cursorY += 3.5;
 
   const revRows =
     spo.revisionHistory.length > 0
@@ -1078,20 +1164,23 @@ export async function generateSpoPdfDataUri(
   autoTable(pdf, {
     startY: cursorY,
     margin: {
-      left: marginX + 6,
-      right: marginX + 6,
+      left: marginX + 5.5,
+      right: marginX + 5.5,
       top: headerBottomY + 8,
       bottom: 20,
     },
+    rowPageBreak: 'avoid',
+    showHead: 'everyPage',
     theme: 'grid',
     styles: {
       font: 'times',
-      fontSize: 10,
+      fontSize: 11,
       cellPadding: 2.8,
       lineColor: [0, 0, 0],
       lineWidth: 0.28,
       textColor: [0, 0, 0],
       fillColor: [255, 255, 255],
+      valign: 'middle',
     },
     headStyles: {
       fillColor: [255, 255, 255],
@@ -1101,9 +1190,9 @@ export async function generateSpoPdfDataUri(
     },
     columnStyles: {
       0: { cellWidth: 14, halign: 'center' },
-      1: { cellWidth: 50 },
+      1: { cellWidth: 50, halign: 'left' },
       2: { cellWidth: 26, halign: 'center' },
-      3: { cellWidth: contentWidth - 12 - 90 },
+      3: { cellWidth: contentWidth - 11 - 90, halign: 'left' },
     },
     head: [['No', 'Nomor Dokumen', 'Nomor Revisi', 'Isi Perubahan']],
     body: revRows.map((row, idx) => [

@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   Eye,
   FileDown,
+  FileText,
   Loader2,
   Lock,
   Plus,
@@ -11,6 +12,8 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { useAppStore } from '../../context/AppStore';
 import type {
@@ -20,16 +23,23 @@ import type {
   SpoLevel,
   SpoRevisionRow,
 } from '../../types/qr';
-import { canApproveForUnit, getNextDocumentNumber } from '../../utils/documentLogic';
+import {
+  PENDING_DOC_NUMBER_LABEL,
+  buildTitleSyncedFileName,
+  canApproveForUnit,
+  canManageDocNumber,
+  getNextDocumentNumber,
+} from '../../utils/documentLogic';
 import {
   blobToBase64DataUrl,
   formatSlashDate,
   generateSpoDocxBlob,
   generateSpoPdfDataUri,
-  sanitizeFileSlug,
   triggerBlobDownload,
   triggerFileDownloadFromDataUrl,
 } from '../../utils/spoGenerator';
+import { getServerSyncedNow } from '../../hooks/useServerWibClock';
+import { getWibDateKey } from '../../utils/wibTime';
 
 type SpoStep = 'identitas' | 'persetujuan' | 'isi' | 'riwayat' | 'pratinjau';
 
@@ -50,15 +60,17 @@ const SPO_LEVELS: Array<{ value: SpoLevel; label: string }> = [
 
 const SPO_CATEGORIES: SpoCategoryType[] = ['Clinical', 'Manajemen', 'Regulatory'];
 
-export const SpoBuilderForm: React.FC = () => {
+interface SpoBuilderFormProps {
+  selectedUnit?: HospitalUnit;
+}
+
+export const SpoBuilderForm: React.FC<SpoBuilderFormProps> = ({ selectedUnit }) => {
   const { currentUser, users, documents, createDocument, jumpToDocuments, addToast } = useAppStore();
 
-  const isAdminQr = currentUser?.role === 'admin_qr';
-  const unit: HospitalUnit = currentUser?.unit ?? 'IGD';
-  const today = new Date().toISOString().slice(0, 10);
-  const threeYearsLater = new Date(Date.now() + 1000 * 60 * 60 * 24 * 365 * 3)
-    .toISOString()
-    .slice(0, 10);
+  const isAdminQr = canManageDocNumber(currentUser);
+  const isApproverUser = currentUser?.role === 'approver';
+  const unit: HospitalUnit = selectedUnit ?? currentUser?.unit ?? 'IGD';
+  const today = getWibDateKey(getServerSyncedNow());
 
   const unitApprover = useMemo(
     () => users.find((u) => u.role === 'approver' && u.active && canApproveForUnit(u, unit)),
@@ -68,13 +80,18 @@ export const SpoBuilderForm: React.FC = () => {
   const [activeStep, setActiveStep] = useState<SpoStep>('identitas');
   const [numberingMode, setNumberingMode] = useState<'auto' | 'manual'>('auto');
   const [manualDocNumber, setManualDocNumber] = useState('');
-  const [expiryDate, setExpiryDate] = useState(threeYearsLater);
+  const [expiryDate, setExpiryDate] = useState('');
   const [tagsText, setTagsText] = useState('');
   const [busyAction, setBusyAction] = useState<'docx' | 'pdf' | 'draft' | 'submit' | null>(null);
   const [formError, setFormError] = useState('');
+  const [previewMode, setPreviewMode] = useState<'template' | 'pdf'>('template');
+  const [previewZoom, setPreviewZoom] = useState<number>(100);
+  const [livePdfBlobUrl, setLivePdfBlobUrl] = useState<string | null>(null);
+  const [livePdfLoading, setLivePdfLoading] = useState(false);
 
   // A. Identitas
   const [title, setTitle] = useState('');
+  const [picInputName, setPicInputName] = useState(currentUser?.name ?? '');
   const [issueDate, setIssueDate] = useState(today);
   const [effectiveDate, setEffectiveDate] = useState(today);
   const [revisionNumber, setRevisionNumber] = useState('00');
@@ -88,7 +105,7 @@ export const SpoBuilderForm: React.FC = () => {
   const [approverTitle, setApproverTitle] = useState(
     unitApprover?.title ?? 'Kepala Departemen / Kepala Divisi'
   );
-  const [directorName, setDirectorName] = useState('dr. Sari Kusumawardani, Sp.PD, MARS');
+  const [directorName, setDirectorName] = useState('dr. Deasy Sugesty, MARS');
   const [directorTitle, setDirectorTitle] = useState('Direktur Mayapada Hospital Kuningan');
 
   // C. Isi SPO
@@ -100,17 +117,25 @@ export const SpoBuilderForm: React.FC = () => {
   const [references, setReferences] = useState('');
   const [relatedDocuments, setRelatedDocuments] = useState('');
 
+  useEffect(() => {
+    if (unitApprover) {
+      setApproverName(unitApprover.name);
+      setApproverTitle(unitApprover.title);
+    }
+    setRelatedUnits(unit);
+  }, [unit, unitApprover]);
+
   const autoPreview = useMemo(() => {
     const year = effectiveDate ? new Date(effectiveDate).getFullYear() : new Date().getFullYear();
     return getNextDocumentNumber(documents, 'SPO', unit, year);
   }, [documents, unit, effectiveDate]);
 
-  // Revisi 2: Non-Admin QR cannot manually assign official SPO Number or Revision Number
+  // Revisi: Non-Admin QR cannot manually assign or auto-generate official SPO Number or Revision Number
   const displayDocNumber = isAdminQr
     ? numberingMode === 'manual' && manualDocNumber.trim()
       ? manualDocNumber.trim()
       : autoPreview.docNumber
-    : 'Menunggu Penomoran QR';
+    : PENDING_DOC_NUMBER_LABEL;
 
   const effectiveRevisionNumber = isAdminQr ? revisionNumber.trim() || '00' : '00';
 
@@ -142,8 +167,8 @@ export const SpoBuilderForm: React.FC = () => {
       policy,
       procedure,
       relatedUnits,
-      references,
-      relatedDocuments,
+      references: references.trim() || 'Nil',
+      relatedDocuments: relatedDocuments.trim() || 'Nil',
       revisionHistory: revisionHistory.map((row) => ({
         ...row,
         docNumber: row.docNumber.trim() || displayDocNumber,
@@ -176,6 +201,41 @@ export const SpoBuilderForm: React.FC = () => {
       isAdminQr,
     ]
   );
+
+  // Build real multi-page PDF preview blob URL when user switches to PDF preview mode in Step E
+  useEffect(() => {
+    if (activeStep !== 'pratinjau' || previewMode !== 'pdf') return;
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    setLivePdfLoading(true);
+    generateSpoPdfDataUri(spoData)
+      .then((dataUri) => {
+        if (cancelled) return;
+        const commaIdx = dataUri.indexOf(',');
+        const b64 = commaIdx >= 0 ? dataUri.slice(commaIdx + 1) : dataUri;
+        const binStr = atob(b64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) {
+          bytes[i] = binStr.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: 'application/pdf' });
+        createdUrl = URL.createObjectURL(blob);
+        setLivePdfBlobUrl(createdUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setLivePdfBlobUrl(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLivePdfLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [activeStep, previewMode, spoData]);
 
   const addRevisionRow = () => {
     if (!isAdminQr) return;
@@ -220,12 +280,12 @@ export const SpoBuilderForm: React.FC = () => {
     setBusyAction('docx');
     try {
       const blob = await generateSpoDocxBlob(spoData);
-      const slug = sanitizeFileSlug(isAdminQr ? displayDocNumber : `DRAFT_SPO_${unit}`, spoData.title);
-      triggerBlobDownload(blob, `${slug}.docx`);
+      const downloadName = buildTitleSyncedFileName(spoData.title, undefined, '.docx');
+      triggerBlobDownload(blob, downloadName);
       addToast({
         type: 'success',
         title: 'File Word (.docx) SPO Berhasil Diunduh',
-        description: `${slug}.docx sesuai format resmi Mayapada Hospital Kuningan (Times New Roman 12pt, spasi 1,15, A4).`,
+        description: `${downloadName} sesuai format resmi Mayapada Hospital Kuningan (Times New Roman 12pt, spasi 1,15, A4).`,
       });
     } catch {
       setFormError('Terjadi kendala saat membuat berkas Word (.docx). Silakan coba lagi.');
@@ -239,12 +299,12 @@ export const SpoBuilderForm: React.FC = () => {
     setBusyAction('pdf');
     try {
       const dataUri = await generateSpoPdfDataUri(spoData);
-      const slug = sanitizeFileSlug(isAdminQr ? displayDocNumber : `DRAFT_SPO_${unit}`, spoData.title);
-      triggerFileDownloadFromDataUrl(dataUri, `${slug}.pdf`);
+      const downloadName = buildTitleSyncedFileName(spoData.title, undefined, '.pdf');
+      triggerFileDownloadFromDataUrl(dataUri, downloadName);
       addToast({
         type: 'success',
         title: 'File PDF (.pdf) SPO Berhasil Diunduh',
-        description: `${slug}.pdf sesuai format resmi Mayapada Hospital Kuningan.`,
+        description: `${downloadName} sesuai format resmi Mayapada Hospital Kuningan.`,
       });
     } catch {
       setFormError('Terjadi kendala saat membuat berkas PDF (.pdf). Silakan coba lagi.');
@@ -263,23 +323,28 @@ export const SpoBuilderForm: React.FC = () => {
 
     setBusyAction(saveAsDraft ? 'draft' : 'submit');
     try {
-      // Assign temporary draft tracking code for non-Admin QR until Admin QR sets official SPO number
-      const draftTrackingCode = isAdminQr
+      const normalizedTitle = title.trim().toUpperCase().startsWith('SPO')
+        ? title.trim()
+        : `SPO ${title.trim()}`;
+
+      // Non-Admin QR never assigns/generates an official or draft document number
+      const adminManualDocNumber = isAdminQr
         ? numberingMode === 'manual' && manualDocNumber.trim()
           ? manualDocNumber.trim()
           : undefined
-        : `DRAFT/SPO/${unit.replace(/[^A-Z0-9]/gi, '').toUpperCase()}/${String(autoPreview.sequenceNumber).padStart(3, '0')}`;
+        : undefined;
 
       const finalSpoData: SpoDocumentData = {
         ...spoData,
-        docNumber: isAdminQr ? displayDocNumber : 'Menunggu Penomoran QR',
+        title: normalizedTitle,
+        docNumber: isAdminQr ? displayDocNumber : PENDING_DOC_NUMBER_LABEL,
         revisionNumber: isAdminQr ? effectiveRevisionNumber : '00',
         revisionHistory: isAdminQr
           ? spoData.revisionHistory
           : [
               {
                 id: 'rev-init',
-                docNumber: 'Menunggu Penomoran QR',
+                docNumber: PENDING_DOC_NUMBER_LABEL,
                 revisionNumber: '00',
                 changeSummary: 'Nil (Akan diisi & diverifikasi Admin QR pada tahap Review QR)',
               },
@@ -292,7 +357,8 @@ export const SpoBuilderForm: React.FC = () => {
       ]);
       const docxDataUrl = await blobToBase64DataUrl(docxBlob);
       const pdfBase64Raw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
-      const slug = sanitizeFileSlug(draftTrackingCode || displayDocNumber, finalSpoData.title);
+      const syncedWordName = buildTitleSyncedFileName(normalizedTitle, undefined, '.docx');
+      const syncedPdfName = buildTitleSyncedFileName(normalizedTitle, undefined, '.pdf');
 
       const tags = tagsText
         .split(',')
@@ -303,9 +369,7 @@ export const SpoBuilderForm: React.FC = () => {
         inputType: 'baru',
         category: 'SPO',
         unit,
-        title: title.trim().toUpperCase().startsWith('SPO')
-          ? title.trim()
-          : `SPO ${title.trim()}`,
+        title: normalizedTitle,
         description:
           purpose.trim() ||
           definition.trim() ||
@@ -314,14 +378,15 @@ export const SpoBuilderForm: React.FC = () => {
           tags.length > 0
             ? tags
             : ['spo', unit.toLowerCase(), spoCategory.toLowerCase(), level.toLowerCase()],
-        manualDocNumber: draftTrackingCode,
+        manualDocNumber: adminManualDocNumber,
         effectiveDate,
-        expiryDate,
-        wordFileName: `${slug}.docx`,
+        expiryDate: isAdminQr ? expiryDate : '',
+        wordFileName: syncedWordName,
         wordFileBase64: docxDataUrl,
-        pdfFileName: `${slug}.pdf`,
+        pdfFileName: syncedPdfName,
         pdfFileBase64: pdfBase64Raw,
         assignedApproverUnit: approverName.trim() || `Kadept / Kadiv Pembina ${unit}`,
+        picInputName: picInputName.trim() || currentUser?.name || '',
         saveAsDraft,
         spoData: finalSpoData,
       });
@@ -383,18 +448,38 @@ export const SpoBuilderForm: React.FC = () => {
             </p>
           </div>
 
-          <div>
-            <label htmlFor="spo-title" className="block text-xs font-semibold text-slate-700">
-              Judul SPO <span className="text-rose-600">*</span>
-            </label>
-            <input
-              id="spo-title"
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Contoh: Pengadaan Alkes dan BMHP Cito di Unit Cathlab dan OT"
-              className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-            />
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="lg:col-span-2">
+              <label htmlFor="spo-title" className="block text-xs font-semibold text-slate-700">
+                Judul SPO <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id="spo-title"
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Contoh: Pengadaan Alkes dan BMHP Cito di Unit Cathlab dan OT"
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="spo-pic-input" className="block text-xs font-bold text-slate-800">
+                PIC PENGINPUT DOKUMEN <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id="spo-pic-input"
+                type="text"
+                value={picInputName}
+                onChange={(e) => setPicInputName(e.target.value)}
+                placeholder="Contoh: Nama Lengkap, S.Kep., Ners."
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+              <p className="mt-1 text-[10px] text-slate-500 leading-snug">
+                Masukkan nama lengkap penginput sesuai jabatan atau posisi yang bersangkutan, termasuk gelar jika ada.
+                Contoh: Nama Lengkap, S.Kep., Ners. / S.Farm., Apt. / dr. / M.Kes. / S.E.
+              </p>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -452,7 +537,7 @@ export const SpoBuilderForm: React.FC = () => {
 
             <div>
               <label className="block text-xs font-semibold text-slate-700">
-                Unit / Departemen Pemilik (Terkunci sesuai KANIT)
+                Unit / Departemen Pemilik
               </label>
               <input
                 type="text"
@@ -490,15 +575,23 @@ export const SpoBuilderForm: React.FC = () => {
             </div>
             <div>
               <label htmlFor="spo-expiry" className="block text-xs font-semibold text-slate-700">
-                Masa Berlaku Hingga
+                Tanggal Kadaluarsa{' '}
+                {!isAdminQr && <span className="text-slate-400 font-normal">(Khusus Admin QR)</span>}
               </label>
-              <input
-                id="spo-expiry"
-                type="date"
-                value={expiryDate}
-                onChange={(e) => setExpiryDate(e.target.value)}
-                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-sm focus:border-[#0065A4] focus:outline-none"
-              />
+              {isAdminQr ? (
+                <input
+                  id="spo-expiry"
+                  type="date"
+                  value={expiryDate}
+                  onChange={(e) => setExpiryDate(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-sm focus:border-[#0065A4] focus:outline-none"
+                />
+              ) : (
+                <div className="mt-1.5 rounded-xl border border-slate-200 bg-slate-100 px-3 py-2 text-xs text-slate-500 flex items-center gap-2">
+                  <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>Belum ditetapkan oleh Admin QR</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -723,8 +816,24 @@ export const SpoBuilderForm: React.FC = () => {
               { id: 'pol', label: 'KEBIJAKAN', value: policy, setter: (v: string) => setPolicy(v), rows: 3, ph: 'Sesuai dengan Pedoman Pelayanan Mayapada Hospital Kuningan...' },
               { id: 'pro', label: 'PROSEDUR *', value: procedure, setter: (v: string) => setProcedure(v), rows: 6, ph: '1. Langkah pertama...\n2. Langkah kedua...\n3. Langkah ketiga...' },
               { id: 'uni', label: 'UNIT TERKAIT', value: relatedUnits, setter: (v: string) => setRelatedUnits(v), rows: 2, ph: '1. IGD\n2. ICU\n3. Farmasi' },
-              { id: 'ref', label: 'REFERENSI', value: references, setter: (v: string) => setReferences(v), rows: 3, ph: '1. KepMenKes No. HK.01.07/MENKES/1128/2022 tentang Standar Akreditasi Rumah Sakit\n2. ...' },
-              { id: 'rel', label: 'DOKUMEN TERKAIT', value: relatedDocuments, setter: (v: string) => setRelatedDocuments(v), rows: 2, ph: '1. Formulir Asesmen\n2. Lembar Observasi' },
+              {
+                id: 'ref',
+                label: 'REFERENSI',
+                value: references,
+                setter: (v: string) => setReferences(v),
+                rows: 3,
+                ph: '1. KepMenKes No. HK.01.07/MENKES/1128/2022 tentang Standar Akreditasi Rumah Sakit\n2. ...',
+                helper: 'Jika tidak terdapat referensi yang digunakan, isi dengan Nil.',
+              },
+              {
+                id: 'rel',
+                label: 'DOKUMEN TERKAIT',
+                value: relatedDocuments,
+                setter: (v: string) => setRelatedDocuments(v),
+                rows: 2,
+                ph: '1. Formulir Asesmen\n2. Lembar Observasi',
+                helper: 'Jika tidak terdapat dokumen terkait, isi dengan Nil.',
+              },
             ] as Array<{
               id: string;
               label: string;
@@ -732,6 +841,7 @@ export const SpoBuilderForm: React.FC = () => {
               setter: (v: string) => void;
               rows: number;
               ph: string;
+              helper?: string;
             }>
           ).map((field) => (
             <div key={field.id}>
@@ -746,6 +856,9 @@ export const SpoBuilderForm: React.FC = () => {
                 placeholder={field.ph}
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
               />
+              {field.helper && (
+                <p className="mt-1 text-[11px] text-slate-500 italic">{field.helper}</p>
+              )}
             </div>
           ))}
 
@@ -956,178 +1069,256 @@ export const SpoBuilderForm: React.FC = () => {
             </div>
           </div>
 
-          {/* Live A4 Paper Preview strictly mirroring Official MHKN SPO PDF (`SPO/MHKN/PHA/001-01`) */}
-          <div className="rounded-2xl border border-slate-300 bg-slate-100/70 p-3 sm:p-6 overflow-x-auto">
-            <div
-              className="mx-auto w-[740px] max-w-none bg-white border border-slate-300 shadow-md p-6 text-black"
-              style={{
-                fontFamily: "'Times New Roman', Times, serif",
-                fontSize: '11.5pt',
-                lineHeight: 1.15,
-              }}
-            >
-              {/* Repeating Header + Page 1 Signature Block */}
-              <table className="w-full border-collapse border border-black text-black">
-                <tbody>
-                  {/* Row 1: Logo | Judul (colSpan 2) | No */}
-                  <tr>
-                    <td className="w-[23%] border border-black p-2.5 align-middle">
-                      <div className="flex items-center justify-center gap-1.5">
+          {/* Preview Mode & Zoom Toolbar (Revisi 4: Exact Template + Multi-page PDF Scroll/Zoom) */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/80 px-4 py-2.5">
+            <div className="inline-flex items-center gap-1 rounded-full bg-white p-1 border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setPreviewMode('template')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                  previewMode === 'template'
+                    ? 'bg-[#0065A4] text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Pratinjau Template Resmi (A4)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewMode('pdf')}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                  previewMode === 'pdf'
+                    ? 'bg-[#0065A4] text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Pratinjau PDF Asli (Multi-Halaman)</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPreviewZoom((z) => Math.max(75, z - 25))}
+                disabled={previewZoom <= 75}
+                className="inline-flex items-center justify-center w-7 h-7 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                title="Perkecil"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <span className="min-w-[44px] text-center text-xs font-bold text-slate-700">
+                {previewZoom}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewZoom((z) => Math.min(150, z + 25))}
+                disabled={previewZoom >= 150}
+                className="inline-flex items-center justify-center w-7 h-7 rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                title="Perbesar"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {previewMode === 'pdf' ? (
+            <div className="rounded-2xl border border-slate-300 bg-slate-100/80 p-3 sm:p-4 overflow-hidden">
+              {livePdfLoading ? (
+                <div className="h-[680px] flex flex-col items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="w-6 h-6 animate-spin text-[#0065A4]" />
+                  <p className="text-xs font-medium">
+                    Menyusun pratinjau PDF resmi multi-halaman (A4 · Times New Roman 12pt)...
+                  </p>
+                </div>
+              ) : livePdfBlobUrl ? (
+                <iframe
+                  key={`${livePdfBlobUrl}-${previewZoom}`}
+                  src={`${livePdfBlobUrl}#zoom=${previewZoom}&toolbar=1`}
+                  title="Pratinjau PDF Resmi SPO MHKN"
+                  className="w-full h-[760px] rounded-xl border border-slate-200 bg-white shadow-sm"
+                />
+              ) : (
+                <div className="h-[320px] flex items-center justify-center text-xs text-slate-500">
+                  Gagal menyusun pratinjau PDF. Gunakan tombol Download PDF (.pdf) atau pratinjau Template Resmi.
+                </div>
+              )}
+            </div>
+          ) : (
+            /* Live A4 Paper Preview strictly mirroring Official MHKN SPO PDF (`SPO/MHKN/PHA/001-01`) */
+            <div className="rounded-2xl border border-slate-300 bg-slate-100/70 p-3 sm:p-6 overflow-x-auto max-h-[820px] overflow-y-auto">
+              <div
+                className="mx-auto w-[794px] max-w-none bg-white border border-slate-300 shadow-md p-8 text-black origin-top transition-transform"
+                style={{
+                  fontFamily: "'Times New Roman', Times, serif",
+                  fontSize: '12pt',
+                  lineHeight: 1.15,
+                  transform: previewZoom === 100 ? undefined : `scale(${previewZoom / 100})`,
+                  marginBottom:
+                    previewZoom > 100 ? `${Math.round((previewZoom - 100) * 6)}px` : undefined,
+                }}
+              >
+                {/* Repeating Header + Page 1 Signature Block */}
+                <table className="w-full table-fixed border-collapse border border-black text-black">
+                  <tbody>
+                    {/* Row 1: Logo | Judul (colSpan 2) | No */}
+                    <tr>
+                      <td className="w-[23%] border border-black p-2 align-middle text-center">
                         <img
-                          src="/assets/aistudio/LOGO_684a4f40.png"
-                          alt="Logo Mayapada Healthcare"
-                          className="w-9 h-9 object-contain shrink-0"
+                          src="/assets/aistudio/LOGO_684a4f40_684a4f40.png"
+                          alt="Mayapada Hospital"
+                          className="w-full max-w-[156px] h-auto object-contain mx-auto"
                         />
-                        <div className="text-left leading-tight">
-                          <div className="font-bold text-[10pt] text-[#0065A4]">mayapada</div>
-                          <div className="font-bold text-[10pt] text-[#00A63E]">healthcare</div>
+                      </td>
+                      <td colSpan={2} className="w-[51%] border border-black p-2 align-top break-words">
+                        <div className="font-bold text-[10pt] text-left">Judul:</div>
+                        <div className="text-center uppercase text-[10.5pt] leading-snug mt-1 px-2 break-words">
+                          {spoData.title}
                         </div>
-                      </div>
-                    </td>
-                    <td colSpan={2} className="w-[51%] border border-black p-2 align-top">
-                      <div className="font-bold text-[10pt] text-left">Judul:</div>
-                      <div className="text-center uppercase text-[10.5pt] mt-1 px-2">
-                        {spoData.title}
-                      </div>
-                    </td>
-                    <td className="w-[26%] border border-black p-2 align-top">
-                      <div className="font-bold text-[10pt]">No:</div>
-                      <div className="text-[10pt] mt-0.5 break-words">{spoData.docNumber}</div>
-                    </td>
-                  </tr>
+                      </td>
+                      <td className="w-[26%] border border-black p-2 align-top">
+                        <div className="font-bold text-[10pt]">No:</div>
+                        <div className="text-[10pt] mt-0.5 break-words">{spoData.docNumber}</div>
+                      </td>
+                    </tr>
 
-                  {/* Row 2: STANDAR PROSEDUR OPERASIONAL | TINGKAT | KATEGORI | HALAMAN */}
-                  <tr>
-                    <td className="border border-black p-2.5 text-center align-middle font-bold text-[10.5pt] leading-snug">
-                      <div>STANDAR</div>
-                      <div>PROSEDUR</div>
-                      <div>OPERASIONAL</div>
-                    </td>
-                    <td className="w-[25%] border border-black p-2 align-top text-[9.5pt]">
-                      <div className="font-bold mb-1">TINGKAT:</div>
-                      {SPO_LEVELS.map((lvl) => (
-                        <div key={lvl.value} className="leading-snug">
-                          {spoData.level === lvl.value ? '☑' : '☐'} {lvl.label}
+                    {/* Row 2: STANDAR PROSEDUR OPERASIONAL | TINGKAT | KATEGORI | HALAMAN */}
+                    <tr>
+                      <td className="border border-black p-2.5 text-center align-middle font-bold text-[10.5pt] leading-snug">
+                        <div>STANDAR</div>
+                        <div>PROSEDUR</div>
+                        <div>OPERASIONAL</div>
+                      </td>
+                      <td className="w-[25%] border border-black p-2 align-top text-[9.5pt]">
+                        <div className="font-bold mb-1">TINGKAT:</div>
+                        {SPO_LEVELS.map((lvl) => (
+                          <div key={lvl.value} className="leading-snug">
+                            {spoData.level === lvl.value ? '☑' : '☐'} {lvl.label}
+                          </div>
+                        ))}
+                      </td>
+                      <td className="w-[26%] border border-black p-2 align-top text-[9.5pt]">
+                        <div className="font-bold mb-1">KATEGORI:</div>
+                        {SPO_CATEGORIES.map((cat) => (
+                          <div key={cat} className="leading-snug">
+                            {spoData.spoCategory === cat ? '☑' : '☐'} {cat}
+                          </div>
+                        ))}
+                      </td>
+                      <td className="border border-black p-2 text-center align-middle font-bold text-[10.5pt]">
+                        HALAMAN : 1/1
+                      </td>
+                    </tr>
+
+                    {/* Row 3: JABATAN | DISIAPKAN OLEH | DISETUJUI OLEH | DITETAPKAN OLEH */}
+                    <tr className="text-center text-[9.5pt]">
+                      <td className="border border-black p-2 font-bold align-middle">JABATAN</td>
+                      <td className="border border-black p-2 align-middle">
+                        <div className="font-bold">DISIAPKAN OLEH:</div>
+                        <div className="uppercase text-[8.5pt]">
+                          {spoData.preparedBy.title || `KANIT ${spoData.unit}`}
                         </div>
-                      ))}
-                    </td>
-                    <td className="w-[26%] border border-black p-2 align-top text-[9.5pt]">
-                      <div className="font-bold mb-1">KATEGORI:</div>
-                      {SPO_CATEGORIES.map((cat) => (
-                        <div key={cat} className="leading-snug">
-                          {spoData.spoCategory === cat ? '☑' : '☐'} {cat}
+                      </td>
+                      <td className="border border-black p-2 align-middle">
+                        <div className="font-bold">DISETUJUI OLEH:</div>
+                        <div className="uppercase text-[8.5pt]">
+                          {spoData.approvedBy.title || 'KADEPT / KADIV'}
                         </div>
-                      ))}
-                    </td>
-                    <td className="border border-black p-2 text-center align-middle font-bold text-[10.5pt]">
-                      HALAMAN : 1/1
-                    </td>
-                  </tr>
+                      </td>
+                      <td className="border border-black p-2 align-middle">
+                        <div className="font-bold">DITETAPKAN OLEH:</div>
+                        <div className="uppercase text-[8.5pt]">DIREKTUR</div>
+                      </td>
+                    </tr>
 
-                  {/* Row 3: JABATAN | DISIAPKAN OLEH | DISETUJUI OLEH | DITETAPKAN OLEH */}
-                  <tr className="text-center text-[9.5pt]">
-                    <td className="border border-black p-2 font-bold align-middle">JABATAN</td>
-                    <td className="border border-black p-2 align-middle">
-                      <div className="font-bold">DISIAPKAN OLEH:</div>
-                      <div className="uppercase text-[8.5pt]">
-                        {spoData.preparedBy.title || `KANIT ${spoData.unit}`}
+                    {/* Row 4: NAMA DAN TANDA TANGAN + 3 Manual Wet-Ink Signature Boxes */}
+                    <tr className="text-center text-[9.5pt]">
+                      <td className="border border-black p-2 font-bold align-middle leading-snug">
+                        <div>NAMA DAN</div>
+                        <div>TANDA TANGAN</div>
+                      </td>
+                      <td className="border border-black p-2 h-24 align-bottom">
+                        <div className="text-[10pt]">{spoData.preparedBy.name || '..................'}</div>
+                      </td>
+                      <td className="border border-black p-2 h-24 align-bottom">
+                        <div className="text-[10pt]">{spoData.approvedBy.name || '..................'}</div>
+                      </td>
+                      <td className="border border-black p-2 h-24 align-bottom">
+                        <div className="text-[10pt]">
+                          {spoData.establishedBy.name || 'dr. Sari Kusumawardani, Sp.PD, MARS'}
+                        </div>
+                      </td>
+                    </tr>
+
+                    {/* Row 5: TANGGAL TERBIT | TANGGAL EFEKTIF */}
+                    <tr className="text-[10pt]">
+                      <td colSpan={2} className="border border-black p-2 text-left">
+                        <div className="font-bold">TANGGAL TERBIT:</div>
+                        <div>{formatSlashDate(spoData.issueDate)}</div>
+                      </td>
+                      <td colSpan={2} className="border border-black p-2 text-left">
+                        <div className="font-bold">TANGGAL EFEKTIF:</div>
+                        <div>{formatSlashDate(spoData.effectiveDate)}</div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                {/* Body Frame matching exact MHKN SPO Word & PDF (Times New Roman 12pt, 1.15 spacing, justified) */}
+                <div
+                  className="mt-3 border border-black p-5 space-y-4 text-left"
+                  style={{ fontSize: '12pt', lineHeight: 1.15 }}
+                >
+                  {[
+                    ['DEFINISI :', spoData.definition, '-'],
+                    ['TUJUAN :', spoData.purpose, '-'],
+                    ['KEBIJAKAN :', spoData.policy, '-'],
+                    ['PROSEDUR :', spoData.procedure, '-'],
+                    ['UNIT TERKAIT :', spoData.relatedUnits, '-'],
+                    ['REFERENSI :', spoData.references, 'Nil'],
+                    ['DOKUMEN TERKAIT :', spoData.relatedDocuments, 'Nil'],
+                  ].map(([lbl, val, fallback]) => (
+                    <div key={lbl}>
+                      <div className="font-bold mb-1">{lbl}</div>
+                      <div className="text-justify whitespace-pre-line break-words">
+                        {val.trim() || fallback}
                       </div>
-                    </td>
-                    <td className="border border-black p-2 align-middle">
-                      <div className="font-bold">DISETUJUI OLEH:</div>
-                      <div className="uppercase text-[8.5pt]">
-                        {spoData.approvedBy.title || 'KADEPT / KADIV'}
-                      </div>
-                    </td>
-                    <td className="border border-black p-2 align-middle">
-                      <div className="font-bold">DITETAPKAN OLEH:</div>
-                      <div className="uppercase text-[8.5pt]">DIREKTUR</div>
-                    </td>
-                  </tr>
-
-                  {/* Row 4: NAMA DAN TANDA TANGAN + 3 Manual Wet-Ink Signature Boxes */}
-                  <tr className="text-center text-[9.5pt]">
-                    <td className="border border-black p-2 font-bold align-middle leading-snug">
-                      <div>NAMA DAN</div>
-                      <div>TANDA TANGAN</div>
-                    </td>
-                    <td className="border border-black p-2 h-24 align-bottom">
-                      <div className="text-[9.5pt]">{spoData.preparedBy.name || '..................'}</div>
-                    </td>
-                    <td className="border border-black p-2 h-24 align-bottom">
-                      <div className="text-[9.5pt]">{spoData.approvedBy.name || '..................'}</div>
-                    </td>
-                    <td className="border border-black p-2 h-24 align-bottom">
-                      <div className="text-[9.5pt]">
-                        {spoData.establishedBy.name || 'dr. Sari Kusumawardani, Sp.PD, MARS'}
-                      </div>
-                    </td>
-                  </tr>
-
-                  {/* Row 5: TANGGAL TERBIT | TANGGAL EFEKTIF */}
-                  <tr className="text-[9.5pt]">
-                    <td colSpan={2} className="border border-black p-2 text-left">
-                      <div className="font-bold">TANGGAL TERBIT:</div>
-                      <div>{formatSlashDate(spoData.issueDate)}</div>
-                    </td>
-                    <td colSpan={2} className="border border-black p-2 text-left">
-                      <div className="font-bold">TANGGAL EFEKTIF:</div>
-                      <div>{formatSlashDate(spoData.effectiveDate)}</div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-
-              {/* Body Frame matching exact MHKN SPO PDF */}
-              <div className="mt-3 border border-black p-4 space-y-3.5 text-left">
-                {[
-                  ['DEFINISI :', spoData.definition],
-                  ['TUJUAN :', spoData.purpose],
-                  ['KEBIJAKAN :', spoData.policy],
-                  ['PROSEDUR :', spoData.procedure],
-                  ['UNIT TERKAIT :', spoData.relatedUnits],
-                  ['REFERENSI :', spoData.references],
-                  ['DOKUMEN TERKAIT :', spoData.relatedDocuments],
-                ].map(([lbl, val]) => (
-                  <div key={lbl}>
-                    <div className="font-bold text-[10.5pt] mb-0.5">{lbl}</div>
-                    <div className="text-justify whitespace-pre-line text-[10.5pt]">
-                      {val.trim() || '-'}
                     </div>
-                  </div>
-                ))}
+                  ))}
 
-                {/* Revision History Table inside body frame */}
-                <div className="pt-2">
-                  <div className="text-[10.5pt] mb-1.5">Riwayat Perubahan :</div>
-                  <table className="w-full border-collapse border border-black text-[10pt]">
-                    <thead>
-                      <tr className="text-center font-bold">
-                        <th className="w-12 border border-black p-1.5">No</th>
-                        <th className="w-44 border border-black p-1.5">Nomor Dokumen</th>
-                        <th className="w-24 border border-black p-1.5">Nomor Revisi</th>
-                        <th className="border border-black p-1.5">Isi Perubahan</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {spoData.revisionHistory.map((row, idx) => (
-                        <tr key={row.id}>
-                          <td className="border border-black p-1.5 text-center">{idx + 1}</td>
-                          <td className="border border-black p-1.5">{row.docNumber}</td>
-                          <td className="border border-black p-1.5 text-center">
-                            {row.revisionNumber}
-                          </td>
-                          <td className="border border-black p-1.5 text-justify">
-                            {row.changeSummary || 'Nil'}
-                          </td>
+                  {/* Revision History Table inside body frame */}
+                  <div className="pt-2">
+                    <div className="mb-1.5">Riwayat Perubahan :</div>
+                    <table className="w-full border-collapse border border-black text-[11pt]">
+                      <thead>
+                        <tr className="text-center font-bold">
+                          <th className="w-12 border border-black p-1.5">No</th>
+                          <th className="w-44 border border-black p-1.5">Nomor Dokumen</th>
+                          <th className="w-24 border border-black p-1.5">Nomor Revisi</th>
+                          <th className="border border-black p-1.5">Isi Perubahan</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {spoData.revisionHistory.map((row, idx) => (
+                          <tr key={row.id}>
+                            <td className="border border-black p-1.5 text-center">{idx + 1}</td>
+                            <td className="border border-black p-1.5 break-words">{row.docNumber}</td>
+                            <td className="border border-black p-1.5 text-center">
+                              {row.revisionNumber}
+                            </td>
+                            <td className="border border-black p-1.5 text-justify break-words">
+                              {row.changeSummary || 'Nil'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div className="rounded-2xl border border-[#00A63E]/25 bg-[#00A63E]/[0.06] px-4 py-3 flex items-center gap-2.5 text-xs text-[#007E2E]">
             <CheckCircle2 className="w-4 h-4 shrink-0 text-[#00A63E]" />
@@ -1187,7 +1378,11 @@ export const SpoBuilderForm: React.FC = () => {
                 ) : (
                   <Send className="w-4 h-4" />
                 )}
-                <span>Ajukan Persetujuan (KADEPT / KADIV)</span>
+                <span>
+                  {isApproverUser
+                    ? 'Ajukan Langsung ke Review QR'
+                    : 'Ajukan Persetujuan (KADEPT / KADIV)'}
+                </span>
               </button>
             </div>
           </div>

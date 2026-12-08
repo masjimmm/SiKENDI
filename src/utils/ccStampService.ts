@@ -18,7 +18,8 @@ import {
   convertInchesToTwip,
 } from 'docx';
 import { PDFDocument } from 'pdf-lib';
-import type { HospitalDocument, OfficialCcAssetMeta } from '../types/qr';
+import type { CopyStampType, HospitalDocument, OfficialCcAssetMeta } from '../types/qr';
+import { getDocumentCategoryLabel, getDocumentWorkflowPolicy } from './documentLogic';
 import {
   loadOfficialCcAssetFromVault,
   loadOfficialUcAssetFromVault,
@@ -450,26 +451,30 @@ export async function generateCcStampedEditableDocxBytes(
     logoParagraphs.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
-        spacing: { after: 30 },
+        spacing: { before: 20, after: 20 },
         children: [
           new ImageRun({
             data: resolvedLogo,
-            transformation: { width: 44, height: 44 },
+            transformation: { width: 112, height: 33 },
             type: 'png',
           }),
         ],
       })
     );
+  } else {
+    logoParagraphs.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        children: [
+          makeRun('mayapada hospital', { bold: true, size: 20, color: '0065A4' }),
+        ],
+      })
+    );
   }
-  logoParagraphs.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      children: [
-        makeRun('mayapada', { bold: true, size: 20, color: '0065A4' }),
-        makeRun(' healthcare', { bold: true, size: 20, color: '00A63E' }),
-      ],
-    })
-  );
+
+  const categoryLabel = getDocumentCategoryLabel(doc.category);
+  const policy = getDocumentWorkflowPolicy(doc.category);
+  const expiryDisplay = doc.expiryDate?.trim() || 'Belum ditetapkan oleh Admin QR';
 
   const headerTable = new Table({
     width: { size: 100, type: WidthType.PERCENTAGE },
@@ -478,19 +483,24 @@ export async function generateCcStampedEditableDocxBytes(
         tableHeader: true,
         children: [
           new TableCell({
-            width: { size: 25, type: WidthType.PERCENTAGE },
+            width: { size: 28, type: WidthType.PERCENTAGE },
             verticalAlign: VerticalAlign.CENTER,
             borders: borderStyle,
             children: logoParagraphs,
           }),
           new TableCell({
-            width: { size: 49, type: WidthType.PERCENTAGE },
+            width: { size: 46, type: WidthType.PERCENTAGE },
             verticalAlign: VerticalAlign.CENTER,
             borders: borderStyle,
             children: [
               new Paragraph({
                 alignment: AlignmentType.CENTER,
-                children: [makeRun(doc.category.toUpperCase(), { bold: true, size: 22 })],
+                children: [
+                  makeRun(
+                    (doc.documentSubcategory || categoryLabel).toUpperCase(),
+                    { bold: true, size: 22 }
+                  ),
+                ],
               }),
               new Paragraph({
                 alignment: AlignmentType.CENTER,
@@ -513,7 +523,7 @@ export async function generateCcStampedEditableDocxBytes(
               }),
               new Paragraph({
                 alignment: AlignmentType.LEFT,
-                children: [makeRun(`Berlaku: ${doc.effectiveDate}`, { size: 18 })],
+                children: [makeRun(`Berlaku: ${doc.effectiveDate || '-'}`, { size: 18 })],
               }),
             ],
           }),
@@ -522,10 +532,25 @@ export async function generateCcStampedEditableDocxBytes(
     ],
   });
 
+  const signerSummary =
+    policy.requiredSigners.length === 0
+      ? 'Dokumen ini disahkan melalui review KADEPT/KADIV dan Departemen QR (tanpa tanda tangan manual).'
+      : policy.requiredSigners
+          .map((key) => doc.manualSignatures[key])
+          .filter((sig): sig is NonNullable<typeof sig> => Boolean(sig))
+          .map((sig) => `${sig.roleLabel} (${sig.signerName})`)
+          .join(', ');
+
   const sectionsContent = [
-    { heading: '1. RUANG LINGKUP & DESKRIPSI', body: doc.description },
-    { heading: '2. UNIT PEMILIK & DISTRIBUSI (CC)', body: `Unit Pemilik: ${doc.unit}. Distribusi CC: ${doc.ccUnits.join(', ')}.` },
-    { heading: '3. MASA BERLAKU & PENGESAHAN', body: `Berlaku efektif ${doc.effectiveDate} s/d ${doc.expiryDate}. Disahkan dengan tanda tangan manual KANIT (${doc.manualSignatures.kanit.signerName}), KADEPT/KADIV (${doc.manualSignatures.kadeptKadiv.signerName}), dan DIREKTUR (${doc.manualSignatures.direktur.signerName}).` },
+    { heading: '1. RUANG LINGKUP & DESKRIPSI', body: doc.description || '-' },
+    {
+      heading: '2. UNIT PEMILIK & DISTRIBUSI',
+      body: `Unit Pemilik: ${doc.unit}. Distribusi: ${doc.ccUnits.join(', ')}.`,
+    },
+    {
+      heading: '3. MASA BERLAKU & PENGESAHAN',
+      body: `Berlaku efektif ${doc.effectiveDate || '-'} s/d ${expiryDisplay}. Pengesahan: ${signerSummary}`,
+    },
   ];
 
   const bodyTable = new Table({
@@ -556,51 +581,58 @@ export async function generateCcStampedEditableDocxBytes(
     ),
   });
 
-  const sigTable = new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
-    rows: [
-      new TableRow({
-        children: [
-          doc.manualSignatures.kanit,
-          doc.manualSignatures.kadeptKadiv,
-          doc.manualSignatures.direktur,
-        ].map(
-          (sig) =>
-            new TableCell({
-              width: { size: 33.33, type: WidthType.PERCENTAGE },
-              borders: borderStyle,
-              children: [
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  children: [makeRun(sig.roleLabel, { bold: true, size: 18 })],
-                }),
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  spacing: { before: 420, after: 80 },
-                  children: [
-                    makeRun(
-                      sig.status === 'sudah_ditandatangani'
-                        ? '(Tanda Tangan Manual Terverifikasi QR)'
-                        : '(Tanda Tangan Manual)',
-                      { italics: true, size: 16, color: '475569' }
-                    ),
-                  ],
-                }),
-                new Paragraph({
-                  alignment: AlignmentType.CENTER,
-                  children: [makeRun(sig.signerName, { bold: true, size: 20 })],
-                }),
-              ],
-            })
-        ),
-      }),
-    ],
-  });
+  const requiredSigRecords = policy.requiredSigners
+    .map((key) => doc.manualSignatures[key])
+    .filter((sig): sig is NonNullable<typeof sig> => Boolean(sig));
+  const docBodyChildren: (Table | Paragraph)[] = [];
+
+  if (requiredSigRecords.length > 0) {
+    const colPct = Math.round((100 / requiredSigRecords.length) * 100) / 100;
+    const sigTable = new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: [
+        new TableRow({
+          children: requiredSigRecords.map(
+            (sig) =>
+              new TableCell({
+                width: { size: colPct, type: WidthType.PERCENTAGE },
+                borders: borderStyle,
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    children: [makeRun(sig.roleLabel, { bold: true, size: 18 })],
+                  }),
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    spacing: { before: 420, after: 80 },
+                    children: [
+                      makeRun(
+                        sig.status === 'sudah_ditandatangani'
+                          ? '(Tanda Tangan Manual Terverifikasi QR)'
+                          : '(Tanda Tangan Manual)',
+                        { italics: true, size: 16, color: '475569' }
+                      ),
+                    ],
+                  }),
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    children: [makeRun(sig.signerName, { bold: true, size: 20 })],
+                  }),
+                ],
+              })
+          ),
+        }),
+      ],
+    });
+    docBodyChildren.push(sigTable, new Paragraph({ spacing: { after: 160 }, children: [] }));
+  }
+
+  docBodyChildren.push(bodyTable);
 
   const wordDoc = new Document({
     creator: 'QR Portal – Mayapada Hospital Kuningan (MHKN)',
-    title: `${doc.title} (Control Copy)`,
-    description: `Dokumen Terkendali ${doc.docNumber} - Post-CC Editable Word`,
+    title: `${doc.title} (${categoryLabel})`,
+    description: `Dokumen ${doc.docNumber} - Editable Word`,
     sections: [
       {
         properties: {
@@ -624,11 +656,7 @@ export async function generateCcStampedEditableDocxBytes(
         footers: {
           default: ccFooter,
         },
-        children: [
-          sigTable,
-          new Paragraph({ spacing: { after: 160 }, children: [] }),
-          bodyTable,
-        ],
+        children: docBodyChildren,
       },
     ],
   });
@@ -643,12 +671,13 @@ export async function generateCcStampedEditableDocxBytes(
 }
 
 /**
- * Generates both Pre-CC fallback source bytes (if missing) and Post-CC stamped outputs
- * for PDF and Editable Word (.docx).
+ * Generates both Pre-Stamp clean source bytes and Post-Stamp (CC or UNCC) outputs
+ * for PDF and Editable Word (.docx), preventing double-stamping.
  */
 export async function processOfficialCcForDocument(
   doc: HospitalDocument,
-  ccAsset: LoadedOfficialCcAsset
+  stampAsset: LoadedOfficialCcAsset,
+  copyType: CopyStampType = 'cc'
 ): Promise<{
   preCcPdfDataUrl: string;
   preCcWordDataUrl?: string;
@@ -657,6 +686,9 @@ export async function processOfficialCcForDocument(
   postCcPdfFileName: string;
   postCcWordFileName: string;
 }> {
+  const policy = getDocumentWorkflowPolicy(doc.category);
+  const categoryLabel = getDocumentCategoryLabel(doc.category);
+
   let sourcePdfBase64 = doc.signedPdfBase64 || doc.pdfFileBase64 || doc.uploadedPdfBase64;
   if (!sourcePdfBase64 && doc.spoData) {
     sourcePdfBase64 = await generateSpoPdfDataUri(doc.spoData);
@@ -665,15 +697,20 @@ export async function processOfficialCcForDocument(
     const fallbackPdf = await PDFDocument.create();
     const page = fallbackPdf.addPage([595.28, 841.89]);
     page.drawText(`${doc.docNumber} - ${doc.title}`, { x: 48, y: 780, size: 12 });
-    page.drawText(`Unit: ${doc.unit} | Kategori: ${doc.category} | Versi: ${doc.version}`, {
+    page.drawText(`Unit: ${doc.unit} | Kategori: ${categoryLabel} | Versi: ${doc.version}`, {
       x: 48,
       y: 760,
       size: 10,
     });
-    page.drawText(
-      `Tanda Tangan Manual Terverifikasi: KANIT (${doc.manualSignatures.kanit.signerName}), KADEPT/KADIV (${doc.manualSignatures.kadeptKadiv.signerName}), DIREKTUR (${doc.manualSignatures.direktur.signerName})`,
-      { x: 48, y: 735, size: 9 }
-    );
+    const sigText =
+      policy.requiredSigners.length === 0
+        ? 'Pengesahan: Review KADEPT/KADIV & Departemen QR (Tanpa TTD Manual)'
+        : `Pengesahan: ${policy.requiredSigners
+            .map((k) => doc.manualSignatures[k])
+            .filter((sig): sig is NonNullable<typeof sig> => Boolean(sig))
+            .map((sig) => `${sig.roleLabel} (${sig.signerName})`)
+            .join(', ')}`;
+    page.drawText(sigText, { x: 48, y: 735, size: 9 });
     const bytes = await fallbackPdf.save();
     sourcePdfBase64 = `data:application/pdf;base64,${uint8ArrayToBase64(bytes)}`;
   }
@@ -683,7 +720,10 @@ export async function processOfficialCcForDocument(
     : `data:application/pdf;base64,${sourcePdfBase64}`;
 
   const sourcePdfBytes = base64ToUint8Array(preCcPdfDataUrl);
-  const stampedPdfBytes = await applyCcStampToPdfBytes(sourcePdfBytes, ccAsset);
+  const stampedPdfBytes =
+    copyType === 'uncc'
+      ? await applyUcStampToPdfBytes(sourcePdfBytes, stampAsset)
+      : await applyCcStampToPdfBytes(sourcePdfBytes, stampAsset);
   const postCcPdfDataUrl = `data:application/pdf;base64,${uint8ArrayToBase64(stampedPdfBytes)}`;
 
   let preCcWordDataUrl = doc.finalWordBase64 || doc.wordFileBase64;
@@ -692,27 +732,29 @@ export async function processOfficialCcForDocument(
     preCcWordDataUrl = await blobToBase64DataUrl(preBlob);
   }
 
-  const stampedWordBytes = await generateCcStampedEditableDocxBytes(doc, ccAsset);
+  const stampedWordBytes = await generateCcStampedEditableDocxBytes(doc, stampAsset);
   const postCcWordDataUrl = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${uint8ArrayToBase64(
     stampedWordBytes
   )}`;
 
-  const basePdfName = (doc.signedPdfFileName || doc.pdfFileName || `${doc.docNumber}.pdf`).replace(
-    /\.pdf$/i,
-    ''
-  );
+  const suffix = copyType === 'uncc' ? '_UNCC' : '_CC';
+  const basePdfName = (doc.signedPdfFileName || doc.pdfFileName || `${doc.docNumber}.pdf`)
+    .replace(/_(CC|UNCC)\.pdf$/i, '')
+    .replace(/\.pdf$/i, '');
   const baseWordName = (
     doc.finalWordFileName ||
     doc.wordFileName ||
     `${doc.docNumber}.docx`
-  ).replace(/\.docx?$/i, '');
+  )
+    .replace(/_(CC|UNCC)\.docx?$/i, '')
+    .replace(/\.docx?$/i, '');
 
   return {
     preCcPdfDataUrl,
     preCcWordDataUrl,
     postCcPdfDataUrl,
     postCcWordDataUrl,
-    postCcPdfFileName: `${basePdfName}_CC.pdf`,
-    postCcWordFileName: `${baseWordName}_CC.docx`,
+    postCcPdfFileName: `${basePdfName}${suffix}.pdf`,
+    postCcWordFileName: `${baseWordName}${suffix}.docx`,
   };
 }

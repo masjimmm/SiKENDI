@@ -1,35 +1,73 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   Download,
+  Eye,
   FileSpreadsheet,
   FileText,
   FileUp,
+  Info,
+  Loader2,
   Lock,
+  RefreshCw,
   Save,
   Send,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../../context/AppStore';
 import {
   DOCUMENT_CATEGORIES,
   type DocumentCategory,
   type HospitalUnit,
+  type PedomanSubcategory,
 } from '../../types/qr';
 import {
+  PEDOMAN_SUBCATEGORIES,
+  PENDING_DOC_NUMBER_LABEL,
+  buildTitleSyncedFileName,
   canApproveForUnit,
   canCreateRegulation,
-  generateTemplateDocumentHtml,
+  canManageDocNumber,
+  canManageExpiryDate,
+  getAllowedInputUnits,
+  getDocumentCategoryLabel,
+  getDocumentWorkflowPolicy,
   getNextDocumentNumber,
 } from '../../utils/documentLogic';
+import { downloadOfficialTemplateDocx } from '../../utils/officialTemplateDocxGenerator';
+import {
+  MAX_UPLOAD_FILE_LABEL,
+  convertWordFileToPdf,
+  validateUploadFile,
+} from '../../utils/wordToPdfConverter';
 import { SpoBuilderForm } from './SpoBuilderForm';
+import { getServerSyncedNow } from '../../hooks/useServerWibClock';
+import { getWibDateKey } from '../../utils/wibTime';
 
 export const DocumentInputTab: React.FC = () => {
   const { currentUser, users, documents, createDocument, jumpToDocuments, addToast } = useAppStore();
 
   const canCreate = canCreateRegulation(currentUser);
-  const effectiveUnit: HospitalUnit = currentUser?.unit ?? 'IGD';
+  const canEditExpiry = canManageExpiryDate(currentUser);
+  const canEditDocNumber = canManageDocNumber(currentUser);
+  const isApproverUser = currentUser?.role === 'approver';
+  const allowedUnits = useMemo(() => getAllowedInputUnits(currentUser), [currentUser]);
+
+  const [selectedUnit, setSelectedUnit] = useState<HospitalUnit>(
+    allowedUnits[0] ?? currentUser?.unit ?? 'IGD'
+  );
+
+  useEffect(() => {
+    if (allowedUnits.length > 0 && !allowedUnits.includes(selectedUnit)) {
+      setSelectedUnit(allowedUnits[0]);
+    }
+  }, [allowedUnits, selectedUnit]);
+
+  const effectiveUnit: HospitalUnit = allowedUnits.includes(selectedUnit)
+    ? selectedUnit
+    : allowedUnits[0] ?? currentUser?.unit ?? 'IGD';
 
   const unitApprover = useMemo(
     () =>
@@ -40,44 +78,155 @@ export const DocumentInputTab: React.FC = () => {
   );
 
   const [category, setCategory] = useState<DocumentCategory>('SPO');
-  const [spoInputMode, setSpoInputMode] = useState<'builder' | 'upload'>('builder');
-  const [inputType, setInputType] = useState<'baru' | 'migrasi'>('baru');
-  const [numberingMode, setNumberingMode] = useState<'auto' | 'manual'>('auto');
-  const [manualDocNumber, setManualDocNumber] = useState('');
+  const [spoInputMode, setSpoInputMode] = useState<'builder' | 'migrasi'>('builder');
+  const [nonSpoInputType, setNonSpoInputType] = useState<'baru' | 'migrasi'>('baru');
+  const [pedomanSubcategory, setPedomanSubcategory] =
+    useState<PedomanSubcategory>('Pedoman Pelayanan');
+
+  // Shared metadata fields
+  const today = getWibDateKey(getServerSyncedNow());
   const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [tagsText, setTagsText] = useState('');
-  const [externalLink, setExternalLink] = useState('');
-
-  const today = new Date().toISOString().slice(0, 10);
-  const threeYearsLater = new Date(Date.now() + 1000 * 60 * 60 * 24 * 365 * 3)
-    .toISOString()
-    .slice(0, 10);
-
+  const [manualDocNumber, setManualDocNumber] = useState('');
+  const [revisionNumber, setRevisionNumber] = useState('00');
+  const [documentDate, setDocumentDate] = useState(today);
   const [effectiveDate, setEffectiveDate] = useState(today);
-  const [expiryDate, setExpiryDate] = useState(threeYearsLater);
-  const [assignedApproverUnit, setAssignedApproverUnit] = useState(
-    unitApprover?.name ?? `Kadept / Kadiv Pembina ${effectiveUnit}`
-  );
+  const [expiryDate, setExpiryDate] = useState('');
+  const [additionalNotes, setAdditionalNotes] = useState('');
+  const [picInputName, setPicInputName] = useState(currentUser?.name ?? '');
+  const [programPicName, setProgramPicName] = useState(currentUser?.name ?? '');
+  const [downloadingTemplate, setDownloadingTemplate] = useState(false);
 
-  // Mandatory Dual File Pair: Word (.docx) + PDF (.pdf)
+  useEffect(() => {
+    if (currentUser?.name) {
+      setPicInputName((prev) => prev || currentUser.name);
+      setProgramPicName((prev) => prev || currentUser.name);
+    }
+  }, [currentUser?.name]);
+
+  // Uploaded files
+  const [wordFileObj, setWordFileObj] = useState<File | null>(null);
   const [wordFileName, setWordFileName] = useState('');
+  const [wordFileSize, setWordFileSize] = useState<number>(0);
   const [wordFileBase64, setWordFileBase64] = useState<string | undefined>(undefined);
+  const [wordUploadError, setWordUploadError] = useState('');
+
   const [pdfFileName, setPdfFileName] = useState('');
+  const [pdfFileSize, setPdfFileSize] = useState<number>(0);
   const [pdfFileBase64, setPdfFileBase64] = useState<string | undefined>(undefined);
+  const [pdfUploadError, setPdfUploadError] = useState('');
+  const [pdfPreviewBlobUrl, setPdfPreviewBlobUrl] = useState<string | null>(null);
+
+  // Automatic Word -> PDF synced preview state (Requirement #1 & #6)
+  const [convertedPdfBase64, setConvertedPdfBase64] = useState<string | undefined>(undefined);
+  const [convertedPdfBlobUrl, setConvertedPdfBlobUrl] = useState<string | null>(null);
+  const [convertedPageCount, setConvertedPageCount] = useState<number>(0);
+  const [convertingWordToPdf, setConvertingWordToPdf] = useState(false);
+  const [conversionError, setConversionError] = useState('');
+  const [showPreviewPanel, setShowPreviewPanel] = useState(true);
+  const conversionJobRef = useRef(0);
+
   const [formError, setFormError] = useState('');
 
+  // Build Blob URL whenever manual PDF is uploaded
+  useEffect(() => {
+    if (!pdfFileBase64) {
+      setPdfPreviewBlobUrl(null);
+      return;
+    }
+    try {
+      const binStr = atob(pdfFileBase64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      setPdfPreviewBlobUrl(url);
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    } catch {
+      setPdfPreviewBlobUrl(null);
+      return undefined;
+    }
+  }, [pdfFileBase64]);
+
+  // Revoke converted PDF blob URL on replacement/unmount
+  useEffect(() => {
+    return () => {
+      if (convertedPdfBlobUrl) {
+        URL.revokeObjectURL(convertedPdfBlobUrl);
+      }
+    };
+  }, [convertedPdfBlobUrl]);
+
+  const runWordToPdfConversion = useCallback(async (file: File) => {
+    const jobId = ++conversionJobRef.current;
+    setConvertingWordToPdf(true);
+    setConversionError('');
+    setShowPreviewPanel(true);
+
+    try {
+      const result = await convertWordFileToPdf(file);
+      if (conversionJobRef.current !== jobId) return;
+
+      const url = URL.createObjectURL(result.pdfBlob);
+      setConvertedPdfBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+      setConvertedPdfBase64(result.pdfBase64);
+      setConvertedPageCount(result.pageCount);
+      setConversionError('');
+    } catch (err) {
+      if (conversionJobRef.current !== jobId) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal mengonversi file Word ke pratinjau PDF. Silakan coba lagi.';
+      setConvertedPdfBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setConvertedPdfBase64(undefined);
+      setConvertedPageCount(0);
+      setConversionError(msg);
+    } finally {
+      if (conversionJobRef.current === jobId) {
+        setConvertingWordToPdf(false);
+      }
+    }
+  }, []);
+
+  // Sync Word -> PDF automatically whenever Word file is uploaded/replaced and no manual PDF overrides it
+  useEffect(() => {
+    if (!wordFileObj) {
+      conversionJobRef.current++;
+      setConvertingWordToPdf(false);
+      setConversionError('');
+      setConvertedPdfBase64(undefined);
+      setConvertedPageCount(0);
+      setConvertedPdfBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    if (!pdfFileBase64) {
+      void runWordToPdfConversion(wordFileObj);
+    }
+  }, [wordFileObj, pdfFileBase64, runWordToPdfConversion]);
+
+  const policy = useMemo(() => getDocumentWorkflowPolicy(category), [category]);
+  const categoryLabel = getDocumentCategoryLabel(category);
+
   const autoPreview = useMemo(() => {
-    const year = effectiveDate ? new Date(effectiveDate).getFullYear() : new Date().getFullYear();
+    const baseDate = effectiveDate || documentDate || today;
+    const year = new Date(baseDate).getFullYear() || new Date().getFullYear();
     return getNextDocumentNumber(documents, category, effectiveUnit, year);
-  }, [documents, category, effectiveUnit, effectiveDate]);
+  }, [documents, category, effectiveUnit, effectiveDate, documentDate, today]);
 
-  const activeDocNumber =
-    numberingMode === 'manual' && manualDocNumber.trim()
-      ? manualDocNumber.trim()
-      : autoPreview.docNumber;
-
-  // Enforce KANIT-only RBAC for creating regulations
+  // Non-KANIT regular unit staff cannot create regulations
   if (!canCreate) {
     return (
       <div className="glass-panel p-6 sm:p-8 max-w-3xl space-y-4">
@@ -87,51 +236,22 @@ export const DocumentInputTab: React.FC = () => {
           </div>
           <div className="space-y-1.5">
             <h2 className="text-base font-bold text-slate-900">
-              Pembuatan Dokumen Regulasi Khusus Kepala Unit (KANIT)
+              Akses Input Dokumen Terbatas
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-              Sesuai tata kelola pengendalian dokumen Mayapada Hospital Kuningan (MHKN), hanya akun{' '}
-              <strong className="text-slate-900">User dengan jabatan Kepala Unit (KANIT)</strong>{' '}
-              yang berwenang membuat, mengisi formulir SPO, dan mengajukan dokumen regulasi baru
-              untuk unitnya sendiri.
+              Sesuai tata kelola pengendalian dokumen Mayapada Hospital Kuningan (MHKN), penginputan
+              dokumen regulasi dilakukan oleh{' '}
+              <strong className="text-slate-900">Admin QR, Approver (KADEPT/KADIV), atau Kepala Unit (KANIT)</strong>.
+              Akun staf non-KANIT hanya dapat melihat dan mencari dokumen regulasi yang telah dirilis.
             </p>
-            <div className="pt-2 text-xs text-slate-600 space-y-1">
-              {currentUser?.role === 'admin_qr' && (
-                <p>
-                  Peran Anda saat ini: <strong className="text-[#0065A4]">Admin QR</strong> —
-                  berwenang melakukan Review QR, mengembalikan dokumen siap dicetak ke KANIT,
-                  memverifikasi scan PDF bertanda tangan manual, dan merilis Control Copy.
-                </p>
-              )}
-              {currentUser?.role === 'approver' && (
-                <p>
-                  Peran Anda saat ini: <strong className="text-[#008532]">Approver ({currentUser.title})</strong>{' '}
-                  — berwenang memberikan persetujuan alur kerja (atau mengembalikan revisi) untuk
-                  dokumen dari unit wewenang Anda.
-                </p>
-              )}
-              {currentUser?.role === 'user_unit' && (
-                <p>
-                  Peran Anda saat ini: <strong>{currentUser.title} ({currentUser.unit})</strong> —
-                  akun non-KANIT hanya dapat melihat dan mencari dokumen regulasi yang telah dirilis.
-                </p>
-              )}
-            </div>
           </div>
         </div>
 
         <div className="flex flex-wrap gap-2.5 pt-2">
           <button
             type="button"
-            onClick={() => jumpToDocuments('approvals')}
-            className="rounded-full bg-[#0065A4] px-5 py-2 text-xs font-semibold text-white hover:bg-[#004E82]"
-          >
-            Buka Alur Persetujuan Dokumen
-          </button>
-          <button
-            type="button"
             onClick={() => jumpToDocuments('files')}
-            className="rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="rounded-full bg-[#0065A4] px-5 py-2 text-xs font-semibold text-white hover:bg-[#004E82]"
           >
             Lihat Direktori Dokumen
           </button>
@@ -140,36 +260,55 @@ export const DocumentInputTab: React.FC = () => {
     );
   }
 
-  const handleDownloadTemplate = () => {
-    const html = generateTemplateDocumentHtml(category, activeDocNumber, title, effectiveUnit);
-    const blob = new Blob([html], { type: 'application/msword;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = window.document.createElement('a');
-    link.href = url;
-    link.download = `Template_${category.replace(/\s+/g, '_')}_${effectiveUnit.replace('/', '_')}.doc`;
-    window.document.body.appendChild(link);
-    link.click();
-    window.document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+  const handleDownloadTemplate = async () => {
+    setDownloadingTemplate(true);
+    try {
+      const fileName = await downloadOfficialTemplateDocx({
+        category,
+        subcategory: category === 'Pedoman' ? pedomanSubcategory : undefined,
+        unit: effectiveUnit,
+        title: title.trim() || undefined,
+        docNumber: canEditDocNumber ? manualDocNumber.trim() || undefined : undefined,
+        programPicName: programPicName.trim() || picInputName.trim() || undefined,
+      });
 
-    addToast({
-      type: 'info',
-      title: `Template ${category} Diunduh`,
-      description: `Format resmi Mayapada Hospital Kuningan (${activeDocNumber}) siap diisi.`,
-    });
+      addToast({
+        type: 'success',
+        title: `Template Resmi ${category === 'Pedoman' ? pedomanSubcategory : categoryLabel} (.docx) Diunduh`,
+        description: `${fileName} siap dibuka dan diedit langsung di Microsoft Word.`,
+      });
+    } catch {
+      addToast({
+        type: 'error',
+        title: 'Gagal Mengunduh Template Word',
+        description: 'Terjadi kendala saat menyiapkan berkas .docx resmi MHKN. Silakan coba lagi.',
+      });
+    } finally {
+      setDownloadingTemplate(false);
+    }
   };
 
   const handleWordFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input value so re-uploading the same filename triggers onChange
+    e.target.value = '';
     if (!file) return;
-    const lower = file.name.toLowerCase();
-    if (!lower.endsWith('.docx') && !lower.endsWith('.doc')) {
-      setFormError('Berkas Word wajib berformat .docx atau .doc.');
+
+    const validation = validateUploadFile(file, 'word');
+    if (!validation.ok) {
+      setWordUploadError(validation.error ?? 'Format file Word tidak valid.');
+      setFormError(validation.error ?? 'Format file Word tidak valid.');
       return;
     }
+
+    setWordUploadError('');
     setFormError('');
+    setWordFileObj(file);
     setWordFileName(file.name);
-    if (file.size <= 2_500_000) {
+    setWordFileSize(file.size);
+    setShowPreviewPanel(true);
+
+    if (file.size <= 8_000_000) {
       const reader = new FileReader();
       reader.onload = () => {
         if (typeof reader.result === 'string') {
@@ -184,71 +323,197 @@ export const DocumentInputTab: React.FC = () => {
 
   const handlePdfFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const lower = file.name.toLowerCase();
-    if (!lower.endsWith('.pdf')) {
-      setFormError('Berkas PDF wajib berformat .pdf.');
+
+    const validation = validateUploadFile(file, 'pdf');
+    if (!validation.ok) {
+      setPdfUploadError(validation.error ?? 'Format file PDF tidak valid.');
+      setFormError(validation.error ?? 'Format file PDF tidak valid.');
       return;
     }
+
+    setPdfUploadError('');
     setFormError('');
     setPdfFileName(file.name);
-    if (file.size <= 2_500_000) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          const base64 = reader.result.split(',')[1];
-          setPdfFileBase64(base64);
-        }
-      };
-      reader.readAsDataURL(file);
-    } else {
-      setPdfFileBase64(undefined);
+    setPdfFileSize(file.size);
+    setShowPreviewPanel(true);
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        const base64 = reader.result.split(',')[1];
+        setPdfFileBase64(base64);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveWordFile = () => {
+    conversionJobRef.current++;
+    setWordFileObj(null);
+    setWordFileName('');
+    setWordFileSize(0);
+    setWordFileBase64(undefined);
+    setWordUploadError('');
+    setConvertingWordToPdf(false);
+    setConversionError('');
+    setConvertedPdfBase64(undefined);
+    setConvertedPageCount(0);
+    setConvertedPdfBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  };
+
+  const handleRemovePdfFile = () => {
+    setPdfFileName('');
+    setPdfFileSize(0);
+    setPdfFileBase64(undefined);
+    setPdfUploadError('');
+  };
+
+  const resetFormFields = () => {
+    conversionJobRef.current++;
+    setTitle('');
+    setManualDocNumber('');
+    setRevisionNumber('00');
+    setAdditionalNotes('');
+    setExpiryDate('');
+    setWordFileObj(null);
+    setWordFileName('');
+    setWordFileSize(0);
+    setWordFileBase64(undefined);
+    setWordUploadError('');
+    setPdfFileName('');
+    setPdfFileSize(0);
+    setPdfFileBase64(undefined);
+    setPdfUploadError('');
+    setConvertingWordToPdf(false);
+    setConversionError('');
+    setConvertedPdfBase64(undefined);
+    setConvertedPageCount(0);
+    setConvertedPdfBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setFormError('');
+  };
+
+  const handleSubmitSpoMigrasi = (saveAsDraft: boolean) => {
+    setFormError('');
+    if (!title.trim()) {
+      setFormError('Nama / Judul SPO wajib diisi.');
+      return;
     }
+    if (canEditDocNumber && !manualDocNumber.trim()) {
+      setFormError('Nomor SPO lama wajib diisi oleh Admin QR untuk proses SPO Migrasi.');
+      return;
+    }
+    if (!saveAsDraft && (!wordFileName.trim() || !pdfFileName.trim())) {
+      setFormError(
+        'Pengajuan SPO Migrasi wajib melampirkan berkas Word (.doc/.docx) dan PDF (.pdf).'
+      );
+      return;
+    }
+
+    const syncedWordName = wordFileName
+      ? buildTitleSyncedFileName(title.trim(), wordFileName, '.docx')
+      : undefined;
+    const syncedPdfName = pdfFileName
+      ? buildTitleSyncedFileName(title.trim(), pdfFileName, '.pdf')
+      : undefined;
+
+    const res = createDocument({
+      inputType: 'migrasi',
+      category: 'SPO',
+      unit: effectiveUnit,
+      title: title.trim(),
+      description:
+        additionalNotes.trim() ||
+        `Migrasi SPO Lama (${canEditDocNumber ? manualDocNumber.trim() : PENDING_DOC_NUMBER_LABEL}, Rev. ${revisionNumber.trim() || '00'}) — Unit ${effectiveUnit}`,
+      additionalNotes: additionalNotes.trim() || undefined,
+      tags: ['spo', 'migrasi', effectiveUnit.toLowerCase()],
+      manualDocNumber: canEditDocNumber ? manualDocNumber.trim() : undefined,
+      revisionNumber: revisionNumber.trim() || '00',
+      documentDate: documentDate || today,
+      effectiveDate: effectiveDate || documentDate || today,
+      expiryDate: canEditExpiry ? expiryDate : '',
+      wordFileName: syncedWordName,
+      wordFileBase64,
+      pdfFileName: syncedPdfName,
+      pdfFileBase64,
+      assignedApproverUnit: unitApprover?.name ?? `Kadept / Kadiv Pembina ${effectiveUnit}`,
+      picInputName: picInputName.trim() || currentUser?.name || '',
+      saveAsDraft,
+    });
+
+    if (!res.ok) {
+      setFormError(res.error ?? 'Gagal menyimpan SPO Migrasi.');
+      return;
+    }
+
+    resetFormFields();
+    jumpToDocuments('approvals');
   };
 
   const handleSubmitNonSpo = (saveAsDraft: boolean) => {
     setFormError('');
     if (!title.trim()) {
-      setFormError('Nama dokumen wajib diisi.');
+      setFormError(`Nama / Judul ${categoryLabel} wajib diisi.`);
       return;
     }
-    if (!description.trim()) {
-      setFormError('Ringkasan / ruang lingkup isi dokumen wajib diisi.');
-      return;
-    }
-    if (numberingMode === 'manual' && !manualDocNumber.trim()) {
-      setFormError('Masukkan nomor dokumen lama saat menggunakan mode penomoran manual.');
-      return;
-    }
-    if (!saveAsDraft && (!wordFileName.trim() || !pdfFileName.trim())) {
+    if (!saveAsDraft && !wordFileName.trim() && !pdfFileName.trim()) {
       setFormError(
-        'Setiap pengajuan dokumen regulasi wajib melampirkan KEDUA berkas sekaligus: Word (.docx) dan PDF (.pdf).'
+        `Unggah minimal satu berkas — Word (.docx/.doc), PDF (.pdf), atau keduanya — untuk mengajukan ${categoryLabel}.`
       );
       return;
     }
 
-    const tags = tagsText
-      .split(',')
-      .map((t) => t.trim().toLowerCase())
-      .filter(Boolean);
+    const needsProgramPic = category === 'Program Kerja' || category === 'Laporan Evaluasi';
+    if (needsProgramPic && !saveAsDraft && !programPicName.trim()) {
+      setFormError(`Nama Ketua Program / PIC wajib diisi untuk ${categoryLabel}.`);
+      return;
+    }
+
+    const subcat = category === 'Pedoman' ? pedomanSubcategory : undefined;
+    const syncedWordName = wordFileName
+      ? buildTitleSyncedFileName(title.trim(), wordFileName, '.docx')
+      : undefined;
+
+    // Prioritize manually uploaded PDF; otherwise persist synced auto-converted PDF from Word
+    const effectivePdfBase64 = pdfFileBase64 || convertedPdfBase64;
+    const rawPdfName = pdfFileName || (effectivePdfBase64 && wordFileName ? wordFileName.replace(/\.(docx?|DOCX?)$/, '.pdf') : '');
+    const syncedPdfName = rawPdfName
+      ? buildTitleSyncedFileName(title.trim(), rawPdfName, '.pdf')
+      : undefined;
 
     const res = createDocument({
-      inputType,
+      inputType: nonSpoInputType,
       category,
+      documentSubcategory: subcat,
       unit: effectiveUnit,
-      title,
-      description,
-      tags: tags.length > 0 ? tags : [category.toLowerCase(), effectiveUnit.toLowerCase()],
-      manualDocNumber: numberingMode === 'manual' ? manualDocNumber.trim() : undefined,
-      externalLink: externalLink.trim() || undefined,
-      effectiveDate,
-      expiryDate,
-      wordFileName: wordFileName || undefined,
+      title: title.trim(),
+      description:
+        additionalNotes.trim() ||
+        `${subcat ?? categoryLabel} Unit ${effectiveUnit} — Mayapada Hospital Kuningan`,
+      additionalNotes: additionalNotes.trim() || undefined,
+      tags: [
+        category.toLowerCase(),
+        ...(subcat ? [subcat.toLowerCase()] : []),
+        effectiveUnit.toLowerCase(),
+      ],
+      manualDocNumber: canEditDocNumber ? manualDocNumber.trim() || undefined : undefined,
+      documentDate: documentDate || today,
+      effectiveDate: effectiveDate || documentDate || today,
+      expiryDate: canEditExpiry ? expiryDate : '',
+      wordFileName: syncedWordName,
       wordFileBase64,
-      pdfFileName: pdfFileName || undefined,
-      pdfFileBase64,
-      assignedApproverUnit:
-        assignedApproverUnit.trim() || `Kadept / Kadiv Pembina ${effectiveUnit}`,
+      pdfFileName: syncedPdfName,
+      pdfFileBase64: effectivePdfBase64,
+      assignedApproverUnit: unitApprover?.name ?? `Kadept / Kadiv Pembina ${effectiveUnit}`,
+      picInputName: picInputName.trim() || currentUser?.name || '',
+      programPicName: needsProgramPic ? programPicName.trim() || picInputName.trim() : undefined,
       saveAsDraft,
     });
 
@@ -257,38 +522,175 @@ export const DocumentInputTab: React.FC = () => {
       return;
     }
 
-    setTitle('');
-    setDescription('');
-    setTagsText('');
-    setExternalLink('');
-    setManualDocNumber('');
-    setWordFileName('');
-    setWordFileBase64(undefined);
-    setPdfFileName('');
-    setPdfFileBase64(undefined);
+    resetFormFields();
     jumpToDocuments('approvals');
   };
 
+  // Shared Synced PDF Preview Panel (Requirement #1 & #6)
+  const renderSyncedPdfPreviewPanel = () => {
+    const hasUploadedPdf = Boolean(pdfPreviewBlobUrl && pdfFileName);
+    const hasWord = Boolean(wordFileObj || wordFileName);
+    if (!hasUploadedPdf && !hasWord) return null;
+
+    const activeUrl = hasUploadedPdf ? pdfPreviewBlobUrl : convertedPdfBlobUrl;
+    const sourceBadge = hasUploadedPdf
+      ? 'Sumber: File PDF yang Diunggah'
+      : convertedPdfBlobUrl
+      ? `Sumber: Sinkron Otomatis dari Word (${convertedPageCount} hal.)`
+      : 'Sumber: Konversi Otomatis dari Word';
+
+    const displayFileName = hasUploadedPdf
+      ? title.trim()
+        ? buildTitleSyncedFileName(title.trim(), pdfFileName, '.pdf')
+        : pdfFileName
+      : title.trim()
+      ? buildTitleSyncedFileName(title.trim(), wordFileName, '.pdf')
+      : wordFileName.replace(/\.(docx?|DOCX?)$/, '.pdf');
+
+    return (
+      <div className="rounded-2xl border border-[#0065A4]/25 bg-white overflow-hidden shadow-xs">
+        <div className="px-4 py-2.5 border-b border-slate-200/80 bg-[#F0F6FC]/75 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Eye className="w-4 h-4 text-[#0065A4] shrink-0" />
+            <span className="font-bold text-slate-900">Pratinjau PDF</span>
+            <span className="rounded-full border border-[#0065A4]/20 bg-white px-2.5 py-0.5 text-[10.5px] font-semibold text-[#004E82]">
+              {sourceBadge}
+            </span>
+            <span className="font-mono text-[11px] text-slate-600 truncate max-w-[260px]">
+              {displayFileName}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {!hasUploadedPdf && wordFileObj && !convertingWordToPdf && (
+              <button
+                type="button"
+                onClick={() => void runWordToPdfConversion(wordFileObj)}
+                className="inline-flex items-center gap-1 rounded-full border border-[#0065A4]/25 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Sinkron Ulang</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowPreviewPanel((prev) => !prev)}
+              className="rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              {showPreviewPanel ? 'Sembunyikan' : 'Tampilkan'}
+            </button>
+          </div>
+        </div>
+
+        {showPreviewPanel && (
+          <div>
+            {!hasUploadedPdf && convertingWordToPdf ? (
+              <div className="py-14 px-6 flex flex-col items-center justify-center gap-3 text-center bg-slate-50/70">
+                <div className="w-11 h-11 rounded-2xl bg-[#0065A4]/10 border border-[#0065A4]/20 flex items-center justify-center">
+                  <Loader2 className="w-5 h-5 text-[#0065A4] animate-spin" />
+                </div>
+                <div>
+                  <p className="text-sm font-bold text-slate-900">Memproses pratinjau...</p>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Mengonversi file Word (<span className="font-mono">{wordFileName}</span>) ke PDF
+                    sesuai tata letak dan format aslinya.
+                  </p>
+                </div>
+              </div>
+            ) : !hasUploadedPdf && conversionError ? (
+              <div className="p-5 bg-rose-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-bold text-rose-900">
+                      Gagal Memproses Pratinjau PDF dari File Word
+                    </p>
+                    <p className="text-xs text-rose-700 leading-relaxed">{conversionError}</p>
+                  </div>
+                </div>
+                {wordFileObj && (
+                  <button
+                    type="button"
+                    onClick={() => void runWordToPdfConversion(wordFileObj)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Coba Lagi</span>
+                  </button>
+                )}
+              </div>
+            ) : activeUrl ? (
+              <iframe
+                title={`Pratinjau PDF ${displayFileName}`}
+                src={activeUrl}
+                className="w-full h-[500px] bg-slate-100"
+              />
+            ) : (
+              <div className="py-10 px-4 text-center text-xs text-slate-500">
+                Menyiapkan pratinjau PDF dokumen...
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const roleBadgeLabel =
+    currentUser?.role === 'admin_qr'
+      ? 'Admin QR'
+      : currentUser?.role === 'approver'
+      ? 'Approver (KADEPT / KADIV)'
+      : 'Kepala Unit (KANIT)';
+
   return (
-    <div className="space-y-6 max-w-5xl">
-      {/* Category Selector & SPO Mode Switch */}
+    <div className="w-full max-w-5xl min-w-0 space-y-6">
+      {/* Category Selector & Unit Ownership Bar (Identical across Admin QR, Approver, KANIT) */}
       <section className="glass-panel p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              Pilih Kategori Dokumen Regulasi · Unit {effectiveUnit}
+              Input Dokumen Regulasi · Unit {effectiveUnit}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Login KANIT: <strong className="text-slate-700">{currentUser?.name}</strong> (
-              {currentUser?.title}). Untuk kategori <strong>SPO</strong>, Anda dapat menyusun
-              langsung via Formulir SPO Resmi MHKN yang otomatis membuat berkas Word (.docx) &amp;
-              PDF (.pdf).
+              Akun Aktif: <strong className="text-slate-700">{currentUser?.name}</strong> ({roleBadgeLabel}).
+              {currentUser?.role === 'approver' && (
+                <>
+                  {' '}
+                  Wewenang input unit bawahan:{' '}
+                  <strong className="text-[#0065A4]">{allowedUnits.join(', ')}</strong>.
+                </>
+              )}
+              {' '}Seluruh kategori dokumen tetap mengikuti alur review &amp; pengesahan resmi MHKN.
             </p>
           </div>
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4]/10 border border-[#0065A4]/20 px-3 py-1 text-xs font-semibold text-[#004E82] whitespace-nowrap shrink-0">
-            <Lock className="w-3.5 h-3.5" />
-            <span>Unit {effectiveUnit}</span>
-          </span>
+
+          {allowedUnits.length > 1 ? (
+            <div className="flex items-center gap-2 shrink-0">
+              <label
+                htmlFor="input-unit-select"
+                className="text-xs font-semibold text-slate-600 whitespace-nowrap"
+              >
+                Unit Pemilik:
+              </label>
+              <select
+                id="input-unit-select"
+                value={effectiveUnit}
+                onChange={(e) => setSelectedUnit(e.target.value as HospitalUnit)}
+                className="rounded-full border border-[#0065A4]/30 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#004E82] focus:border-[#0065A4] focus:outline-none"
+              >
+                {allowedUnits.map((u) => (
+                  <option key={u} value={u}>
+                    Unit {u}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4]/10 border border-[#0065A4]/20 px-3 py-1 text-xs font-semibold text-[#004E82] whitespace-nowrap shrink-0">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Unit {effectiveUnit}</span>
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -301,6 +703,8 @@ export const DocumentInputTab: React.FC = () => {
                 onClick={() => {
                   setCategory(cat);
                   setFormError('');
+                  setWordUploadError('');
+                  setPdfUploadError('');
                 }}
                 className={`rounded-full px-4 py-2 text-xs font-semibold border transition-all ${
                   isSelected
@@ -308,380 +712,629 @@ export const DocumentInputTab: React.FC = () => {
                     : 'bg-white/80 text-slate-700 border-slate-200 hover:border-[#0065A4]/40 hover:text-[#0065A4]'
                 }`}
               >
-                {cat}
+                {getDocumentCategoryLabel(cat)}
               </button>
             );
           })}
         </div>
 
-        {category === 'SPO' && (
+        {/* SPO-specific 2-mode switch: SPO Baru vs SPO Migrasi */}
+        {category === 'SPO' ? (
           <div className="pt-2 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setSpoInputMode('builder')}
+              onClick={() => {
+                setSpoInputMode('builder');
+                setFormError('');
+              }}
               className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold border transition-all ${
                 spoInputMode === 'builder'
                   ? 'bg-[#00A63E]/12 text-[#007E2E] border-[#00A63E]/30'
-                  : 'bg-white/75 text-slate-600 border-slate-200'
+                  : 'bg-white/75 text-slate-600 border-slate-200 hover:border-slate-300'
               }`}
             >
               <FileText className="w-3.5 h-3.5" />
-              <span>Formulir Penyusunan SPO Langsung (Otomatis Word &amp; PDF)</span>
+              <span>SPO Baru (Formulir SPO Resmi · Otomatis Word &amp; PDF)</span>
             </button>
             <button
               type="button"
-              onClick={() => setSpoInputMode('upload')}
+              onClick={() => {
+                setSpoInputMode('migrasi');
+                setFormError('');
+              }}
               className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold border transition-all ${
-                spoInputMode === 'upload'
+                spoInputMode === 'migrasi'
                   ? 'bg-[#0065A4]/12 text-[#004E82] border-[#0065A4]/30'
-                  : 'bg-white/75 text-slate-600 border-slate-200'
+                  : 'bg-white/75 text-slate-600 border-slate-200 hover:border-slate-300'
               }`}
             >
               <FileUp className="w-3.5 h-3.5" />
-              <span>Unggah Pasangan Berkas Word + PDF (SPO Lama / Migrasi)</span>
+              <span>SPO Migrasi (Upload Dokumen SPO Lama)</span>
             </button>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-[#0065A4]/15 bg-[#F0F6FC]/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+            <div className="flex items-center gap-2">
+              <Info className="w-4 h-4 text-[#0065A4] shrink-0" />
+              <span>
+                <strong>{categoryLabel}:</strong> {policy.workflowSummary}
+              </span>
+            </div>
+            <span className="rounded-full bg-white border border-slate-200 px-2.5 py-0.5 text-[11px] font-semibold text-[#004E82]">
+              {policy.signatureSummary}
+            </span>
           </div>
         )}
       </section>
 
-      {/* DIRECT SPO BUILDER MODE */}
-      {category === 'SPO' && spoInputMode === 'builder' ? (
-        <SpoBuilderForm />
-      ) : (
-        /* STANDARD REGULATION UPLOAD FORM (Enforcing Dual Word + PDF & 3 Manual Signatures) */
-        <div className="space-y-6">
-          {/* Step 1: Klasifikasi & Penomoran */}
-          <section className="glass-panel p-5 sm:p-6 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-              <div>
-                <h2 className="text-base font-bold text-slate-900">
-                  1. Klasifikasi, Penomoran &amp; Template ({category})
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Pilih dokumen baru atau migrasi dokumen lama. Nomor otomatis melanjutkan urutan
-                  terakhir unit.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleDownloadTemplate}
-                className="inline-flex items-center gap-2 rounded-full border border-[#0065A4]/30 bg-[#0065A4]/10 px-4 py-2 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4]/15 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-4 h-4" />
-                <span>Unduh Template {category}</span>
-              </button>
+      {/* MODE A: DIRECT SPO BUILDER (SPO BARU — Unchanged) */}
+      {category === 'SPO' && spoInputMode === 'builder' && (
+        <SpoBuilderForm selectedUnit={effectiveUnit} />
+      )}
+
+      {/* MODE B: SPO MIGRASI (Unchanged flow + Synced Word->PDF Preview) */}
+      {category === 'SPO' && spoInputMode === 'migrasi' && (
+        <section className="glass-panel p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Migrasi Dokumen SPO Lama · Unit {effectiveUnit}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Khusus untuk digitalisasi &amp; migrasi SPO lama yang telah memiliki nomor dokumen
+                eksisting. Untuk pembuatan SPO baru, gunakan tab <strong>SPO Baru</strong> di atas.
+              </p>
             </div>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-[11px] font-semibold text-amber-800 whitespace-nowrap shrink-0">
+              Mode Migrasi SPO Lama
+            </span>
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setInputType('baru');
-                  setNumberingMode('auto');
-                }}
-                className={`text-left rounded-2xl border p-4 transition-all ${
-                  inputType === 'baru'
-                    ? 'border-[#0065A4] bg-[#0065A4]/8 shadow-[0_6px_18px_rgba(0,101,164,0.10)]'
-                    : 'border-white/80 bg-white/60 hover:bg-white/90'
-                }`}
-              >
-                <p className="text-sm font-semibold text-slate-900">Dokumen Baru</p>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  Penyusunan regulasi baru yang otomatis melanjutkan nomor urut terakhir unit.
-                </p>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setInputType('migrasi');
-                  setNumberingMode('manual');
-                }}
-                className={`text-left rounded-2xl border p-4 transition-all ${
-                  inputType === 'migrasi'
-                    ? 'border-[#0065A4] bg-[#0065A4]/8 shadow-[0_6px_18px_rgba(0,101,164,0.10)]'
-                    : 'border-white/80 bg-white/60 hover:bg-white/90'
-                }`}
-              >
-                <p className="text-sm font-semibold text-slate-900">
-                  Migrasi Dokumen Lama (Masih Berlaku)
-                </p>
-                <p className="mt-0.5 text-xs text-slate-600">
-                  Digitalisasi dokumen eksisting dengan nomor lama; nomor berikutnya otomatis
-                  melanjutkan urutan tersebut.
-                </p>
-              </button>
-            </div>
-
-            <div className="space-y-2.5 pt-1">
-              <div className="flex flex-wrap items-center gap-4">
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
-                  <input
-                    type="radio"
-                    name="numberingMode"
-                    checked={numberingMode === 'auto'}
-                    onChange={() => setNumberingMode('auto')}
-                    className="accent-[#0065A4]"
-                  />
-                  <span>Otomatis lanjutkan nomor terakhir</span>
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
-                  <input
-                    type="radio"
-                    name="numberingMode"
-                    checked={numberingMode === 'manual'}
-                    onChange={() => setNumberingMode('manual')}
-                    className="accent-[#0065A4]"
-                  />
-                  <span>Input nomor dokumen lama secara manual</span>
-                </label>
-              </div>
-
-              {numberingMode === 'auto' ? (
-                <div className="rounded-2xl border border-[#0065A4]/15 bg-[#F0F6FC]/75 px-4 py-3 flex items-center justify-between gap-2">
-                  <span className="text-xs text-slate-600">Nomor dokumen otomatis berikutnya:</span>
-                  <span className="font-mono text-sm font-bold text-[#0065A4]">
-                    {autoPreview.docNumber}
-                  </span>
-                </div>
-              ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-2">
+              <label htmlFor="spo-mig-number" className="block text-xs font-semibold text-slate-700">
+                Nomor Dokumen SPO{' '}
+                {canEditDocNumber ? (
+                  <span className="text-rose-600">*</span>
+                ) : (
+                  <span className="text-slate-400 font-normal">(Khusus Admin QR)</span>
+                )}
+              </label>
+              {canEditDocNumber ? (
                 <input
+                  id="spo-mig-number"
                   type="text"
                   value={manualDocNumber}
                   onChange={(e) => setManualDocNumber(e.target.value)}
-                  placeholder="045/KEB/IGD/MHKN/2026"
-                  className="w-full rounded-xl border border-slate-200/90 bg-white/85 px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-                />
-              )}
-            </div>
-          </section>
-
-          {/* Step 2: Informasi Umum */}
-          <section className="glass-panel p-5 sm:p-6 space-y-4">
-            <h2 className="text-base font-bold text-slate-900 pb-3 border-b border-slate-100">
-              2. Informasi Umum Dokumen
-            </h2>
-
-            <div>
-              <label htmlFor="doc-title" className="block text-xs font-semibold text-slate-700">
-                Nama / Judul Dokumen <span className="text-rose-600">*</span>
-              </label>
-              <input
-                id="doc-title"
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder={`Contoh: ${category} Unit ${effectiveUnit} Mayapada Hospital Kuningan`}
-                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="doc-desc" className="block text-xs font-semibold text-slate-700">
-                Ringkasan / Ruang Lingkup <span className="text-rose-600">*</span>
-              </label>
-              <textarea
-                id="doc-desc"
-                rows={3}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Jelaskan tujuan, sasaran unit, dan ruang lingkup regulasi..."
-                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label htmlFor="doc-tags" className="block text-xs font-semibold text-slate-700">
-                  Kata Kunci Insiden (pisahkan dengan koma)
-                </label>
-                <input
-                  id="doc-tags"
-                  type="text"
-                  value={tagsText}
-                  onChange={(e) => setTagsText(e.target.value)}
-                  placeholder="keselamatan pasien, mutu, akreditasi"
-                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="doc-link" className="block text-xs font-semibold text-slate-700">
-                  Link Google Drive / Eksternal (Opsional)
-                </label>
-                <input
-                  id="doc-link"
-                  type="url"
-                  value={externalLink}
-                  onChange={(e) => setExternalLink(e.target.value)}
-                  placeholder="https://drive.google.com/..."
-                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label htmlFor="doc-effective" className="block text-xs font-semibold text-slate-700">
-                  Tanggal Mulai Berlaku
-                </label>
-                <input
-                  id="doc-effective"
-                  type="date"
-                  value={effectiveDate}
-                  onChange={(e) => setEffectiveDate(e.target.value)}
+                  placeholder="Contoh: SPO/MHKN/IGD/012-01"
                   className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
                 />
-              </div>
+              ) : (
+                <div className="mt-1.5 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/75 px-3.5 py-2 text-xs text-amber-900">
+                  <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <span>
+                    <strong className="font-mono">{PENDING_DOC_NUMBER_LABEL}</strong> — Nomor
+                    dokumen resmi diisi khusus oleh Admin QR pada tahap Review QR.
+                  </span>
+                </div>
+              )}
+            </div>
 
-              <div>
-                <label htmlFor="doc-expiry" className="block text-xs font-semibold text-slate-700">
-                  Tanggal Kedaluwarsa (Masa Berlaku)
-                </label>
+            <div>
+              <label htmlFor="spo-mig-rev" className="block text-xs font-semibold text-slate-700">
+                Nomor Revisi
+              </label>
+              <input
+                id="spo-mig-rev"
+                type="text"
+                value={revisionNumber}
+                onChange={(e) => setRevisionNumber(e.target.value)}
+                placeholder="00 / 01 / 02"
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="spo-mig-title" className="block text-xs font-semibold text-slate-700">
+              Nama / Judul SPO <span className="text-rose-600">*</span>
+            </label>
+            <input
+              id="spo-mig-title"
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder={`Contoh: SPO Pelayanan Unit ${effectiveUnit}`}
+              className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label htmlFor="spo-mig-effective" className="block text-xs font-semibold text-slate-700">
+                Tanggal Terbit / Efektif
+              </label>
+              <input
+                id="spo-mig-effective"
+                type="date"
+                value={effectiveDate}
+                onChange={(e) => setEffectiveDate(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="spo-mig-expiry" className="block text-xs font-semibold text-slate-700">
+                Tanggal Kadaluarsa{' '}
+                {!canEditExpiry && <span className="text-slate-400 font-normal">(Khusus Admin QR)</span>}
+              </label>
+              {canEditExpiry ? (
                 <input
-                  id="doc-expiry"
+                  id="spo-mig-expiry"
                   type="date"
                   value={expiryDate}
                   onChange={(e) => setExpiryDate(e.target.value)}
                   className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
                 />
+              ) : (
+                <div className="mt-1.5 flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
+                  <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>Belum ditetapkan oleh Admin QR</span>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="spo-mig-pic" className="block text-xs font-bold text-slate-800">
+                PIC PENGINPUT DOKUMEN <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id="spo-mig-pic"
+                type="text"
+                value={picInputName}
+                onChange={(e) => setPicInputName(e.target.value)}
+                placeholder="Contoh: Nama Lengkap, S.Kep., Ners."
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+              <p className="mt-1 text-[10px] text-slate-500 leading-snug">
+                Masukkan nama lengkap penginput sesuai jabatan atau posisi yang bersangkutan, termasuk gelar jika ada.
+              </p>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="spo-mig-notes" className="block text-xs font-semibold text-slate-700">
+              Catatan Migrasi (Opsional)
+            </label>
+            <textarea
+              id="spo-mig-notes"
+              rows={2}
+              value={additionalNotes}
+              onChange={(e) => setAdditionalNotes(e.target.value)}
+              placeholder="Catatan singkat riwayat perubahan atau konteks migrasi SPO lama..."
+              className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+            />
+          </div>
+
+          {/* Dual Word + PDF upload for SPO Migration */}
+          <div className="space-y-3 pt-1">
+            <p className="text-xs font-bold text-slate-800">
+              Upload Berkas SPO Migrasi (Word .docx + PDF .pdf) <span className="text-rose-600">*</span>
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="rounded-2xl border border-dashed border-[#0065A4]/35 bg-[#F0F6FC]/70 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <FileSpreadsheet className="w-5 h-5 text-[#0065A4] shrink-0" />
+                    <div>
+                      <p className="text-xs font-bold text-slate-900">1. Berkas Word (.doc / .docx) *</p>
+                      <p className="text-[11px] text-slate-500">Format: .docx / .doc · Maks. {MAX_UPLOAD_FILE_LABEL}</p>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/25 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white cursor-pointer transition-colors whitespace-nowrap">
+                    <FileUp className="w-3.5 h-3.5" />
+                    <span>{wordFileName ? 'Ganti Word' : 'Pilih Word'}</span>
+                    <input
+                      type="file"
+                      accept=".docx,.doc"
+                      onChange={handleWordFileChange}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+                {wordUploadError && (
+                  <p className="text-[11px] font-medium text-rose-700">{wordUploadError}</p>
+                )}
+                {wordFileName && (
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs text-[#007E2E] font-mono flex items-center gap-1.5 truncate">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#00A63E] shrink-0" />
+                      <span className="truncate">{wordFileName}</span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRemoveWordFile}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-rose-600 shrink-0"
+                    >
+                      Hapus
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-dashed border-[#00A63E]/35 bg-emerald-50/40 p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <FileText className="w-5 h-5 text-[#00A63E] shrink-0" />
+                    <div>
+                      <p className="text-xs font-bold text-slate-900">2. Berkas PDF (.pdf) *</p>
+                      <p className="text-[11px] text-slate-500">Format: .pdf · Maks. {MAX_UPLOAD_FILE_LABEL}</p>
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 rounded-full border border-[#00A63E]/25 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#007E2E] hover:bg-[#00A63E] hover:text-white cursor-pointer transition-colors whitespace-nowrap">
+                    <FileUp className="w-3.5 h-3.5" />
+                    <span>{pdfFileName ? 'Ganti PDF' : 'Pilih PDF'}</span>
+                    <input
+                      type="file"
+                      accept=".pdf"
+                      onChange={handlePdfFileChange}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+                {pdfUploadError && (
+                  <p className="text-[11px] font-medium text-rose-700">{pdfUploadError}</p>
+                )}
+                {pdfFileName && (
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs text-[#007E2E] font-mono flex items-center gap-1.5 truncate">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#00A63E] shrink-0" />
+                      <span className="truncate">
+                        {title.trim()
+                          ? buildTitleSyncedFileName(title.trim(), pdfFileName, '.pdf')
+                          : pdfFileName}
+                      </span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRemovePdfFile}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-rose-600 shrink-0"
+                    >
+                      Hapus
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
-          </section>
 
-          {/* Step 3: Persyaratan Alur Persetujuan (3 Manual Signatures — NO E-Sign / NO Signature Barcode) & Dual Word+PDF Upload */}
-          <section className="glass-panel p-5 sm:p-6 space-y-5">
-            <div className="pb-3 border-b border-slate-100">
+            {renderSyncedPdfPreviewPanel()}
+          </div>
+
+          {isApproverUser && (
+            <div className="rounded-2xl border border-[#0065A4]/20 bg-[#F0F6FC]/80 px-4 py-2.5 flex items-center gap-2 text-xs text-[#004E82]">
+              <Info className="w-4 h-4 shrink-0 text-[#0065A4]" />
+              <span>
+                Anda menginput menggunakan akun <strong>Approver (KADEPT / KADIV)</strong>. Dokumen
+                akan langsung masuk ke tahap <strong>Review QR / Admin</strong> tanpa melewati
+                review KADEPT/KADIV ulang.
+              </span>
+            </div>
+          )}
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs font-medium text-rose-700"
+            >
+              {formError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => handleSubmitSpoMigrasi(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Save className="w-4 h-4" />
+              <span>Simpan Draft</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSubmitSpoMigrasi(false)}
+              className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-6 py-2.5 text-sm font-semibold text-white hover:opacity-95 shadow-[0_10px_24px_rgba(0,101,164,0.28)] transition-all whitespace-nowrap"
+            >
+              <Send className="w-4 h-4" />
+              <span>{isApproverUser ? 'Kirim SPO Langsung ke Review QR' : 'Ajukan SPO Migrasi'}</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* MODE C: NON-SPO FORM (Metadata Umum + Upload Word & Upload PDF side-by-side + Synced PDF Preview) */}
+      {category !== 'SPO' && (
+        <section className="glass-panel p-5 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+            <div>
               <h2 className="text-base font-bold text-slate-900">
-                3. Persyaratan Alur Persetujuan &amp; Unggah Pasangan Berkas (Word + PDF)
+                Form Input {categoryLabel} · Unit {effectiveUnit}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Sistem tidak menggunakan tanda tangan elektronik atau barcode tanda tangan. Seluruh
-                tanda tangan dilakukan secara manual pada dokumen cetak setelah disetujui QR, lalu
-                dipindai dan diunggah kembali sebagai PDF.
+                Lengkapi metadata singkat di bawah lalu unggah berkas Word, PDF, atau keduanya.
+                Pratinjau PDF otomatis menampilkan file PDF yang diunggah atau hasil konversi langsung dari Word.
               </p>
             </div>
-
-            {/* 3 Mandatory Manual Signature Requirements */}
-            <div className="space-y-3">
-              <p className="text-xs font-bold text-slate-800">
-                Persyaratan Tiga Tanda Tangan Manual (Wajib Diverifikasi pada Scan PDF Sebelum Rilis):
-              </p>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {[
-                  {
-                    step: '1',
-                    role: 'Kepala Unit (KANIT)',
-                    person: currentUser?.name ?? `Kanit ${effectiveUnit}`,
-                    status: 'Belum Diproses',
-                  },
-                  {
-                    step: '2',
-                    role: 'Kepala Departemen / Divisi (KADEPT / KADIV)',
-                    person: assignedApproverUnit,
-                    status: 'Belum Diproses',
-                  },
-                  {
-                    step: '3',
-                    role: 'Direktur Rumah Sakit',
-                    person: 'dr. Sari Kusumawardani, Sp.PD, MARS',
-                    status: 'Belum Diproses',
-                  },
-                ].map((sig) => (
-                  <div
-                    key={sig.step}
-                    className="rounded-2xl border border-slate-200/90 bg-white/80 p-3.5 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-[#0065A4]">
-                        {sig.step}. {sig.role}
-                      </span>
-                    </div>
-                    <p className="text-xs font-semibold text-slate-900 truncate">{sig.person}</p>
-                    <span className="inline-flex items-center rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-[10px] font-semibold text-slate-600">
-                      Status: {sig.status}
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <div className="rounded-xl border border-amber-200 bg-amber-50/75 px-3.5 py-2.5 text-xs text-amber-900 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={downloadingTemplate}
+                onClick={() => void handleDownloadTemplate()}
+                className="inline-flex items-center gap-2 rounded-full border border-[#0065A4]/30 bg-[#0065A4]/10 px-4 py-2 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4]/15 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                {downloadingTemplate ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Download className="w-4 h-4" />
+                )}
                 <span>
-                  Status tanda tangan (<em>Belum Diproses</em> → <em>Menunggu Tanda Tangan</em> →{' '}
-                  <em>Sudah Ditandatangani</em>) baru boleh dikonfirmasi oleh Admin QR setelah
-                  memeriksa dokumen PDF hasil scan bertanda tangan manual yang diunggah unit.
+                  Unduh Template {category === 'Pedoman' ? pedomanSubcategory : categoryLabel} (.docx)
                 </span>
-              </div>
+              </button>
             </div>
+          </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Subkategori Pedoman & Jenis Pengajuan */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {category === 'Pedoman' ? (
               <div>
-                <label htmlFor="doc-approver" className="block text-xs font-semibold text-slate-700">
-                  Approver Alur Kerja (KADEPT / KADIV Unit {effectiveUnit})
+                <label htmlFor="pedoman-subcat" className="block text-xs font-semibold text-slate-700">
+                  Subkategori Pedoman <span className="text-rose-600">*</span>
                 </label>
-                <input
-                  id="doc-approver"
-                  type="text"
-                  value={assignedApproverUnit}
-                  onChange={(e) => setAssignedApproverUnit(e.target.value)}
+                <select
+                  id="pedoman-subcat"
+                  value={pedomanSubcategory}
+                  onChange={(e) => setPedomanSubcategory(e.target.value as PedomanSubcategory)}
                   className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
-                />
+                >
+                  {PEDOMAN_SUBCATEGORIES.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
+                    </option>
+                  ))}
+                </select>
               </div>
+            ) : (
               <div>
-                <label className="block text-xs font-semibold text-slate-700">
-                  Reviewer Tahap 3 (Departemen QR)
-                </label>
+                <label className="block text-xs font-semibold text-slate-700">Jenis Dokumen</label>
                 <input
                   type="text"
                   readOnly
-                  value="Tim Departemen QR (dr. Hendra Wijaya, MARS)"
-                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-700"
+                  value={categoryLabel}
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-800"
                 />
               </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700">Klasifikasi Dokumen</label>
+              <div className="mt-1.5 grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setNonSpoInputType('baru')}
+                  className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+                    nonSpoInputType === 'baru'
+                      ? 'border-[#0065A4] bg-[#0065A4]/10 text-[#004E82]'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  Dokumen Baru
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNonSpoInputType('migrasi')}
+                  className={`rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+                    nonSpoInputType === 'migrasi'
+                      ? 'border-[#0065A4] bg-[#0065A4]/10 text-[#004E82]'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  Dokumen Lama / Migrasi
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Nama/Judul & Nomor Dokumen Opsional */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-2">
+              <label htmlFor="nonspo-title" className="block text-xs font-semibold text-slate-700">
+                Nama / Judul Dokumen <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id="nonspo-title"
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder={`Contoh: ${category === 'Pedoman' ? pedomanSubcategory : categoryLabel} Unit ${effectiveUnit}`}
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
             </div>
 
-            {/* Mandatory Dual Upload Zone: Word (.docx) + PDF (.pdf) */}
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-bold text-slate-800">
-                  Unggah Pasangan Berkas Wajib (Word .docx + PDF .pdf) <span className="text-rose-600">*</span>
-                </p>
-                <div className="flex items-center gap-2 text-[11px] font-semibold">
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 border ${
-                      wordFileName
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-slate-100 text-slate-500 border-slate-200'
-                    }`}
-                  >
-                    Word: {wordFileName ? 'Lengkap' : 'Belum'}
-                  </span>
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 border ${
-                      pdfFileName
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-slate-100 text-slate-500 border-slate-200'
-                    }`}
-                  >
-                    PDF: {pdfFileName ? 'Lengkap' : 'Belum'}
+            <div>
+              <label htmlFor="nonspo-number" className="block text-xs font-semibold text-slate-700">
+                Nomor Dokumen{' '}
+                {canEditDocNumber ? (
+                  <span className="text-slate-400 font-normal">(Opsional · Admin QR)</span>
+                ) : (
+                  <span className="text-slate-400 font-normal">(Khusus Admin QR)</span>
+                )}
+              </label>
+              {canEditDocNumber ? (
+                <>
+                  <input
+                    id="nonspo-number"
+                    type="text"
+                    value={manualDocNumber}
+                    onChange={(e) => setManualDocNumber(e.target.value)}
+                    placeholder={autoPreview.docNumber}
+                    className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+                  />
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Kosongkan untuk nomor otomatis:{' '}
+                    <span className="font-mono font-semibold">{autoPreview.docNumber}</span>
+                  </p>
+                </>
+              ) : (
+                <div className="mt-1.5 flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50/75 px-3 py-2 text-[11px] text-amber-900">
+                  <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <span className="truncate font-mono font-semibold">
+                    {PENDING_DOC_NUMBER_LABEL}
                   </span>
                 </div>
-              </div>
+              )}
+            </div>
+          </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Word Upload */}
-                <div className="rounded-2xl border border-dashed border-[#0065A4]/35 bg-[#F0F6FC]/70 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <FileSpreadsheet className="w-5 h-5 text-[#0065A4] shrink-0" />
-                      <div>
-                        <p className="text-xs font-bold text-slate-900">1. Berkas Word (.docx) *</p>
-                        <p className="text-[11px] text-slate-500">Dokumen kerja yang dapat diedit</p>
+          {/* Tanggal Dokumen, Tanggal Efektif, Tanggal Kadaluarsa (Admin QR only), PIC */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div>
+              <label htmlFor="nonspo-doc-date" className="block text-xs font-semibold text-slate-700">
+                Tanggal Dokumen
+              </label>
+              <input
+                id="nonspo-doc-date"
+                type="date"
+                value={documentDate}
+                onChange={(e) => setDocumentDate(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="nonspo-effective" className="block text-xs font-semibold text-slate-700">
+                Tanggal Efektif <span className="text-slate-400 font-normal">(Opsional)</span>
+              </label>
+              <input
+                id="nonspo-effective"
+                type="date"
+                value={effectiveDate}
+                onChange={(e) => setEffectiveDate(e.target.value)}
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="nonspo-expiry" className="block text-xs font-semibold text-slate-700">
+                Tanggal Kadaluarsa{' '}
+                {!canEditExpiry && <span className="text-slate-400 font-normal">(Admin QR)</span>}
+              </label>
+              {canEditExpiry ? (
+                <input
+                  id="nonspo-expiry"
+                  type="date"
+                  value={expiryDate}
+                  onChange={(e) => setExpiryDate(e.target.value)}
+                  className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+                />
+              ) : (
+                <div className="mt-1.5 flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                  <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span className="truncate">Belum ditetapkan Admin QR</span>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="nonspo-pic" className="block text-xs font-bold text-slate-800">
+                PIC PENGINPUT DOKUMEN <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id="nonspo-pic"
+                type="text"
+                value={picInputName}
+                onChange={(e) => setPicInputName(e.target.value)}
+                placeholder="Contoh: Nama Lengkap, S.Kep., Ners."
+                className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+              <p className="mt-1 text-[10px] text-slate-500 leading-snug">
+                Masukkan nama lengkap penginput sesuai jabatan atau posisi yang bersangkutan, termasuk gelar jika ada.
+                Contoh: <span className="font-medium">Nama Lengkap, S.Kep., Ners.</span> /{' '}
+                <span className="font-medium">S.Farm., Apt.</span> /{' '}
+                <span className="font-medium">dr.</span> /{' '}
+                <span className="font-medium">M.Kes.</span> /{' '}
+                <span className="font-medium">S.E.</span>
+              </p>
+            </div>
+          </div>
+
+          {/* Ketua Program / PIC Penanggung Jawab for Program Kerja & Laporan Evaluasi */}
+          {(category === 'Program Kerja' || category === 'Laporan Evaluasi') && (
+            <div className="rounded-2xl border border-[#0065A4]/20 bg-[#F0F6FC]/60 p-4 space-y-2">
+              <label htmlFor="program-pic-name" className="block text-xs font-bold text-[#004E82]">
+                Ketua Program / PIC Penanggung Jawab (Penandatangan TTD Manual 1) <span className="text-rose-600">*</span>
+              </label>
+              <input
+                id="program-pic-name"
+                type="text"
+                value={programPicName}
+                onChange={(e) => setProgramPicName(e.target.value)}
+                placeholder={`Contoh: Ns. Nama Ketua Program Unit ${effectiveUnit}, S.Kep.`}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+              />
+              <p className="text-[11px] text-slate-600">
+                Dokumen <strong>{categoryLabel}</strong> memerlukan <strong>2 tanda tangan manual</strong>:{' '}
+                (1) <strong>Ketua Program / PIC</strong> yang terhubung dengan Unit {effectiveUnit} dan (2){' '}
+                <strong>Direktur Rumah Sakit</strong>.
+              </p>
+            </div>
+          )}
+
+          {/* Catatan Tambahan */}
+          <div>
+            <label htmlFor="nonspo-notes" className="block text-xs font-semibold text-slate-700">
+              Catatan Tambahan <span className="text-slate-400 font-normal">(Opsional)</span>
+            </label>
+            <textarea
+              id="nonspo-notes"
+              rows={2}
+              value={additionalNotes}
+              onChange={(e) => setAdditionalNotes(e.target.value)}
+              placeholder={`Keterangan singkat atau ruang lingkup ${categoryLabel} (opsional)...`}
+              className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-[#0065A4] focus:outline-none"
+            />
+          </div>
+
+          {/* Dual Side-by-Side Upload Zone: Upload Word + Upload PDF (Requirement #6 & #1) */}
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold text-slate-800">
+                Upload Dokumen {categoryLabel} (Word, PDF, atau Keduanya){' '}
+                <span className="text-rose-600">*</span>
+              </p>
+              <span className="text-[11px] text-slate-500">
+                Batas ukuran maks. <strong className="text-slate-700">{MAX_UPLOAD_FILE_LABEL}</strong> per file
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Column 1: Upload Word */}
+              <div className="rounded-2xl border border-dashed border-[#0065A4]/35 bg-[#F0F6FC]/70 p-4 space-y-3 flex flex-col justify-between">
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-white border border-[#0065A4]/20 flex items-center justify-center shrink-0">
+                        <FileSpreadsheet className="w-4 h-4 text-[#0065A4]" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900">Upload Word</p>
+                        <p className="text-[11px] text-slate-500">
+                          Format: <span className="font-mono font-semibold text-slate-700">.docx / .doc</span> · Maks. {MAX_UPLOAD_FILE_LABEL}
+                        </p>
                       </div>
                     </div>
-                    <label className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/25 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white cursor-pointer transition-colors whitespace-nowrap">
+                    <label className="inline-flex items-center justify-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white cursor-pointer transition-colors whitespace-nowrap shrink-0">
                       <FileUp className="w-3.5 h-3.5" />
-                      <span>Pilih Word</span>
+                      <span>{wordFileName ? 'Ganti Word' : 'Pilih Word'}</span>
                       <input
                         type="file"
                         accept=".docx,.doc"
@@ -690,27 +1343,69 @@ export const DocumentInputTab: React.FC = () => {
                       />
                     </label>
                   </div>
-                  {wordFileName && (
-                    <p className="text-xs text-[#007E2E] font-mono flex items-center gap-1.5 truncate">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#00A63E] shrink-0" />
-                      <span className="truncate">{wordFileName}</span>
+
+                  {wordUploadError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] font-medium text-rose-700 flex items-start gap-1.5"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{wordUploadError}</span>
+                    </div>
+                  )}
+
+                  {wordFileName ? (
+                    <div className="rounded-xl border border-emerald-200 bg-white px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <CheckCircle2 className="w-4 h-4 text-[#00A63E] shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-mono font-semibold text-slate-800 truncate">
+                            {title.trim()
+                              ? buildTitleSyncedFileName(title.trim(), wordFileName, '.docx')
+                              : wordFileName}
+                          </p>
+                          {wordFileSize > 0 && (
+                            <p className="text-[10px] text-slate-500">
+                              {(wordFileSize / 1024).toFixed(1)} KB · Microsoft Word
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRemoveWordFile}
+                        className="inline-flex items-center gap-1 rounded-full border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Hapus</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">
+                      Jika hanya Word yang diunggah, pratinjau PDF dibuat otomatis sesuai format Word aslinya.
                     </p>
                   )}
                 </div>
+              </div>
 
-                {/* PDF Upload */}
-                <div className="rounded-2xl border border-dashed border-[#00A63E]/35 bg-emerald-50/40 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <FileText className="w-5 h-5 text-[#00A63E] shrink-0" />
-                      <div>
-                        <p className="text-xs font-bold text-slate-900">2. Berkas PDF (.pdf) *</p>
-                        <p className="text-[11px] text-slate-500">Versi pratinjau / cetak review</p>
+              {/* Column 2: Upload PDF */}
+              <div className="rounded-2xl border border-dashed border-[#00A63E]/35 bg-emerald-50/45 p-4 space-y-3 flex flex-col justify-between">
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-white border border-[#00A63E]/25 flex items-center justify-center shrink-0">
+                        <FileText className="w-4 h-4 text-[#00A63E]" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900">Upload PDF</p>
+                        <p className="text-[11px] text-slate-500">
+                          Format: <span className="font-mono font-semibold text-slate-700">.pdf</span> · Maks. {MAX_UPLOAD_FILE_LABEL}
+                        </p>
                       </div>
                     </div>
-                    <label className="inline-flex items-center gap-1.5 rounded-full border border-[#00A63E]/25 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#007E2E] hover:bg-[#00A63E] hover:text-white cursor-pointer transition-colors whitespace-nowrap">
+                    <label className="inline-flex items-center justify-center gap-1.5 rounded-full border border-[#00A63E]/30 bg-white px-3.5 py-1.5 text-xs font-semibold text-[#007E2E] hover:bg-[#00A63E] hover:text-white cursor-pointer transition-colors whitespace-nowrap shrink-0">
                       <FileUp className="w-3.5 h-3.5" />
-                      <span>Pilih PDF</span>
+                      <span>{pdfFileName ? 'Ganti PDF' : 'Pilih PDF'}</span>
                       <input
                         type="file"
                         accept=".pdf"
@@ -719,45 +1414,99 @@ export const DocumentInputTab: React.FC = () => {
                       />
                     </label>
                   </div>
-                  {pdfFileName && (
-                    <p className="text-xs text-[#007E2E] font-mono flex items-center gap-1.5 truncate">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#00A63E] shrink-0" />
-                      <span className="truncate">{pdfFileName}</span>
+
+                  {pdfUploadError && (
+                    <div
+                      role="alert"
+                      className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] font-medium text-rose-700 flex items-start gap-1.5"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{pdfUploadError}</span>
+                    </div>
+                  )}
+
+                  {pdfFileName ? (
+                    <div className="rounded-xl border border-emerald-200 bg-white px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <CheckCircle2 className="w-4 h-4 text-[#00A63E] shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-mono font-semibold text-slate-800 truncate">
+                            {title.trim()
+                              ? buildTitleSyncedFileName(title.trim(), pdfFileName, '.pdf')
+                              : pdfFileName}
+                          </p>
+                          {pdfFileSize > 0 && (
+                            <p className="text-[10px] text-slate-500">
+                              {(pdfFileSize / 1024).toFixed(1)} KB · Dokumen PDF
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRemovePdfFile}
+                        className="inline-flex items-center gap-1 rounded-full border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Hapus</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">
+                      Opsional jika sudah unggah Word. Bila PDF diunggah, pratinjau langsung menampilkan PDF ini.
                     </p>
                   )}
                 </div>
               </div>
             </div>
 
-            {formError && (
-              <div
-                role="alert"
-                className="rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs font-medium text-rose-700"
-              >
-                {formError}
-              </div>
-            )}
+            {/* Live Synced PDF Preview Panel */}
+            {renderSyncedPdfPreviewPanel()}
+          </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => handleSubmitNonSpo(true)}
-                className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <Save className="w-4 h-4" />
-                <span>Simpan Draft</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSubmitNonSpo(false)}
-                className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-6 py-2.5 text-sm font-semibold text-white hover:opacity-95 shadow-[0_10px_24px_rgba(0,101,164,0.28)] transition-all whitespace-nowrap"
-              >
-                <Send className="w-4 h-4" />
-                <span>Ajukan Persetujuan (KADEPT / KADIV)</span>
-              </button>
+          {isApproverUser && (
+            <div className="rounded-2xl border border-[#0065A4]/20 bg-[#F0F6FC]/80 px-4 py-2.5 flex items-center gap-2 text-xs text-[#004E82]">
+              <Info className="w-4 h-4 shrink-0 text-[#0065A4]" />
+              <span>
+                Anda menginput menggunakan akun <strong>Approver (KADEPT / KADIV)</strong>. Dokumen
+                akan langsung masuk ke tahap <strong>Review QR / Admin</strong> tanpa melewati
+                review KADEPT/KADIV ulang.
+              </span>
             </div>
-          </section>
-        </div>
+          )}
+
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-2xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs font-medium text-rose-700"
+            >
+              {formError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => handleSubmitNonSpo(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Save className="w-4 h-4" />
+              <span>Simpan Draft</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSubmitNonSpo(false)}
+              className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-6 py-2.5 text-sm font-semibold text-white hover:opacity-95 shadow-[0_10px_24px_rgba(0,101,164,0.28)] transition-all whitespace-nowrap"
+            >
+              <Send className="w-4 h-4" />
+              <span>
+                {isApproverUser
+                  ? `Kirim ${categoryLabel} ke Review QR`
+                  : `Simpan & Ajukan ${categoryLabel}`}
+              </span>
+            </button>
+          </div>
+        </section>
       )}
     </div>
   );

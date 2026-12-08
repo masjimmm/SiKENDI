@@ -83,6 +83,17 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/server-time', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const now = new Date();
+    res.json({
+      ok: true,
+      utcIso: now.toISOString(),
+      epochMs: now.getTime(),
+      timeZone: 'Asia/Jakarta',
+    });
+  });
+
   const FORBIDDEN_PII_KEYS = new Set([
     'password',
     'passwordHash',

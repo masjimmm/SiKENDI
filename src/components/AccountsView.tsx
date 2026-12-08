@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Edit3,
+  Eye,
+  EyeOff,
   KeyRound,
   Lock,
   Search,
@@ -54,6 +56,7 @@ export const AccountsView: React.FC = () => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showCreatePassword, setShowCreatePassword] = useState(false);
   const [title, setTitle] = useState('Kanit IGD');
   const [role, setRole] = useState<UserRole>('user_unit');
   const [positionLevel, setPositionLevel] = useState<UserPositionLevel>('kanit');
@@ -76,6 +79,8 @@ export const AccountsView: React.FC = () => {
   const [resetTarget, setResetTarget] = useState<UserAccount | null>(null);
   const [newResetPassword, setNewResetPassword] = useState('');
   const [confirmResetPassword, setConfirmResetPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [showConfirmResetPassword, setShowConfirmResetPassword] = useState(false);
   const [resetError, setResetError] = useState('');
 
   // Delete confirmation state
@@ -326,15 +331,25 @@ export const AccountsView: React.FC = () => {
               <label htmlFor="acc-pass" className="block text-xs font-semibold text-slate-700">
                 Kata Sandi Awal (Min. 6 karakter) *
               </label>
-              <input
-                id="acc-pass"
-                type="password"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="mt-1 w-full rounded-xl border border-slate-200/90 bg-white/85 px-3 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
-              />
+              <div className="mt-1 relative">
+                <input
+                  id="acc-pass"
+                  type={showCreatePassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-xl border border-slate-200/90 bg-white/85 pl-3 pr-10 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCreatePassword((prev) => !prev)}
+                  aria-label={showCreatePassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-slate-400 hover:text-[#0065A4] transition-colors"
+                >
+                  {showCreatePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -638,27 +653,57 @@ export const AccountsView: React.FC = () => {
               <label className="block text-xs font-semibold text-slate-700">
                 Kata Sandi Baru (Min. 6 karakter) *
               </label>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={newResetPassword}
-                onChange={(e) => setNewResetPassword(e.target.value)}
-                placeholder="••••••••"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
-              />
+              <div className="mt-1 relative">
+                <input
+                  type={showResetPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={newResetPassword}
+                  onChange={(e) => setNewResetPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-xl border border-slate-200 bg-white pl-3 pr-10 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowResetPassword((prev) => !prev)}
+                  aria-label={
+                    showResetPassword ? 'Sembunyikan kata sandi baru' : 'Tampilkan kata sandi baru'
+                  }
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-slate-400 hover:text-[#0065A4] transition-colors"
+                >
+                  {showResetPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700">
                 Konfirmasi Kata Sandi Baru *
               </label>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={confirmResetPassword}
-                onChange={(e) => setConfirmResetPassword(e.target.value)}
-                placeholder="••••••••"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
-              />
+              <div className="mt-1 relative">
+                <input
+                  type={showConfirmResetPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={confirmResetPassword}
+                  onChange={(e) => setConfirmResetPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-xl border border-slate-200 bg-white pl-3 pr-10 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmResetPassword((prev) => !prev)}
+                  aria-label={
+                    showConfirmResetPassword
+                      ? 'Sembunyikan konfirmasi kata sandi'
+                      : 'Tampilkan konfirmasi kata sandi'
+                  }
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-slate-400 hover:text-[#0065A4] transition-colors"
+                >
+                  {showConfirmResetPassword ? (
+                    <EyeOff className="w-4 h-4" />
+                  ) : (
+                    <Eye className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 

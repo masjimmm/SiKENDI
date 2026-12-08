@@ -14,6 +14,7 @@ import {
   buildDepartmentActivity12m,
   buildMonthlyUsageTrends,
 } from './documentLogic';
+import { formatWibDateOnly, formatWibDateTime, getWibDateKey } from './wibTime';
 
 function formatManualSigStatus(status?: ManualSignatureStatus): string {
   if (status === 'sudah_ditandatangani') return 'Sudah Ditandatangani (Scan PDF Terverifikasi)';
@@ -288,7 +289,14 @@ export function buildDocumentPreviewPdfBytes(
     headStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontSize: 9 },
     styles: { fontSize: 8.5, cellPadding: 3 },
     body: [
-      ['Kode Stempel Control Copy', doc.controlCopyStampCode ?? 'Belum Diterbitkan'],
+      [
+        'Jenis Salinan (CC / UNCC)',
+        doc.copyStampType === 'uncc'
+          ? 'UNCC (Uncontrolled Copy)'
+          : doc.ccCompleted
+          ? 'CC (Controlled Copy)'
+          : 'Belum Diberikan Copy',
+      ],
       ['Unit Penerima Distribusi (CC)', doc.ccUnits.join(', ')],
       [
         'Bukti Sosialisasi (Portal UMAN)',
@@ -334,11 +342,12 @@ export function exportDashboardSummaryPdf(params: {
 }): string {
   const { documents, umands, generatedBy, generatedRole, referenceDate = new Date() } = params;
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const dateIso = referenceDate.toISOString().slice(0, 10);
+  const dateIso = getWibDateKey(referenceDate);
   const datePretty = referenceDate.toLocaleDateString('id-ID', {
     day: '2-digit',
     month: 'long',
     year: 'numeric',
+    timeZone: 'Asia/Jakarta',
   });
 
   const analyzed = documents.map((doc) => ({
@@ -695,7 +704,7 @@ export function buildMonthlyReportJson(params: {
     unit: doc.unit,
     category: doc.category,
     version: doc.version,
-    expiryDate: doc.expiryDate,
+    expiryDate: formatWibDateOnly(doc.expiryDate),
     statusLabel: health.statusLabel,
     colorTone: health.colorTone,
   }));
@@ -703,13 +712,14 @@ export function buildMonthlyReportJson(params: {
   const periodLabel = referenceDate.toLocaleDateString('id-ID', {
     month: 'long',
     year: 'numeric',
+    timeZone: 'Asia/Jakarta',
   });
 
   return {
     reportTitle: 'Monthly Quality & Document Control Report',
     hospitalName: 'Mayapada Hospital Kuningan (MHKN) · Departemen Quality & Risk (QR)',
     periodLabel,
-    generatedAt: referenceDate.toISOString().slice(0, 16).replace('T', ' '),
+    generatedAt: formatWibDateTime(referenceDate.toISOString()),
     generatedBy,
     generatedRole,
     metrics: {

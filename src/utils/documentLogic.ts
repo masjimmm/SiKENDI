@@ -11,6 +11,8 @@ import type {
   MainModule,
   ManualSignatureBundle,
   ManualSignatureStatus,
+  ManualSignerKey,
+  PedomanSubcategory,
   PortalNotification,
   QrTraining,
   ReleaseMilestoneItem,
@@ -20,8 +22,14 @@ import type {
   WorkflowEventNotification,
 } from '../types/qr';
 import { HOSPITAL_UNITS } from '../types/qr';
-
-const MS_PER_DAY = 1000 * 60 * 60 * 24;
+import {
+  compareTimestampsDesc,
+  diffInWibCalendarDays,
+  formatWibDateOnly,
+  getWibDateKey,
+  getWibParts,
+  toWibDateKeyFromValue,
+} from './wibTime';
 
 export const CATEGORY_CODES: Record<DocumentCategory, string> = {
   Kebijakan: 'KEB',
@@ -32,6 +40,172 @@ export const CATEGORY_CODES: Record<DocumentCategory, string> = {
   'Program Kerja': 'PRK',
   'Laporan Evaluasi': 'LEV',
 };
+
+export const CATEGORY_DISPLAY_LABELS: Record<DocumentCategory, string> = {
+  Kebijakan: 'Kebijakan',
+  Pedoman: 'Pedoman',
+  Panduan: 'Panduan',
+  SPO: 'SPO',
+  SK: 'SK Tim',
+  'Program Kerja': 'Program Kerja',
+  'Laporan Evaluasi': 'Laporan Kerja Evaluasi',
+};
+
+export const REGULATION_FOLDER_ORDER: DocumentCategory[] = [
+  'Kebijakan',
+  'Pedoman',
+  'Panduan',
+  'SK',
+  'SPO',
+  'Program Kerja',
+  'Laporan Evaluasi',
+];
+
+export function getRegulationFolderLabel(category: DocumentCategory): string {
+  if (category === 'SK') return 'SK Tim';
+  if (category === 'Laporan Evaluasi') return 'Laporan Evaluasi';
+  return category;
+}
+
+export const PEDOMAN_SUBCATEGORIES: PedomanSubcategory[] = [
+  'Pedoman Pelayanan',
+  'Pedoman Pengorganisasian',
+  'Pedoman Kerja',
+];
+
+export const PENDING_DOC_NUMBER_LABEL = 'Menunggu Penomoran QR';
+
+export interface DocumentWorkflowPolicy {
+  category: DocumentCategory;
+  displayLabel: string;
+  requiredSigners: ManualSignerKey[];
+  requiresSignedScan: boolean;
+  requiresInitialPdfPair: boolean;
+  requiresKadeptReview: boolean;
+  requiresQrReview: boolean;
+  /** Hanya berlaku untuk SPO dan Kebijakan */
+  requiresControlCopy: boolean;
+  /** Hanya berlaku untuk SPO */
+  requiresSocialization: boolean;
+  subcategories?: readonly string[];
+  signatureSummary: string;
+  workflowSummary: string;
+}
+
+export function getDocumentCategoryLabel(category: DocumentCategory): string {
+  return CATEGORY_DISPLAY_LABELS[category] ?? category;
+}
+
+export function getDocumentWorkflowPolicy(category: DocumentCategory): DocumentWorkflowPolicy {
+  switch (category) {
+    case 'SPO':
+      return {
+        category,
+        displayLabel: 'SPO',
+        requiredSigners: ['kanit', 'kadeptKadiv', 'direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: true,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: true,
+        requiresSocialization: true,
+        signatureSummary: '3 Tanda Tangan Manual (KANIT, KADEPT/KADIV, DIREKTUR)',
+        workflowSummary:
+          'Input/Form SPO → Review KADEPT/KADIV → Review QR → Cetak & 3 TTD Manual → CC/UNCC → Sosialisasi UMAN → Rilis QR',
+      };
+    case 'Kebijakan':
+      return {
+        category,
+        displayLabel: 'Kebijakan',
+        requiredSigners: ['kanit', 'kadeptKadiv', 'direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: false,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: true,
+        requiresSocialization: false,
+        signatureSummary: '3 Tanda Tangan Manual (Prepared By: KANIT, Reviewed By: KADEPT/KADIV, Approved By: DIREKTUR)',
+        workflowSummary:
+          'Upload Word → Review KADEPT/KADIV → Review QR → Cetak & 3 TTD Manual → Upload Scan PDF → CC/UNCC → Rilis QR',
+      };
+    case 'Pedoman':
+      return {
+        category,
+        displayLabel: 'Pedoman',
+        requiredSigners: ['direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: false,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: false,
+        requiresSocialization: false,
+        subcategories: PEDOMAN_SUBCATEGORIES,
+        signatureSummary: '1 Tanda Tangan Manual (Approved By: DIREKTUR RS saja)',
+        workflowSummary:
+          'Upload Word → Review KADEPT/KADIV → Review QR → Cetak & 1 TTD Direktur RS → Upload Scan PDF → Rilis QR',
+      };
+    case 'Panduan':
+      return {
+        category,
+        displayLabel: 'Panduan',
+        requiredSigners: ['direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: false,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: false,
+        requiresSocialization: false,
+        signatureSummary: '1 Tanda Tangan Manual (Approved By: DIREKTUR RS saja)',
+        workflowSummary:
+          'Upload Word → Review KADEPT/KADIV → Review QR → Cetak & 1 TTD Direktur RS → Upload Scan PDF → Rilis QR',
+      };
+    case 'SK':
+      return {
+        category,
+        displayLabel: 'SK Tim',
+        requiredSigners: ['direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: false,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: false,
+        requiresSocialization: false,
+        signatureSummary: '1 Tanda Tangan Manual (Approved By: DIREKTUR RS saja)',
+        workflowSummary:
+          'Upload Word → Review KADEPT/KADIV → Review QR → Cetak & 1 TTD Direktur RS → Upload Scan PDF → Rilis QR',
+      };
+    case 'Program Kerja':
+      return {
+        category,
+        displayLabel: 'Program Kerja',
+        requiredSigners: ['programPic', 'direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: false,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: false,
+        requiresSocialization: false,
+        signatureSummary: '2 Tanda Tangan Manual (Ketua Program / PIC & DIREKTUR RS)',
+        workflowSummary:
+          'Upload Word → Review KADEPT/KADIV → Review QR → Cetak & 2 TTD Manual (Ketua Program/PIC + Direktur) → Upload Scan PDF → Rilis QR',
+      };
+    case 'Laporan Evaluasi':
+      return {
+        category,
+        displayLabel: 'Laporan Kerja Evaluasi',
+        requiredSigners: ['programPic', 'direktur'],
+        requiresSignedScan: true,
+        requiresInitialPdfPair: false,
+        requiresKadeptReview: true,
+        requiresQrReview: true,
+        requiresControlCopy: false,
+        requiresSocialization: false,
+        signatureSummary: '2 Tanda Tangan Manual (Ketua Program / PIC & DIREKTUR RS)',
+        workflowSummary:
+          'Upload Word → Review KADEPT/KADIV → Review QR → Cetak & 2 TTD Manual (Ketua Program/PIC + Direktur) → Upload Scan PDF → Rilis QR',
+      };
+  }
+}
 
 export const UNIT_CODES: Record<HospitalUnit, string> = {
   IGD: 'IGD',
@@ -54,8 +228,9 @@ export function createDefaultManualSignatures(
   unit: HospitalUnit,
   kanitName?: string,
   kadeptKadivName?: string,
-  direkturName = 'dr. Sari Kusumawardani, Sp.PD, MARS',
-  initialStatus: ManualSignatureStatus = 'belum_diproses'
+  direkturName = 'dr. Deasy Sugesty, MARS',
+  initialStatus: ManualSignatureStatus = 'belum_diproses',
+  programPicName?: string
 ): ManualSignatureBundle {
   return {
     kanit: {
@@ -70,6 +245,12 @@ export function createDefaultManualSignatures(
       signerTitle: 'Kepala Departemen / Kepala Divisi',
       status: initialStatus,
     },
+    programPic: {
+      roleLabel: 'Ketua Program / PIC Penanggung Jawab',
+      signerName: programPicName || kanitName || `Ketua Program Unit ${unit}`,
+      signerTitle: `Ketua Program / PIC Unit ${unit}`,
+      status: initialStatus,
+    },
     direktur: {
       roleLabel: 'Direktur Rumah Sakit',
       signerName: direkturName,
@@ -79,21 +260,20 @@ export function createDefaultManualSignatures(
   };
 }
 
-export function areAllManualSignaturesVerified(bundle?: ManualSignatureBundle): boolean {
+export function areAllManualSignaturesVerified(
+  bundle?: ManualSignatureBundle,
+  category: DocumentCategory = 'SPO'
+): boolean {
+  const policy = getDocumentWorkflowPolicy(category);
+  if (policy.requiredSigners.length === 0) return true;
   if (!bundle) return false;
-  return (
-    bundle.kanit.status === 'sudah_ditandatangani' &&
-    bundle.kadeptKadiv.status === 'sudah_ditandatangani' &&
-    bundle.direktur.status === 'sudah_ditandatangani'
+  return policy.requiredSigners.every(
+    (key) => bundle[key]?.status === 'sudah_ditandatangani'
   );
 }
 
 export function diffInDays(targetIso: string, referenceDate: Date = new Date()): number {
-  const target = new Date(targetIso);
-  const ref = new Date(referenceDate);
-  target.setHours(0, 0, 0, 0);
-  ref.setHours(0, 0, 0, 0);
-  return Math.round((target.getTime() - ref.getTime()) / MS_PER_DAY);
+  return diffInWibCalendarDays(targetIso, referenceDate);
 }
 
 export interface DocumentHealthAnalysis {
@@ -111,7 +291,7 @@ export function getWorkflowStageLabel(doc: Pick<HospitalDocument, 'stage' | 'wor
   if (doc.stage === 'evaluation') return 'Berlaku (Aktif)';
   if (doc.stage === 'draft') {
     if (doc.workflowSubStatus === 'revisi_qr') return 'Revisi QR';
-    if (doc.workflowSubStatus === 'perlu_revisi') return 'Perlu Revisi';
+    if (doc.workflowSubStatus === 'perlu_revisi') return 'PERLU REVISI – KADEPT/KADIV';
     return 'Draft Unit';
   }
   if (doc.stage === 'approver_review') return 'Menunggu Persetujuan';
@@ -125,8 +305,16 @@ export function analyzeDocumentHealth(
   doc: HospitalDocument,
   referenceDate: Date = new Date()
 ): DocumentHealthAnalysis {
-  const daysUntilExpiry = diffInDays(doc.expiryDate, referenceDate);
-  const daysSinceLastReview = Math.max(0, -diffInDays(doc.lastReviewedAt, referenceDate));
+  const hasValidExpiry = Boolean(
+    doc.expiryDate && doc.expiryDate.trim() && !Number.isNaN(new Date(doc.expiryDate).getTime())
+  );
+  const daysUntilExpiry = hasValidExpiry ? diffInDays(doc.expiryDate, referenceDate) : 9999;
+  const hasValidReview = Boolean(
+    doc.lastReviewedAt && doc.lastReviewedAt.trim() && !Number.isNaN(new Date(doc.lastReviewedAt).getTime())
+  );
+  const daysSinceLastReview = hasValidReview
+    ? Math.max(0, -diffInDays(doc.lastReviewedAt, referenceDate))
+    : 0;
 
   if (doc.stage === 'archived') {
     return {
@@ -156,7 +344,7 @@ export function analyzeDocumentHealth(
   }
 
   // Stage 6: evaluation (live / released documents)
-  if (daysUntilExpiry < 0) {
+  if (hasValidExpiry && daysUntilExpiry < 0) {
     return {
       status: 'expired',
       colorTone: 'red',
@@ -164,20 +352,22 @@ export function analyzeDocumentHealth(
       daysUntilExpiry,
       daysSinceLastReview,
       expiryWindow: 'Expired',
-      annualReviewDue: true,
+      annualReviewDue: false,
     };
   }
 
   let expiryWindow: ExpiryAlertWindow = null;
-  if (daysUntilExpiry <= 30) {
-    expiryWindow = 'H-1 Bulan';
-  } else if (daysUntilExpiry <= 90) {
-    expiryWindow = 'H-3 Bulan';
-  } else if (daysUntilExpiry <= 180) {
-    expiryWindow = 'H-6 Bulan';
+  if (hasValidExpiry) {
+    if (daysUntilExpiry <= 30) {
+      expiryWindow = 'H-1 Bulan';
+    } else if (daysUntilExpiry <= 90) {
+      expiryWindow = 'H-3 Bulan';
+    } else if (daysUntilExpiry <= 180) {
+      expiryWindow = 'H-6 Bulan';
+    }
   }
 
-  const annualReviewDue = daysSinceLastReview >= 365;
+  const annualReviewDue = hasValidReview && daysSinceLastReview >= 365;
 
   if (expiryWindow !== null) {
     return {
@@ -206,7 +396,7 @@ export function analyzeDocumentHealth(
   return {
     status: 'berlaku',
     colorTone: 'green',
-    statusLabel: 'Berlaku (Aktif)',
+    statusLabel: hasValidExpiry ? 'Berlaku (Aktif)' : 'Berlaku (Masa Berlaku Belum Ditetapkan)',
     daysUntilExpiry,
     daysSinceLastReview,
     expiryWindow: null,
@@ -286,13 +476,8 @@ export function canAccessModule(user: UserAccount, module: MainModule): boolean 
   return true;
 }
 
-/**
- * ONLY User accounts with jabatan KANIT may create/submit new regulations for their unit.
- * Admin QR reviews, monitors, controls, and verifies — Admin QR does NOT create unit regulations.
- */
-export function canCreateRegulation(user: UserAccount | null | undefined): boolean {
-  if (!user || !user.active) return false;
-  if (user.role !== 'user_unit') return false;
+export function isKanitUser(user: UserAccount | null | undefined): boolean {
+  if (!user || !user.active || user.role !== 'user_unit') return false;
   return (
     user.positionLevel === 'kanit' ||
     user.title.toLowerCase().includes('kanit') ||
@@ -311,6 +496,76 @@ export function getApproverManagedUnits(user: UserAccount | null | undefined): H
   return [user.unit];
 }
 
+/**
+ * Revisi Ketiga — Revisi 1:
+ * Admin QR, Approver (KADEPT/KADIV), and User/KANIT all have access to Input Dokumen
+ * scoped to their authorized units while keeping full review/approval workflow intact.
+ */
+export function canCreateRegulation(user: UserAccount | null | undefined): boolean {
+  if (!user || !user.active) return false;
+  if (user.role === 'admin_qr') return true;
+  if (user.role === 'approver') return true;
+  return isKanitUser(user);
+}
+
+export function getAllowedInputUnits(user: UserAccount | null | undefined): HospitalUnit[] {
+  if (!user || !user.active) return [];
+  if (user.role === 'admin_qr') return [...HOSPITAL_UNITS];
+  if (user.role === 'approver') return getApproverManagedUnits(user);
+  if (isKanitUser(user)) return [user.unit];
+  return [];
+}
+
+export function canInputForUnit(
+  user: UserAccount | null | undefined,
+  unit: HospitalUnit
+): boolean {
+  return getAllowedInputUnits(user).includes(unit);
+}
+
+/** Revisi 2C: ONLY Admin QR may set or edit document expiry dates */
+export function canManageExpiryDate(user: UserAccount | null | undefined): boolean {
+  return Boolean(user && user.active && user.role === 'admin_qr');
+}
+
+/** ONLY Admin QR may assign or edit official document numbers */
+export function canManageDocNumber(user: UserAccount | null | undefined): boolean {
+  return Boolean(user && user.active && user.role === 'admin_qr');
+}
+
+/**
+ * Synchronizes uploaded/downloaded Word & PDF file names strictly to the user-entered
+ * document title while preserving the original file extension (.doc, .docx, .pdf).
+ * Example: title="SPO Tumpah", originalFileName="SPO_Pengelolaan_Tumpahan.docx" -> "SPO_Tumpah.docx"
+ */
+export function buildTitleSyncedFileName(
+  title: string,
+  originalFileName?: string,
+  fallbackExt: '.docx' | '.doc' | '.pdf' = '.pdf'
+): string {
+  const cleanOriginal = (originalFileName ?? '').trim();
+  const extMatch = cleanOriginal.match(/(\.[a-z0-9]+)$/i);
+  const ext = extMatch ? extMatch[1].toLowerCase() : fallbackExt;
+
+  const normalizedStem = title
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 90);
+
+  if (!normalizedStem) {
+    return cleanOriginal || `Dokumen_MHKN${ext}`;
+  }
+  return `${normalizedStem}${ext}`;
+}
+
+/** Revisi 8: ONLY Admin QR may grant/preview/apply CC or UNCC stamps */
+export function canManageCopyStamps(user: UserAccount | null | undefined): boolean {
+  return Boolean(user && user.active && user.role === 'admin_qr');
+}
+
 export function canApproveForUnit(user: UserAccount | null | undefined, unit: HospitalUnit): boolean {
   if (!user || !user.active) return false;
   if (user.role !== 'approver') return false;
@@ -319,18 +574,15 @@ export function canApproveForUnit(user: UserAccount | null | undefined, unit: Ho
 
 export function canEditUnit(user: UserAccount, unit: HospitalUnit): boolean {
   if (user.role === 'admin_qr') return true;
-  if (canCreateRegulation(user)) return user.unit === unit;
+  if (isKanitUser(user)) return user.unit === unit;
   return false;
 }
 
 /**
- * Enforces visibility rules across all 6 workflow stages:
- * - Released ('evaluation') and archived documents are visible across units (read-only for other units).
- * - In-progress & reviewed ('ready_to_print' / "Disetujui QR – Siap Dicetak") documents:
- *   - Admin QR: can view all.
- *   - Owner-unit KANIT: can view their own unit's in-progress & ready_to_print documents.
- *   - Approver (KADEPT/KADIV): can view in-progress documents in their managedUnits (except ready_to_print if strictly owner/QR, wait: Approver can monitor managed units during approver_review/qr_review/pending_verification, while 'ready_to_print' is strictly Admin QR + owner-unit KANIT per requirement 5!).
- *   - Other units' Users / non-KANIT staff: CANNOT view unpublished/in-progress/ready_to_print documents.
+ * Enforces visibility rules across all workflow stages:
+ * - Released ('evaluation') and archived documents are visible across units.
+ * - Stage 4 ('ready_to_print'): Admin QR, owner-unit KANIT, or Approver who created the document.
+ * - Other pre-release stages: Admin QR, owner-unit KANIT, or Approver managing that unit.
  */
 export function canViewDocument(user: UserAccount | null | undefined, doc: HospitalDocument): boolean {
   if (!user) return false;
@@ -341,18 +593,20 @@ export function canViewDocument(user: UserAccount | null | undefined, doc: Hospi
     return true;
   }
 
-  // Stage 4: Disetujui QR – Siap Dicetak -> Strictly Admin QR & owner-unit KANIT only
+  // Stage 4: Disetujui QR – Siap Dicetak -> Admin QR, owner-unit KANIT, or Approver managing unit / creator
   if (doc.stage === 'ready_to_print') {
-    return canCreateRegulation(user) && user.unit === doc.unit;
+    if (isKanitUser(user) && user.unit === doc.unit) return true;
+    if (user.role === 'approver' && (doc.createdByUserId === user.id || canApproveForUnit(user, doc.unit))) return true;
+    return false;
   }
 
   // Other pre-release stages (draft, approver_review, qr_review, pending_verification)
-  if (canCreateRegulation(user) && user.unit === doc.unit) {
+  if (isKanitUser(user) && user.unit === doc.unit) {
     return true;
   }
 
   if (user.role === 'approver' && canApproveForUnit(user, doc.unit)) {
-    return doc.stage !== 'draft';
+    return doc.stage !== 'draft' || doc.createdByUserId === user.id;
   }
 
   return false;
@@ -370,25 +624,64 @@ export function canApproveDocument(user: UserAccount): boolean {
   return user.role === 'approver' || user.role === 'admin_qr';
 }
 
-export function hasCompleteDraftFilePair(doc: Pick<HospitalDocument, 'wordFileName' | 'pdfFileName'>): boolean {
-  return Boolean(doc.wordFileName?.trim()) && Boolean(doc.pdfFileName?.trim());
+export function hasCompleteDraftFilePair(
+  doc: Pick<HospitalDocument, 'wordFileName' | 'pdfFileName'> & { category?: DocumentCategory }
+): boolean {
+  const policy = getDocumentWorkflowPolicy(doc.category ?? 'SPO');
+  if (policy.requiresInitialPdfPair) {
+    return Boolean(doc.wordFileName?.trim()) && Boolean(doc.pdfFileName?.trim());
+  }
+  return Boolean(doc.wordFileName?.trim()) || Boolean(doc.pdfFileName?.trim());
 }
 
 export function hasCompleteSignedReleasePackage(
   doc: Pick<
     HospitalDocument,
-    'finalWordFileName' | 'wordFileName' | 'signedPdfFileName' | 'manualSignatures'
+    'category' | 'finalWordFileName' | 'wordFileName' | 'signedPdfFileName' | 'manualSignatures'
   >
 ): boolean {
+  const policy = getDocumentWorkflowPolicy(doc.category);
   const hasWordFinal = Boolean((doc.finalWordFileName ?? doc.wordFileName)?.trim());
+  if (!policy.requiresSignedScan) {
+    return hasWordFinal;
+  }
   const hasSignedPdf = Boolean(doc.signedPdfFileName?.trim());
-  const allThreeSigned = areAllManualSignaturesVerified(doc.manualSignatures);
-  return hasWordFinal && hasSignedPdf && allThreeSigned;
+  const requiredSigned = areAllManualSignaturesVerified(doc.manualSignatures, doc.category);
+  return hasWordFinal && hasSignedPdf && requiredSigned;
+}
+
+/**
+ * Checks whether a candidate official document number already exists on another document.
+ * Draft placeholders (starting with DRAFT/) are ignored so multiple drafts can coexist.
+ */
+export function isDuplicateDocumentNumber(
+  documents: Pick<HospitalDocument, 'id' | 'docNumber'>[],
+  candidateNumber: string,
+  excludeDocId?: string
+): boolean {
+  const normalized = candidateNumber.trim().toLowerCase();
+  if (
+    !normalized ||
+    normalized.startsWith('draft/') ||
+    normalized === PENDING_DOC_NUMBER_LABEL.toLowerCase()
+  ) {
+    return false;
+  }
+  return documents.some(
+    (doc) => doc.id !== excludeDocId && doc.docNumber.trim().toLowerCase() === normalized
+  );
+}
+
+/**
+ * Validates that an uploaded Formulir Notulen filename strictly ends with .pdf
+ */
+export function isValidNotulenPdfFileName(fileName: string): boolean {
+  return fileName.trim().toLowerCase().endsWith('.pdf');
 }
 
 /**
  * Enforces strict stage progression & role authority so no stage can be skipped
- * or altered by unauthorized accounts.
+ * or altered by unauthorized accounts, while adapting to document-type policies.
  */
 export function validateStageTransition(
   doc: HospitalDocument,
@@ -404,24 +697,50 @@ export function validateStageTransition(
     return { ok: true };
   }
 
+  const policy = getDocumentWorkflowPolicy(doc.category);
+
   if (from === 'draft' && targetStage === 'approver_review') {
-    if (!canCreateRegulation(actor) || actor.unit !== doc.unit) {
+    if (!canInputForUnit(actor, doc.unit)) {
       return {
         ok: false,
-        error: 'Hanya KANIT unit pemilik yang dapat mengajukan dokumen dari Draft ke Approver.',
+        error: 'Anda tidak memiliki kewenangan mengajukan dokumen pada unit ini.',
       };
     }
     if (!hasCompleteDraftFilePair(doc)) {
       return {
         ok: false,
-        error: 'Pasangan berkas Word (.docx) dan PDF (.pdf) wajib lengkap sebelum pengajuan.',
+        error: policy.requiresInitialPdfPair
+          ? 'Pasangan berkas Word (.docx) dan PDF (.pdf) wajib lengkap sebelum pengajuan SPO.'
+          : 'Berkas Word (.doc/.docx) wajib diunggah sebelum pengajuan dokumen.',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (
+    from === 'draft' &&
+    targetStage === 'qr_review' &&
+    (doc.workflowSubStatus === 'revisi_qr' || actor.role === 'approver')
+  ) {
+    if (!canInputForUnit(actor, doc.unit)) {
+      return {
+        ok: false,
+        error: 'Anda tidak memiliki kewenangan mengajukan dokumen ke Review QR pada unit ini.',
+      };
+    }
+    if (!hasCompleteDraftFilePair(doc)) {
+      return {
+        ok: false,
+        error: policy.requiresInitialPdfPair
+          ? 'Pasangan berkas Word (.docx) dan PDF (.pdf) wajib lengkap sebelum pengajuan ke QR.'
+          : 'Berkas Word (.doc/.docx) wajib tersedia sebelum pengajuan ke QR.',
       };
     }
     return { ok: true };
   }
 
   if (from === 'approver_review' && (targetStage === 'qr_review' || targetStage === 'draft')) {
-    if (!canApproveForUnit(actor, doc.unit)) {
+    if (!canApproveForUnit(actor, doc.unit) && !(actor.role === 'admin_qr' && doc.unit === 'QR')) {
       return {
         ok: false,
         error: 'Hanya Approver (KADEPT/KADIV) unit terkait yang berwenang memproses tahap ini.',
@@ -430,7 +749,12 @@ export function validateStageTransition(
     return { ok: true };
   }
 
-  if (from === 'qr_review' && (targetStage === 'ready_to_print' || targetStage === 'draft')) {
+  if (
+    from === 'qr_review' &&
+    (targetStage === 'ready_to_print' ||
+      (!policy.requiresSignedScan && targetStage === 'pending_verification') ||
+      targetStage === 'draft')
+  ) {
     if (actor.role !== 'admin_qr') {
       return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang memproses Review QR.' };
     }
@@ -438,10 +762,10 @@ export function validateStageTransition(
   }
 
   if (from === 'ready_to_print' && targetStage === 'pending_verification') {
-    if (!canCreateRegulation(actor) || actor.unit !== doc.unit) {
+    if (!canInputForUnit(actor, doc.unit)) {
       return {
         ok: false,
-        error: 'Hanya KANIT unit pemilik yang dapat mengunggah dokumen hasil tanda tangan manual.',
+        error: 'Hanya pemilik dokumen / KANIT unit terkait atau Admin QR yang dapat mengunggah berkas bertanda tangan manual.',
       };
     }
     return { ok: true };
@@ -454,14 +778,16 @@ export function validateStageTransition(
     if (!hasCompleteSignedReleasePackage(doc)) {
       return {
         ok: false,
-        error: 'Verifikasi 3 tanda tangan manual, Scan PDF bertanda tangan, dan Word final wajib lengkap sebelum rilis.',
+        error: policy.requiresSignedScan
+          ? `Verifikasi tanda tangan manual (${policy.signatureSummary}), Scan PDF bertanda tangan, dan Word final wajib lengkap sebelum rilis.`
+          : 'Berkas Word final wajib tersedia sebelum dokumen dirilis.',
       };
     }
     return { ok: true };
   }
 
   if (from === 'evaluation' && (targetStage === 'draft' || targetStage === 'archived')) {
-    if (actor.role !== 'admin_qr' && !(canCreateRegulation(actor) && actor.unit === doc.unit)) {
+    if (actor.role !== 'admin_qr' && !(isKanitUser(actor) && actor.unit === doc.unit)) {
       return {
         ok: false,
         error: 'Hanya Admin QR atau KANIT pemilik yang dapat melakukan evaluasi berkala/obsolete.',
@@ -477,30 +803,34 @@ export function validateStageTransition(
 }
 
 /**
- * Computes the 5 official final-stage release milestones with Date, PIC, and Status:
- * 1. Tanda Tangan Lengkap
- * 2. Verifikasi QR Selesai
- * 3. CC Selesai
- * 4. UMAN Tercatat
- * 5. Dokumen Rilis
+ * Computes the 5 official final-stage release milestones with Date, PIC, and Status
+ * adapted cleanly to the document's workflow policy.
  */
 export function getReleaseMilestones(
   doc: HospitalDocument,
   linkedUmand?: UmandRecord
 ): ReleaseMilestoneItem[] {
-  const allThreeSigned = areAllManualSignaturesVerified(doc.manualSignatures);
-  const hasSignedPackage = Boolean(doc.signedPdfFileName) && Boolean(doc.finalWordFileName || doc.wordFileName);
-  const signaturesDone = hasSignedPackage && allThreeSigned;
+  const policy = getDocumentWorkflowPolicy(doc.category);
+  const reqCount = policy.requiredSigners.length;
+  const requiredSigned = areAllManualSignaturesVerified(doc.manualSignatures, doc.category);
+  const hasWordFinal = Boolean(doc.finalWordFileName || doc.wordFileName);
+  const hasSignedPackage = policy.requiresSignedScan
+    ? Boolean(doc.signedPdfFileName) && hasWordFinal
+    : hasWordFinal;
+  const signaturesDone = hasSignedPackage && requiredSigned;
 
   const qrVerifiedDone =
     signaturesDone &&
     (Boolean(doc.qrVerifiedAt) ||
-      Boolean(doc.manualSignatures.direktur.verifiedAt) ||
+      (reqCount > 0 && Boolean(doc.manualSignatures.direktur.verifiedAt)) ||
+      (reqCount === 0 && Boolean(doc.qrReviewedAt)) ||
       doc.stage === 'evaluation');
 
   const ccDone =
     Boolean(doc.ccCompleted) ||
-    (doc.stage === 'evaluation' && Boolean(doc.distributed && doc.controlCopyStampCode));
+    (doc.stage === 'evaluation' && Boolean(doc.distributed));
+
+  const copyLabel = doc.copyStampType === 'uncc' ? 'UNCC' : 'CC';
 
   const activeLinkedUmand = linkedUmand && !linkedUmand.cancelledAt ? linkedUmand : undefined;
   const umanDone =
@@ -510,24 +840,37 @@ export function getReleaseMilestones(
 
   const releasedDone = doc.stage === 'evaluation' && doc.workflowSubStatus === 'rilis';
 
-  return [
+  const signatureStatusLabel =
+    reqCount === 0
+      ? 'Tanpa TTD Manual (Sesuai Kebijakan)'
+      : signaturesDone
+      ? reqCount === 1
+        ? 'Selesai (1/1 TTD Direktur)'
+        : reqCount === 2
+        ? 'Selesai (2/2 TTD Ketua Program & Direktur)'
+        : 'Selesai (3/3 TTD Manual)'
+      : hasSignedPackage
+      ? reqCount === 1
+        ? 'Menunggu Verifikasi TTD Direktur'
+        : reqCount === 2
+        ? 'Menunggu Verifikasi 2 TTD (Ketua Program/PIC & Direktur)'
+        : 'Menunggu Verifikasi 3 TTD'
+      : 'Belum Unggah Scan TTD';
+
+  const items: ReleaseMilestoneItem[] = [
     {
       key: 'signatures',
-      label: 'Tanda Tangan Lengkap',
+      label: reqCount === 0 ? 'Persyaratan Tanda Tangan' : 'Tanda Tangan Lengkap',
       completed: signaturesDone,
-      statusLabel: signaturesDone
-        ? 'Selesai (3/3 TTD Manual)'
-        : hasSignedPackage
-        ? 'Menunggu Verifikasi 3 TTD'
-        : 'Belum Unggah Scan TTD',
+      statusLabel: signatureStatusLabel,
       date:
-        doc.manualSignatures.direktur.verifiedAt ||
-        doc.signedPackageUploadedAt ||
-        '-',
+        reqCount === 0
+          ? doc.qrReviewedAt || doc.createdAt
+          : doc.manualSignatures.direktur.verifiedAt || doc.signedPackageUploadedAt || '-',
       pic:
-        doc.signedPackageUploadedBy ||
-        doc.manualSignatures.kanit.signerName ||
-        doc.createdBy,
+        reqCount === 0
+          ? doc.qrReviewedBy || doc.createdBy
+          : doc.signedPackageUploadedBy || doc.manualSignatures.kanit.signerName || doc.createdBy,
     },
     {
       key: 'qr_verified',
@@ -545,19 +888,25 @@ export function getReleaseMilestones(
         doc.qrReviewedBy ||
         doc.assignedReviewer,
     },
-    {
+  ];
+
+  // Tahap CC / UNCC HANYA berlaku untuk SPO dan Kebijakan
+  if (policy.requiresControlCopy) {
+    items.push({
       key: 'cc_done',
-      label: 'CC Selesai',
+      label: 'Pemberian Copy (CC / UNCC)',
       completed: ccDone,
-      statusLabel: ccDone
-        ? `CC Terpasang (${doc.controlCopyStampCode || 'Resmi'})`
-        : 'Belum Proses CC',
+      statusLabel: ccDone ? `${copyLabel} Terpasang` : 'Belum Proses CC / UNCC',
       date: doc.ccAppliedAt || doc.distributedAt || '-',
       pic: doc.ccAppliedBy || (ccDone ? doc.assignedReviewer : '-'),
-    },
-    {
+    });
+  }
+
+  // Tahap Sosialisasi (UMAN) HANYA berlaku untuk SPO
+  if (policy.requiresSocialization) {
+    items.push({
       key: 'uman_recorded',
-      label: 'UMAN Tercatat',
+      label: 'Sosialisasi (UMAN)',
       completed: umanDone,
       statusLabel: umanDone
         ? activeLinkedUmand?.inputMode === 'upload'
@@ -566,42 +915,62 @@ export function getReleaseMilestones(
         : 'Belum Input/Upload UMAN',
       date: activeLinkedUmand?.eventDate || doc.socializedAt || '-',
       pic: activeLinkedUmand?.submittedBy || doc.socializedBy || '-',
-    },
-    {
-      key: 'released',
-      label: 'Dokumen Rilis',
-      completed: releasedDone,
-      statusLabel: releasedDone ? 'Rilis & Berlaku Aktif' : 'Belum Dirilis',
-      date: doc.releasedAt || (releasedDone ? doc.distributedAt || doc.effectiveDate : '-'),
-      pic: doc.releasedBy || (releasedDone ? doc.assignedReviewer : '-'),
-    },
-  ];
+    });
+  }
+
+  items.push({
+    key: 'released',
+    label: 'Dokumen Rilis',
+    completed: releasedDone,
+    statusLabel: releasedDone ? 'Rilis & Berlaku Aktif' : 'Belum Dirilis',
+    date: doc.releasedAt || (releasedDone ? doc.distributedAt || doc.effectiveDate : '-'),
+    pic: doc.releasedBy || (releasedDone ? doc.assignedReviewer : '-'),
+  });
+
+  return items;
 }
 
 /**
- * Hard release gate:
- * Installing CC alone does NOT release the document.
- * ALL 4 prior milestones (3 verified manual signatures + QR verification + CC completed on Word & PDF + UMAN recorded)
- * must be satisfied before Admin QR can release the document.
+ * Hard release gate adapted strictly per document category:
+ * - SPO: Required TTD + CC/UNCC + Sosialisasi UMAN -> Rilis
+ * - Kebijakan: Required TTD + CC/UNCC -> Rilis (NO Sosialisasi UMAN)
+ * - Pedoman, Panduan, Program Kerja, Laporan Evaluasi, SK: Required TTD -> Rilis (NO CC/UNCC, NO Sosialisasi UMAN)
  */
 export function canFinalizeDocumentRelease(
   doc: HospitalDocument,
   linkedUmand?: UmandRecord
 ): { ok: boolean; missing: string[] } {
   const missing: string[] = [];
+  const policy = getDocumentWorkflowPolicy(doc.category);
+  const hasWordFinal = Boolean((doc.finalWordFileName || doc.wordFileName)?.trim());
 
-  if (!doc.signedPdfFileName?.trim() || !(doc.finalWordFileName || doc.wordFileName)?.trim()) {
-    missing.push('Scan PDF bertanda tangan manual & berkas Word final (.docx) belum lengkap.');
+  if (!hasWordFinal) {
+    missing.push('Berkas Word final (.doc/.docx) belum tersedia.');
   }
-  if (!areAllManualSignaturesVerified(doc.manualSignatures)) {
-    missing.push('Ketiga tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) belum seluruhnya terverifikasi.');
+  if (policy.requiresSignedScan) {
+    if (!doc.signedPdfFileName?.trim()) {
+      missing.push('Scan PDF bertanda tangan manual belum diunggah.');
+    }
+    if (!areAllManualSignaturesVerified(doc.manualSignatures, doc.category)) {
+      missing.push(
+        policy.requiredSigners.length === 1
+          ? 'Tanda tangan manual DIREKTUR RS belum diverifikasi.'
+          : policy.requiredSigners.length === 2
+          ? 'Kedua tanda tangan manual (Ketua Program / PIC & DIREKTUR RS) belum seluruhnya terverifikasi.'
+          : 'Ketiga tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) belum seluruhnya terverifikasi.'
+      );
+    }
   }
-  if (!doc.ccCompleted || !doc.postCcPdfFileName || !doc.postCcWordFileName) {
-    missing.push('Proses CC resmi pada berkas Word (.docx) dan PDF (.pdf) belum diselesaikan.');
+  if (policy.requiresControlCopy) {
+    if (!doc.ccCompleted || !doc.postCcPdfFileName || !doc.postCcWordFileName) {
+      missing.push('Proses pemberian stempel CC / UNCC resmi oleh Admin QR belum disimpan final.');
+    }
   }
-  const activeUmand = linkedUmand && !linkedUmand.cancelledAt ? linkedUmand : undefined;
-  if (!activeUmand && !doc.linkedUmandId) {
-    missing.push('Input UMAN / Upload UMAN belum tercatat dan terhubung ke Portal UMAN.');
+  if (policy.requiresSocialization) {
+    const activeUmand = linkedUmand && !linkedUmand.cancelledAt ? linkedUmand : undefined;
+    if (!activeUmand && !doc.linkedUmandId) {
+      missing.push('Input UMAN / Upload UMAN belum tercatat dan terhubung ke Portal UMAN.');
+    }
   }
 
   return { ok: missing.length === 0, missing };
@@ -635,10 +1004,10 @@ export function applyEvaluationDecision(
   }
 
   const nextVersion = incrementVersion(doc.version);
-  const newEffective = nowIso.slice(0, 10);
-  const expiryDateObj = new Date(nowIso);
-  expiryDateObj.setFullYear(expiryDateObj.getFullYear() + 3);
-  const newExpiry = expiryDateObj.toISOString().slice(0, 10);
+  const newEffective = toWibDateKeyFromValue(nowIso) || getWibDateKey(new Date());
+  const [effY, effM, effD] = newEffective.split('-').map(Number);
+  const expiryDateObj = new Date(Date.UTC(effY + 3, (effM || 1) - 1, effD || 1));
+  const newExpiry = actor.role === 'admin_qr' ? expiryDateObj.toISOString().slice(0, 10) : '';
 
   return {
     ...doc,
@@ -877,6 +1246,7 @@ export function generateTemplateDocumentHtml(
     day: '2-digit',
     month: 'long',
     year: 'numeric',
+    timeZone: 'Asia/Jakarta',
   });
 
   const sectionsByCategory: Record<DocumentCategory, string[]> = {
@@ -982,12 +1352,13 @@ export function buildMonthlyUsageTrends(
     unitFilter === 'ALL' ? 1 : Math.max(0.14, filteredDocs.length / Math.max(1, documents.length));
   const points: MonthlyUsagePoint[] = [];
 
+  const refWib = getWibParts(referenceDate);
   for (let i = 11; i >= 0; i--) {
-    const d = new Date(referenceDate.getFullYear(), referenceDate.getMonth() - i, 1);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const d = new Date(Date.UTC(refWib.year, refWib.month - 1 - i, 1));
+    const yyyy = d.getUTCFullYear();
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
     const monthKey = `${yyyy}-${mm}`;
-    const monthLabel = `${MONTH_SHORT_ID[d.getMonth()]} ${String(yyyy).slice(-2)}`;
+    const monthLabel = `${MONTH_SHORT_ID[d.getUTCMonth()]} ${String(yyyy).slice(-2)}`;
 
     const wave = Math.sin((11 - i) * 0.55) * 14 + (11 - i) * 2.4;
     const baseViews = Math.round((72 + wave) * unitScale);
@@ -999,7 +1370,8 @@ export function buildMonthlyUsageTrends(
     let liveUpdates = 0;
 
     for (const log of filteredLogs) {
-      if (!log.timestamp.startsWith(monthKey)) continue;
+      const logWibDate = toWibDateKeyFromValue(log.timestamp);
+      if (!logWibDate.startsWith(monthKey)) continue;
       if (log.action === 'view' || log.action === 'preview') liveViews++;
       else if (log.action === 'download') liveDownloads++;
       else liveUpdates++;
@@ -1048,7 +1420,7 @@ export function buildDepartmentActivity12m(
     const views = visitorSum + logViews;
     const downloads = Math.max(docDownloadSum, Math.round(visitorSum * 0.28)) + logDownloads;
     const approvals =
-      unitDocs.filter((d) => areAllManualSignaturesVerified(d.manualSignatures)).length * 2 +
+      unitDocs.filter((d) => areAllManualSignaturesVerified(d.manualSignatures, d.category)).length * 2 +
       logApprovals;
     const edits = unitDocs.length * 2 + logEdits;
 
@@ -1071,9 +1443,13 @@ export function filterAuditLogs(
     action?: AuditActionType | 'ALL';
     unit?: HospitalUnit | 'ALL';
     query?: string;
+    dateFrom?: string;
+    dateTo?: string;
   }
 ): DocumentAuditEntry[] {
   const q = (filters.query ?? '').trim().toLowerCase();
+  const dateFrom = (filters.dateFrom ?? '').trim();
+  const dateTo = (filters.dateTo ?? '').trim();
   return logs.filter((entry) => {
     if (filters.action && filters.action !== 'ALL' && entry.action !== filters.action) {
       return false;
@@ -1081,9 +1457,14 @@ export function filterAuditLogs(
     if (filters.unit && filters.unit !== 'ALL' && entry.docUnit !== filters.unit) {
       return false;
     }
+    if (dateFrom || dateTo) {
+      const entryDate = toWibDateKeyFromValue(entry.timestamp);
+      if (dateFrom && entryDate < dateFrom) return false;
+      if (dateTo && entryDate > dateTo) return false;
+    }
     if (q) {
       const hay =
-        `${entry.docNumber} ${entry.docTitle} ${entry.actorName} ${entry.actorRole} ${entry.details} ${entry.actionLabel}`.toLowerCase();
+        `${entry.docNumber} ${entry.docTitle} ${entry.docUnit} ${entry.actorName} ${entry.actorRole} ${entry.details} ${entry.actionLabel}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1091,15 +1472,14 @@ export function filterAuditLogs(
 }
 
 function addDaysIso(baseIso: string, days: number): string {
-  const cleanDate = baseIso.slice(0, 10);
-  const parsed = new Date(`${cleanDate}T00:00:00`);
-  if (Number.isNaN(parsed.getTime())) {
-    const fallback = new Date();
-    fallback.setDate(fallback.getDate() + days);
-    return fallback.toISOString().slice(0, 10);
+  const cleanDate = toWibDateKeyFromValue(baseIso) || getWibDateKey(new Date());
+  const [year, month, day] = cleanDate.split('-').map(Number);
+  if (!year || !month || !day) {
+    const fallback = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+    return getWibDateKey(fallback);
   }
-  parsed.setDate(parsed.getDate() + days);
-  return parsed.toISOString().slice(0, 10);
+  const shifted = new Date(Date.UTC(year, month - 1, day + days));
+  return shifted.toISOString().slice(0, 10);
 }
 
 /**
@@ -1286,8 +1666,8 @@ export function buildPortalNotifications(
           title: doc.title,
           description:
             health.expiryWindow === 'Expired'
-              ? `Masa berlaku berakhir pada ${doc.expiryDate}. Segera lakukan Revisi / Renewal atau arsipkan sebagai Obsolete.`
-              : `Masa berlaku berakhir dalam ${health.daysUntilExpiry} hari (${doc.expiryDate}). Jadwalkan evaluasi bersama Unit ${doc.unit}.`,
+              ? `Masa berlaku berakhir pada ${formatWibDateOnly(doc.expiryDate)}. Segera lakukan Revisi / Renewal atau arsipkan sebagai Obsolete.`
+              : `Masa berlaku berakhir dalam ${health.daysUntilExpiry} hari (${formatWibDateOnly(doc.expiryDate)}). Jadwalkan evaluasi bersama Unit ${doc.unit}.`,
           deadlineDate: doc.expiryDate,
           daysRemaining: health.daysUntilExpiry,
           targetAction: 'document_detail',
@@ -1303,7 +1683,7 @@ export function buildPortalNotifications(
           severity: 'warning',
           badgeLabel: 'Wajib Review Tahunan',
           title: doc.title,
-          description: `Terakhir ditinjau ${doc.lastReviewedAt} (${health.daysSinceLastReview} hari lalu). Wajib evaluasi berkala minimal 1 tahun sekali.`,
+          description: `Terakhir ditinjau ${formatWibDateOnly(doc.lastReviewedAt)} (${health.daysSinceLastReview} hari lalu). Wajib evaluasi berkala minimal 1 tahun sekali.`,
           deadlineDate: doc.expiryDate,
           daysRemaining: Math.min(health.daysUntilExpiry, 14),
           targetAction: 'document_detail',
@@ -1322,7 +1702,7 @@ export function buildPortalNotifications(
     if (a.isEventLog && !b.isEventLog) return -1;
     if (!a.isEventLog && b.isEventLog) return 1;
     if (a.isEventLog && b.isEventLog) {
-      return (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+      return compareTimestampsDesc(a.createdAt, b.createdAt);
     }
     const rankDiff = severityRank[a.severity] - severityRank[b.severity];
     if (rankDiff !== 0) return rankDiff;
@@ -1465,4 +1845,439 @@ export function migrateLegacyStage(rawStage: string): LifecycleStage {
   if (rawStage === 'approval') return 'approver_review';
   if (rawStage === 'release') return 'pending_verification';
   return 'evaluation';
+}
+
+export interface RoleLeftNotificationItem {
+  id: string;
+  docId: string;
+  docNumber: string;
+  docTitle: string;
+  docCategory: DocumentCategory;
+  docCategoryLabel: string;
+  unit: HospitalUnit;
+  kind: 'review' | 'expiry';
+  severity: 'critical' | 'warning' | 'info';
+  statusLabel: string;
+  remainingLabel: string;
+  daysRemaining: number;
+  targetSubTab: 'files' | 'revisions' | 'approvals';
+}
+
+function isUnitInRoleScope(user: UserAccount, unit: HospitalUnit): boolean {
+  if (user.role === 'admin_qr') return true;
+  if (user.role === 'approver') {
+    const scope =
+      user.managedUnits && user.managedUnits.length > 0 ? user.managedUnits : [user.unit];
+    return scope.includes(unit);
+  }
+  return user.unit === unit;
+}
+
+/**
+ * Builds role-relevant left-panel notifications strictly for:
+ * 1) Documents needing review / revision / action by the signed-in role
+ * 2) Documents nearing or past expiry (plus annual review due) in the role's unit scope
+ */
+export function buildRoleLeftNotifications(
+  documents: HospitalDocument[],
+  user: UserAccount | null | undefined,
+  referenceDate: Date = new Date()
+): RoleLeftNotificationItem[] {
+  if (!user || !user.active) return [];
+
+  const items: RoleLeftNotificationItem[] = [];
+
+  for (const doc of documents) {
+    if (doc.stage === 'archived') continue;
+    const inScope = isUnitInRoleScope(user, doc.unit);
+    if (!inScope) continue;
+
+    const categoryLabel = getRegulationFolderLabel(doc.category);
+    const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
+
+    // 1. Role-relevant review / revision / follow-up items
+    if (user.role === 'admin_qr') {
+      if (doc.stage === 'qr_review') {
+        const deadlineDate = addDaysIso(lastTs, 5);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-qr-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: daysRemaining <= 1 ? 'critical' : 'warning',
+          statusLabel: 'Menunggu Review QR',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Terlambat ${Math.abs(daysRemaining)} hari`
+              : daysRemaining === 0
+              ? 'Jatuh tempo hari ini'
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'approvals',
+        });
+      } else if (doc.stage === 'pending_verification') {
+        const verifyTs = doc.signedPackageUploadedAt ?? lastTs;
+        const deadlineDate = addDaysIso(verifyTs, 3);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-verify-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: daysRemaining <= 1 ? 'critical' : 'warning',
+          statusLabel: 'Verifikasi TTD & Rilis QR',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Terlambat ${Math.abs(daysRemaining)} hari`
+              : daysRemaining === 0
+              ? 'Jatuh tempo hari ini'
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'approvals',
+        });
+      }
+    } else if (user.role === 'approver') {
+      if (doc.stage === 'approver_review') {
+        const deadlineDate = addDaysIso(lastTs, 5);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-approver-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: daysRemaining <= 1 ? 'critical' : 'warning',
+          statusLabel: 'Menunggu Review KADEPT/KADIV',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Terlambat ${Math.abs(daysRemaining)} hari`
+              : daysRemaining === 0
+              ? 'Jatuh tempo hari ini'
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'approvals',
+        });
+      } else if (
+        doc.stage === 'draft' &&
+        (doc.workflowSubStatus === 'perlu_revisi' || doc.workflowSubStatus === 'revisi_qr')
+      ) {
+        const revTs = doc.reviewFeedback?.date ?? doc.createdAt;
+        const deadlineDate = addDaysIso(revTs, 5);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-rev-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: 'warning',
+          statusLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi dari QR' : 'Perlu Revisi',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Lewat ${Math.abs(daysRemaining)} hari`
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'revisions',
+        });
+      } else if (doc.stage === 'ready_to_print') {
+        const readyTs = doc.qrReviewedAt ?? lastTs;
+        const deadlineDate = addDaysIso(readyTs, 7);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-print-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: 'info',
+          statusLabel: 'Siap Dicetak & TTD Manual',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Lewat ${Math.abs(daysRemaining)} hari`
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'approvals',
+        });
+      }
+    } else if (user.role === 'user_unit') {
+      if (
+        doc.stage === 'draft' &&
+        (doc.workflowSubStatus === 'perlu_revisi' || doc.workflowSubStatus === 'revisi_qr')
+      ) {
+        const revTs = doc.reviewFeedback?.date ?? doc.createdAt;
+        const deadlineDate = addDaysIso(revTs, 5);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-rev-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: daysRemaining <= 1 ? 'critical' : 'warning',
+          statusLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi dari QR' : 'Perlu Revisi',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Terlambat ${Math.abs(daysRemaining)} hari`
+              : daysRemaining === 0
+              ? 'Jatuh tempo hari ini'
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'revisions',
+        });
+      } else if (doc.stage === 'ready_to_print') {
+        const readyTs = doc.qrReviewedAt ?? lastTs;
+        const deadlineDate = addDaysIso(readyTs, 7);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-print-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: 'info',
+          statusLabel: 'Siap Dicetak & TTD Manual',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Lewat ${Math.abs(daysRemaining)} hari`
+              : `Sisa ${daysRemaining} hari`,
+          daysRemaining,
+          targetSubTab: 'approvals',
+        });
+      }
+    }
+
+    // 2. Expiry & Annual Review notifications for released documents in scope
+    if (doc.stage === 'evaluation') {
+      const health = analyzeDocumentHealth(doc, referenceDate);
+      if (health.expiryWindow === 'Expired') {
+        items.push({
+          id: `left-exp-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'expiry',
+          severity: 'critical',
+          statusLabel: 'Kedaluwarsa (Expired)',
+          remainingLabel: `Lewat ${Math.abs(health.daysUntilExpiry)} hari (${formatWibDateOnly(doc.expiryDate)})`,
+          daysRemaining: health.daysUntilExpiry,
+          targetSubTab: 'files',
+        });
+      } else if (health.expiryWindow !== null) {
+        items.push({
+          id: `left-near-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'expiry',
+          severity: health.expiryWindow === 'H-1 Bulan' ? 'critical' : 'warning',
+          statusLabel: `Mendekati Expired · ${health.expiryWindow}`,
+          remainingLabel: `Sisa ${health.daysUntilExpiry} hari (${formatWibDateOnly(doc.expiryDate)})`,
+          daysRemaining: health.daysUntilExpiry,
+          targetSubTab: 'files',
+        });
+      } else if (health.annualReviewDue) {
+        items.push({
+          id: `left-annual-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'expiry',
+          severity: 'warning',
+          statusLabel: 'Wajib Review Tahunan',
+          remainingLabel: `${health.daysSinceLastReview} hari sejak review terakhir`,
+          daysRemaining: Math.min(health.daysUntilExpiry, 14),
+          targetSubTab: 'files',
+        });
+      }
+    }
+  }
+
+  const severityRank: Record<RoleLeftNotificationItem['severity'], number> = {
+    critical: 0,
+    warning: 1,
+    info: 2,
+  };
+
+  return items.sort((a, b) => {
+    const sevDiff = severityRank[a.severity] - severityRank[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    return a.daysRemaining - b.daysRemaining;
+  });
+}
+
+export interface DocumentVisitRow {
+  docId: string;
+  docTitle: string;
+  docNumber: string;
+  category: DocumentCategory;
+  categoryLabel: string;
+  unit: HospitalUnit;
+  visitCount: number;
+  lastVisitedAt: string;
+}
+
+/**
+ * Aggregates visited/opened documents from real document access logs & audit logs
+ * into a clean list sorted by most recent visit descending, with optional search & date filtering.
+ */
+export function buildDocumentVisitList(
+  documents: HospitalDocument[],
+  auditLogs: DocumentAuditEntry[],
+  filters?: {
+    query?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  }
+): DocumentVisitRow[] {
+  const q = (filters?.query ?? '').trim().toLowerCase();
+  const dateFrom = (filters?.dateFrom ?? '').trim();
+  const dateTo = (filters?.dateTo ?? '').trim();
+
+  const docById = new Map<string, HospitalDocument>();
+  for (const d of documents) {
+    docById.set(d.id, d);
+  }
+
+  // Track visit timestamps & baseline counts per document
+  const visitMap = new Map<
+    string,
+    {
+      docId: string;
+      docTitle: string;
+      docNumber: string;
+      category: DocumentCategory;
+      unit: HospitalUnit;
+      timestamps: string[];
+      fallbackTimestamp: string;
+      baselineCount: number;
+    }
+  >();
+
+  for (const doc of documents) {
+    const viewAccessLogs = doc.accessLogs.filter((l) => l.action === 'view');
+    const timestamps = viewAccessLogs.map((l) => l.timestamp).filter(Boolean);
+    if (doc.visitorsCount > 0 || timestamps.length > 0) {
+      visitMap.set(doc.id, {
+        docId: doc.id,
+        docTitle: doc.title,
+        docNumber: doc.docNumber,
+        category: doc.category,
+        unit: doc.unit,
+        timestamps,
+        fallbackTimestamp: doc.lastReviewedAt || doc.effectiveDate || doc.createdAt || '',
+        baselineCount: doc.visitorsCount,
+      });
+    }
+  }
+
+  for (const entry of auditLogs) {
+    if (entry.action !== 'view' && entry.action !== 'preview') continue;
+    const key = entry.docId || entry.docNumber;
+    const matchedDoc = docById.get(entry.docId);
+    const existing = visitMap.get(key);
+    if (existing) {
+      if (entry.timestamp && !existing.timestamps.includes(entry.timestamp)) {
+        existing.timestamps.push(entry.timestamp);
+      }
+    } else {
+      visitMap.set(key, {
+        docId: key,
+        docTitle: matchedDoc?.title ?? entry.docTitle,
+        docNumber: matchedDoc?.docNumber ?? entry.docNumber,
+        category: matchedDoc?.category ?? 'SPO',
+        unit: matchedDoc?.unit ?? entry.docUnit,
+        timestamps: entry.timestamp ? [entry.timestamp] : [],
+        fallbackTimestamp:
+          matchedDoc?.lastReviewedAt || matchedDoc?.effectiveDate || matchedDoc?.createdAt || '',
+        baselineCount: matchedDoc?.visitorsCount ?? 0,
+      });
+    }
+  }
+
+  const rows: DocumentVisitRow[] = [];
+  for (const rec of visitMap.values()) {
+    const effectiveTimestamps =
+      rec.timestamps.length > 0
+        ? rec.timestamps
+        : rec.fallbackTimestamp
+        ? [rec.fallbackTimestamp]
+        : [];
+    const sortedTs = [...effectiveTimestamps].filter(Boolean).sort(compareTimestampsDesc);
+    const filteredTs =
+      dateFrom || dateTo
+        ? sortedTs.filter((ts) => {
+            const d = toWibDateKeyFromValue(ts);
+            if (dateFrom && d < dateFrom) return false;
+            if (dateTo && d > dateTo) return false;
+            return true;
+          })
+        : sortedTs;
+
+    if ((dateFrom || dateTo) && filteredTs.length === 0) continue;
+
+    const lastVisitedAt = filteredTs[0] ?? sortedTs[0] ?? '';
+    const visitCount =
+      dateFrom || dateTo
+        ? filteredTs.length
+        : Math.max(rec.baselineCount, sortedTs.length);
+
+    if (visitCount <= 0) continue;
+
+    const categoryLabel = getRegulationFolderLabel(rec.category);
+    if (q) {
+      const hay =
+        `${rec.docTitle} ${rec.docNumber} ${categoryLabel} ${rec.category} ${rec.unit}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+
+    rows.push({
+      docId: rec.docId,
+      docTitle: rec.docTitle,
+      docNumber: rec.docNumber,
+      category: rec.category,
+      categoryLabel,
+      unit: rec.unit,
+      visitCount,
+      lastVisitedAt,
+    });
+  }
+
+  return rows.sort((a, b) => {
+    const timeDiff = compareTimestampsDesc(a.lastVisitedAt, b.lastVisitedAt);
+    if (timeDiff !== 0) return timeDiff;
+    return b.visitCount - a.visitCount;
+  });
 }

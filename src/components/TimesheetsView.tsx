@@ -13,7 +13,28 @@ import { motion } from 'motion/react';
 import { useAppStore } from '../context/AppStore';
 import { HOSPITAL_UNITS, type HospitalDocument, type HospitalUnit } from '../types/qr';
 import { analyzeDocumentHealth, incrementVersion } from '../utils/documentLogic';
+import { useServerWibClock } from '../hooks/useServerWibClock';
+import { formatWibDateOnly, formatWibDateTime, getWibDateKey } from '../utils/wibTime';
 import { PageHeroBanner } from './PageHeroBanner';
+
+type ExclusiveTimesheetBucket =
+  | 'Expired'
+  | 'H-1 Bulan'
+  | 'H-3 Bulan'
+  | 'H-6 Bulan'
+  | 'annual'
+  | 'berlaku';
+
+function getExclusiveTimesheetBucket(
+  health: ReturnType<typeof analyzeDocumentHealth>
+): ExclusiveTimesheetBucket {
+  if (health.expiryWindow === 'Expired') return 'Expired';
+  if (health.expiryWindow === 'H-1 Bulan') return 'H-1 Bulan';
+  if (health.expiryWindow === 'H-3 Bulan') return 'H-3 Bulan';
+  if (health.expiryWindow === 'H-6 Bulan') return 'H-6 Bulan';
+  if (health.annualReviewDue) return 'annual';
+  return 'berlaku';
+}
 
 export const TimesheetsView: React.FC = () => {
   const {
@@ -26,6 +47,8 @@ export const TimesheetsView: React.FC = () => {
     markAnnualReviewVerified,
   } = useAppStore();
 
+  const serverNow = useServerWibClock();
+  const wibDateKey = getWibDateKey(serverNow);
   const [unitFilter, setUnitFilter] = useState<HospitalUnit | 'ALL'>('ALL');
   const [windowFilter, setWindowFilter] = useState<
     'ALL' | 'H-1 Bulan' | 'H-3 Bulan' | 'H-6 Bulan' | 'Expired' | 'annual'
@@ -72,37 +95,39 @@ export const TimesheetsView: React.FC = () => {
   }
 
   const monitored = useMemo(() => {
+    const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
     return documents
       .filter((d) => d.stage === 'evaluation')
-      .map((doc) => ({ doc, health: analyzeDocumentHealth(doc) }))
+      .map((doc) => {
+        const health = analyzeDocumentHealth(doc, refDate);
+        const bucket = getExclusiveTimesheetBucket(health);
+        return { doc, health, bucket };
+      })
       .sort((a, b) => a.health.daysUntilExpiry - b.health.daysUntilExpiry);
-  }, [documents]);
+  }, [documents, wibDateKey]);
 
+  // Every document belongs to exactly ONE status bucket at a time (Expired is strictly separated from Review Tahunan)
   const counts = useMemo(() => {
     return {
-      expired: monitored.filter((m) => m.health.expiryWindow === 'Expired').length,
-      h1: monitored.filter((m) => m.health.expiryWindow === 'H-1 Bulan').length,
-      h3: monitored.filter((m) => m.health.expiryWindow === 'H-3 Bulan').length,
-      h6: monitored.filter((m) => m.health.expiryWindow === 'H-6 Bulan').length,
-      annual: monitored.filter((m) => m.health.annualReviewDue).length,
+      expired: monitored.filter((m) => m.bucket === 'Expired').length,
+      h1: monitored.filter((m) => m.bucket === 'H-1 Bulan').length,
+      h3: monitored.filter((m) => m.bucket === 'H-3 Bulan').length,
+      h6: monitored.filter((m) => m.bucket === 'H-6 Bulan').length,
+      annual: monitored.filter((m) => m.bucket === 'annual').length,
     };
   }, [monitored]);
 
   const unitExpiryGroups = useMemo(() => {
     return HOSPITAL_UNITS.map((unit) => {
-      const items = monitored.filter(
-        (m) =>
-          m.doc.unit === unit && (m.health.expiryWindow !== null || m.health.annualReviewDue)
-      );
+      const items = monitored.filter((m) => m.doc.unit === unit && m.bucket !== 'berlaku');
       return { unit, count: items.length };
     }).filter((g) => g.count > 0);
   }, [monitored]);
 
   const filteredRows = useMemo(() => {
-    return monitored.filter(({ doc, health }) => {
+    return monitored.filter(({ doc, bucket }) => {
       if (unitFilter !== 'ALL' && doc.unit !== unitFilter) return false;
-      if (windowFilter === 'annual') return health.annualReviewDue;
-      if (windowFilter !== 'ALL') return health.expiryWindow === windowFilter;
+      if (windowFilter !== 'ALL') return bucket === windowFilter;
       return true;
     });
   }, [monitored, unitFilter, windowFilter]);
@@ -145,7 +170,7 @@ export const TimesheetsView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 min-w-0 max-w-full">
       <PageHeroBanner
         eyebrow="Evaluasi Berkala &amp; Pengingat Otomatis"
         title="Timesheets — Monitoring Masa Berlaku &amp; Evaluasi"
@@ -269,7 +294,7 @@ export const TimesheetsView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                filteredRows.map(({ doc, health }) => {
+                filteredRows.map(({ doc, health, bucket }) => {
                   const statusTone = {
                     green: 'bg-emerald-50 text-emerald-800 border-emerald-200',
                     amber: 'bg-amber-50 text-amber-800 border-amber-200',
@@ -278,8 +303,9 @@ export const TimesheetsView: React.FC = () => {
                   }[health.colorTone];
 
                   const alertType =
-                    health.expiryWindow ??
-                    (health.annualReviewDue ? 'Wajib Review Tahunan' : 'Evaluasi Berkala');
+                    bucket === 'annual'
+                      ? 'Wajib Review Tahunan'
+                      : health.expiryWindow ?? 'Evaluasi Berkala';
 
                   return (
                     <tr key={doc.id} className="hover:bg-slate-50/70">
@@ -293,34 +319,42 @@ export const TimesheetsView: React.FC = () => {
                       </td>
                       <td className="py-3.5 px-3 whitespace-nowrap">
                         <p className="font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                          {doc.expiryDate}
+                          {formatWibDateOnly(doc.expiryDate, 'Belum ditetapkan')}
                         </p>
                         <p
                           className={`text-xs font-mono tabular-nums ${
-                            health.daysUntilExpiry < 0
+                            !doc.expiryDate
+                              ? 'text-slate-400'
+                              : health.daysUntilExpiry < 0
                               ? 'text-red-700 font-semibold'
                               : health.daysUntilExpiry <= 180
                               ? 'text-amber-700'
                               : 'text-slate-500'
                           }`}
                         >
-                          {health.daysUntilExpiry < 0
+                          {!doc.expiryDate
+                            ? 'Menunggu Admin QR'
+                            : health.daysUntilExpiry < 0
                             ? `Lewat ${Math.abs(health.daysUntilExpiry)} hari`
                             : `${health.daysUntilExpiry} hari lagi`}
                         </p>
                       </td>
                       <td className="py-3.5 px-3 whitespace-nowrap">
                         <p className="font-mono text-xs text-slate-700 tabular-nums">
-                          {doc.lastReviewedAt}
+                          {formatWibDateOnly(doc.lastReviewedAt)}
                         </p>
                         <p
                           className={`text-xs ${
-                            health.annualReviewDue
+                            bucket === 'Expired'
+                              ? 'text-rose-700 font-medium'
+                              : bucket === 'annual'
                               ? 'text-amber-700 font-semibold'
                               : 'text-slate-500'
                           }`}
                         >
-                          {health.annualReviewDue
+                          {bucket === 'Expired'
+                            ? 'Sudah Expired'
+                            : bucket === 'annual'
                             ? `Jatuh tempo (${health.daysSinceLastReview} hr)`
                             : 'Sesuai jadwal'}
                         </p>
@@ -387,7 +421,7 @@ export const TimesheetsView: React.FC = () => {
                 </p>
               </div>
               <span className="font-mono text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-                {r.sentAt}
+                {formatWibDateTime(r.sentAt)}
               </span>
             </div>
           ))}
@@ -475,7 +509,7 @@ export const TimesheetsView: React.FC = () => {
                     {reminderModalDoc.doc.docNumber} — {reminderModalDoc.doc.title}
                   </strong>{' '}
                   masuk kategori peringatan <strong>{reminderModalDoc.alertType}</strong> (Masa
-                  berlaku hingga {reminderModalDoc.doc.expiryDate}).
+                  berlaku hingga {formatWibDateOnly(reminderModalDoc.doc.expiryDate, 'Belum ditetapkan')}).
                 </p>
                 <p>
                   Mohon segera lakukan evaluasi berkala bersama Departemen QR untuk menentukan
