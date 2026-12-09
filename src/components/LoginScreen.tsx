@@ -14,6 +14,7 @@ import {
 import { useAppStore } from '../context/AppStore';
 import type { UserRole } from '../types/qr';
 import { MayapadaLogo } from './MayapadaLogo';
+import { unlockNotifAudio } from '../utils/notificationSound';
 
 interface RoleOption {
   role: UserRole;
@@ -68,6 +69,7 @@ export const LoginScreen: React.FC = () => {
       setErrorMsg('Mohon masukkan email karyawan dan kata sandi resmi Anda.');
       return;
     }
+    void unlockNotifAudio(false);
     const res = loginWithCredentials(email, password, selectedRole);
     if (!res.ok && res.error) {
       setErrorMsg(res.error);

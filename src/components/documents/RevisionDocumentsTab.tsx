@@ -36,6 +36,7 @@ import {
 import { DocumentDetailModal } from './DocumentDetailModal';
 import { PdfPreviewModal } from './PdfPreviewModal';
 import { formatWibDateTime } from '../../utils/wibTime';
+import { convertWordFileToPdf } from '../../utils/wordToPdfConverter';
 
 const SPO_LEVELS: SpoLevel[] = ['System', 'Organization', 'Division', 'Department'];
 const SPO_CATEGORIES: SpoCategoryType[] = ['Clinical', 'Manajemen', 'Regulatory'];
@@ -162,6 +163,7 @@ export const RevisionDocumentsTab: React.FC = () => {
 
   const handleWordUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !formState) return;
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.docx') && !lower.endsWith('.doc')) {
@@ -172,15 +174,33 @@ export const RevisionDocumentsTab: React.FC = () => {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
+        const wordDataUrl = reader.result as string;
         setFormState((prev) =>
           prev
             ? {
                 ...prev,
                 wordFileName: file.name,
-                wordFileBase64: reader.result as string,
+                wordFileBase64: wordDataUrl,
               }
             : prev
         );
+        // Auto-sync PDF directly from uploaded Word file so Word & PDF preview always match the same version
+        const activeRevisionDoc = visibleDocuments.find((d) => d.id === expandedDocId);
+        void convertWordFileToPdf(file, { category: activeRevisionDoc?.category })
+          .then((res) => {
+            setFormState((prev) =>
+              prev && prev.wordFileBase64 === wordDataUrl && !prev.pdfFileBase64
+                ? {
+                    ...prev,
+                    pdfFileName: file.name.replace(/\.(docx?|DOCX?)$/, '.pdf'),
+                    pdfFileBase64: res.pdfBase64,
+                  }
+                : prev
+            );
+          })
+          .catch(() => {
+            // Keep existing manual PDF upload option if conversion cannot complete
+          });
       }
     };
     reader.readAsDataURL(file);

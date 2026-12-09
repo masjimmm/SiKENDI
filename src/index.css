@@ -218,6 +218,33 @@
   animation: bioScanSweep 1.6s ease-in-out infinite;
 }
 
+/* Subtle one-shot notification bell shake (does not loop or blink continuously) */
+@keyframes bellRing {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  15% {
+    transform: rotate(14deg);
+  }
+  30% {
+    transform: rotate(-12deg);
+  }
+  45% {
+    transform: rotate(9deg);
+  }
+  60% {
+    transform: rotate(-6deg);
+  }
+  75% {
+    transform: rotate(3deg);
+  }
+}
+
+.animate-bell-ring {
+  transform-origin: top center;
+  animation: bellRing 0.75s ease-in-out 1;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

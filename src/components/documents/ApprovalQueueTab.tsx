@@ -70,6 +70,7 @@ import {
 } from '../../utils/spoGenerator';
 import { UmandFormPanel } from '../UmandFormPanel';
 import { PdfPreviewModal } from './PdfPreviewModal';
+import { convertWordFileToPdf } from '../../utils/wordToPdfConverter';
 
 const QR_FOLDER_STYLE: Record<
   DocumentCategory,
@@ -383,8 +384,26 @@ export const ApprovalQueueTab: React.FC = () => {
             : { ...prev, wordFileName: file.name, wordFileBase64: result }
           : null
       );
+      if (kind === 'word' && result) {
+        const targetDoc = visibleDocuments.find((d) => d.id === approverEditDocId);
+        void convertWordFileToPdf(file, { category: targetDoc?.category })
+          .then((conv) => {
+            setApproverDraft((prev) =>
+              prev && prev.wordFileBase64 === result && !prev.pdfFileBase64
+                ? {
+                    ...prev,
+                    pdfFileName: file.name.replace(/\.(docx?|DOCX?)$/, '.pdf'),
+                    pdfFileBase64: conv.pdfBase64,
+                  }
+                : prev
+            );
+          })
+          .catch(() => {
+            // Allow manual PDF upload fallback
+          });
+      }
     };
-    if (file.size <= 2_500_000) {
+    if (file.size <= 8_000_000) {
       reader.readAsDataURL(file);
     } else {
       setApproverDraft((prev) =>
@@ -465,6 +484,7 @@ export const ApprovalQueueTab: React.FC = () => {
 
   const handleQrFilePick = (kind: 'word' | 'pdf', e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !qrMetaDraft) return;
     const lower = file.name.toLowerCase();
     if (kind === 'word' && !lower.endsWith('.docx') && !lower.endsWith('.doc')) {
@@ -483,6 +503,22 @@ export const ApprovalQueueTab: React.FC = () => {
         setQrMetaDraft((prev) =>
           prev ? { ...prev, wordFileName: file.name, wordFileBase64: result } : prev
         );
+        const targetDoc = visibleDocuments.find((d) => d.id === qrMetaDocId);
+        void convertWordFileToPdf(file, { category: targetDoc?.category })
+          .then((conv) => {
+            setQrMetaDraft((prev) =>
+              prev && prev.wordFileBase64 === result && !prev.pdfFileBase64
+                ? {
+                    ...prev,
+                    pdfFileName: file.name.replace(/\.(docx?|DOCX?)$/, '.pdf'),
+                    pdfFileBase64: conv.pdfBase64,
+                  }
+                : prev
+            );
+          })
+          .catch(() => {
+            // Allow manual PDF upload fallback
+          });
       } else {
         const raw = result.includes(',') ? result.split(',')[1] : result;
         setQrMetaDraft((prev) =>

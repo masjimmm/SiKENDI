@@ -4,25 +4,33 @@ import {
   Document,
   Footer,
   Header,
+  HeightRule,
+  HorizontalPositionRelativeFrom,
   ImageRun,
   Packer,
   PageBreak,
   PageNumber,
   Paragraph,
+  SectionType,
   ShadingType,
   Table,
   TableCell,
+  TableLayoutType,
   TableRow,
   TextRun,
+  TextWrappingType,
   VerticalAlign,
+  VerticalPositionRelativeFrom,
   WidthType,
+  type ISectionOptions,
 } from 'docx';
 import type { DocumentCategory, HospitalUnit } from '../types/qr';
 
-const NAVY_HEX = '0F2C59';
+const NAVY_BANNER_HEX = '0B2154';
+const APPROVAL_NAVY_HEX = '1C3B6E';
 const MHKN_BLUE_HEX = '0065A4';
-const LIGHT_SHADE_HEX = 'EEF4FA';
-const BORDER_HEX = '1E293B';
+const FOOTER_BADGE_RED_HEX = 'B83B3B';
+const BORDER_HEX = '000000';
 const MUTED_HEX = '475569';
 const FONT_FAMILY = 'Times New Roman';
 
@@ -36,6 +44,12 @@ export interface OfficialTemplateMeta {
   title?: string;
   docNumber?: string;
   programPicName?: string;
+  /** Optional asset overrides (used in Node verification tests where window.fetch is unavailable) */
+  assetOverrides?: {
+    logoBytes?: Uint8Array | null;
+    healthcareLogoBytes?: Uint8Array | null;
+    coverBgBytes?: Uint8Array | null;
+  };
 }
 
 export interface OfficialPdfReferenceInfo {
@@ -114,32 +128,52 @@ export function getOfficialPdfReferenceInfo(
 }
 
 let cachedLogoBytes: Uint8Array | null | undefined;
+let cachedHealthcareLogoBytes: Uint8Array | null | undefined;
+let cachedCoverBgBytes: Uint8Array | null | undefined;
 
-async function fetchMhknLogoBytes(): Promise<Uint8Array | null> {
-  if (cachedLogoBytes !== undefined) return cachedLogoBytes;
+async function fetchBinaryAsset(urls: string[]): Promise<Uint8Array | null> {
   if (typeof window === 'undefined' || typeof fetch === 'undefined') {
-    cachedLogoBytes = null;
     return null;
   }
-  const candidates = [
-    '/assets/aistudio/LOGO_684a4f40.png',
-    '/assets/mayapada-logo.png',
-  ];
-  for (const url of candidates) {
+  for (const url of urls) {
     try {
       const res = await fetch(url);
       if (!res.ok) continue;
       const buf = await res.arrayBuffer();
       if (buf.byteLength > 100) {
-        cachedLogoBytes = new Uint8Array(buf);
-        return cachedLogoBytes;
+        return new Uint8Array(buf);
       }
     } catch {
       // try next candidate
     }
   }
-  cachedLogoBytes = null;
   return null;
+}
+
+async function fetchMhknLogoBytes(): Promise<Uint8Array | null> {
+  if (cachedLogoBytes !== undefined) return cachedLogoBytes;
+  cachedLogoBytes = await fetchBinaryAsset([
+    '/assets/aistudio/LOGO_684a4f40.png',
+    '/assets/mayapada-logo.png',
+  ]);
+  return cachedLogoBytes;
+}
+
+async function fetchHealthcareLogoBytes(): Promise<Uint8Array | null> {
+  if (cachedHealthcareLogoBytes !== undefined) return cachedHealthcareLogoBytes;
+  cachedHealthcareLogoBytes = await fetchBinaryAsset([
+    '/assets/templates/mayapada-healthcare-logo.jpg',
+    '/assets/aistudio/LOGO_684a4f40.png',
+  ]);
+  return cachedHealthcareLogoBytes;
+}
+
+async function fetchCoverBgBytes(): Promise<Uint8Array | null> {
+  if (cachedCoverBgBytes !== undefined) return cachedCoverBgBytes;
+  cachedCoverBgBytes = await fetchBinaryAsset([
+    '/assets/templates/mhkn-cover-bg.jpg',
+  ]);
+  return cachedCoverBgBytes;
 }
 
 const SOLID_BORDERS = {
@@ -156,6 +190,13 @@ const NO_BORDERS = {
   right: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
 };
 
+const CELL_MARGINS_KEBIJAKAN = {
+  top: 70,
+  bottom: 70,
+  left: 110,
+  right: 110,
+};
+
 function pText(
   text: string,
   opts?: {
@@ -168,6 +209,7 @@ function pText(
     spaceBefore?: number;
     spaceAfter?: number;
     leftIndent?: number;
+    line?: number;
   }
 ): Paragraph {
   return new Paragraph({
@@ -175,7 +217,7 @@ function pText(
     spacing: {
       before: opts?.spaceBefore ?? 0,
       after: opts?.spaceAfter ?? 100,
-      line: 276, // 1.15 line spacing
+      line: opts?.line ?? 276, // 1.15 line spacing
     },
     indent: opts?.leftIndent ? { left: opts.leftIndent } : undefined,
     children: [
@@ -195,17 +237,18 @@ function pText(
 function makeLogoParagraph(
   logoBytes: Uint8Array | null,
   align: (typeof AlignmentType)[keyof typeof AlignmentType] = AlignmentType.LEFT,
-  width = 165,
-  height = 48
+  width = 155,
+  height = 46,
+  imgType: 'png' | 'jpg' = 'png'
 ): Paragraph {
-  if (logoBytes) {
+  if (logoBytes && logoBytes.byteLength > 100) {
     return new Paragraph({
       alignment: align,
-      spacing: { before: 0, after: 120 },
+      spacing: { before: 0, after: 80 },
       children: [
         new ImageRun({
           data: logoBytes,
-          type: 'png',
+          type: imgType,
           transformation: { width, height },
         }),
       ],
@@ -213,7 +256,7 @@ function makeLogoParagraph(
   }
   return new Paragraph({
     alignment: align,
-    spacing: { before: 0, after: 120 },
+    spacing: { before: 0, after: 80 },
     children: [
       new TextRun({
         text: 'mayapada hospital',
@@ -235,11 +278,80 @@ function makeLogoParagraph(
 
 function makeMhknHeader(logoBytes: Uint8Array | null): Header {
   return new Header({
-    children: [makeLogoParagraph(logoBytes, AlignmentType.LEFT, 150, 44)],
+    children: [makeLogoParagraph(logoBytes, AlignmentType.LEFT, 150, 44, 'png')],
   });
 }
 
-function makeMhknFooter(footerLabel: string): Footer {
+/**
+ * Footer matching attached Panduan, Pedoman Pelayanan, Pedoman Pengorganisasian,
+ * Pedoman Kerja, and Program Kerja PDFs: right-aligned document code + red square page badge.
+ */
+function makeMhknBadgedFooter(footerLabel: string): Footer {
+  return new Footer({
+    children: [
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        layout: TableLayoutType.FIXED,
+        columnWidths: [8400, 672],
+        borders: {
+          ...NO_BORDERS,
+          insideHorizontal: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+          insideVertical: { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' },
+        },
+        rows: [
+          new TableRow({
+            height: { value: 420, rule: HeightRule.ATLEAST },
+            children: [
+              new TableCell({
+                width: { size: 8400, type: WidthType.DXA },
+                borders: NO_BORDERS,
+                verticalAlign: VerticalAlign.CENTER,
+                margins: { right: 140 },
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.RIGHT,
+                    spacing: { before: 0, after: 0 },
+                    children: [
+                      new TextRun({
+                        text: footerLabel,
+                        font: FONT_FAMILY,
+                        size: 20, // 10pt
+                        color: '000000',
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+              new TableCell({
+                width: { size: 672, type: WidthType.DXA },
+                borders: NO_BORDERS,
+                shading: { type: ShadingType.CLEAR, color: 'auto', fill: FOOTER_BADGE_RED_HEX },
+                verticalAlign: VerticalAlign.CENTER,
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    spacing: { before: 0, after: 0 },
+                    children: [
+                      new TextRun({
+                        children: [PageNumber.CURRENT],
+                        font: FONT_FAMILY,
+                        size: 20,
+                        bold: true,
+                        color: 'FFFFFF',
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+function makeSimpleFooter(footerLabel: string): Footer {
   return new Footer({
     children: [
       new Paragraph({
@@ -261,6 +373,123 @@ function makeMhknFooter(footerLabel: string): Footer {
       }),
     ],
   });
+}
+
+/**
+ * Builds the dedicated Page 1 Cover Section matching the attached MHKN cover PDFs
+ * (Panduan, Pedoman Pelayanan, Pedoman Pengorganisasian, Pedoman Kerja, Program Kerja, Laporan Evaluasi):
+ * - Full-bleed A4 MHKN building cover photo with white logo box top-left & semi-transparent white trapezoid banner bottom
+ * - Bold Times New Roman uppercase title lines centered inside the bottom banner
+ * - Zero header/footer on Page 1; body starts on Page 2 with page numbering starting at 1.
+ */
+function buildCoverSection(params: {
+  coverBgBytes: Uint8Array | null;
+  logoBytes: Uint8Array | null;
+  docTitleLine: string;
+  unitLine: string;
+}): ISectionOptions {
+  const year = new Date().getFullYear();
+  const children: Paragraph[] = [];
+
+  if (params.coverBgBytes && params.coverBgBytes.byteLength > 1000) {
+    // Full-bleed A4 cover background behind text (exact 1:1 with attached MHKN templates)
+    children.push(
+      new Paragraph({
+        spacing: { before: 0, after: 0, line: 240 },
+        children: [
+          new ImageRun({
+            data: params.coverBgBytes,
+            type: 'jpg',
+            transformation: { width: 794, height: 1123 }, // Exact A4 210mm x 297mm at 96 DPI
+            floating: {
+              horizontalPosition: {
+                relative: HorizontalPositionRelativeFrom.PAGE,
+                offset: 0,
+              },
+              verticalPosition: {
+                relative: VerticalPositionRelativeFrom.PAGE,
+                offset: 0,
+              },
+              behindDocument: true,
+              wrap: { type: TextWrappingType.NONE },
+            },
+          }),
+        ],
+      })
+    );
+    // Position title block accurately inside the bottom white trapezoid banner (~83% down A4 page)
+    children.push(
+      new Paragraph({
+        spacing: { before: 12950, after: 40, line: 276 },
+        alignment: AlignmentType.CENTER,
+        children: [
+          new TextRun({
+            text: params.docTitleLine.toUpperCase(),
+            font: FONT_FAMILY,
+            size: 28, // 14pt bold
+            bold: true,
+            color: '000000',
+          }),
+        ],
+      })
+    );
+  } else {
+    // Clean fallback if cover image cannot be loaded in offline test context
+    children.push(
+      makeLogoParagraph(params.logoBytes, AlignmentType.LEFT, 185, 54, 'png'),
+      pText('', { spaceBefore: 3600, spaceAfter: 100 }),
+      pText(params.docTitleLine.toUpperCase(), {
+        bold: true,
+        size: 30,
+        color: NAVY_BANNER_HEX,
+        align: AlignmentType.CENTER,
+        spaceAfter: 100,
+      })
+    );
+  }
+
+  children.push(
+    pText(params.unitLine.toUpperCase(), {
+      bold: true,
+      size: 28,
+      color: '000000',
+      align: AlignmentType.CENTER,
+      spaceAfter: 40,
+    }),
+    pText('MAYAPADA HOSPITAL KUNINGAN', {
+      bold: true,
+      size: 28,
+      color: '000000',
+      align: AlignmentType.CENTER,
+      spaceAfter: 40,
+    }),
+    pText(`TAHUN ${year}`, {
+      bold: true,
+      size: 28,
+      color: '000000',
+      align: AlignmentType.CENTER,
+      spaceAfter: 0,
+    })
+  );
+
+  return {
+    properties: {
+      titlePage: true,
+      page: {
+        size: { width: 11906, height: 16838 }, // A4
+        margin: { top: 400, right: 900, bottom: 400, left: 900 },
+      },
+    },
+    headers: {
+      first: new Header({ children: [new Paragraph({ children: [] })] }),
+      default: new Header({ children: [new Paragraph({ children: [] })] }),
+    },
+    footers: {
+      first: new Footer({ children: [new Paragraph({ children: [] })] }),
+      default: new Footer({ children: [new Paragraph({ children: [] })] }),
+    },
+    children,
+  };
 }
 
 /**
@@ -318,125 +547,224 @@ function buildSkDirekturBlocks(params: {
   ];
 }
 
-function buildCoverBlocks(params: {
-  logoBytes: Uint8Array | null;
-  docTitleLine: string;
-  unitLine: string;
-}): Paragraph[] {
-  const year = new Date().getFullYear();
-  return [
-    makeLogoParagraph(params.logoBytes, AlignmentType.CENTER, 210, 62),
-    pText('', { spaceBefore: 1200, spaceAfter: 100 }),
-    pText(params.docTitleLine.toUpperCase(), {
-      bold: true,
-      size: 32,
-      color: NAVY_HEX,
-      align: AlignmentType.CENTER,
-      spaceAfter: 140,
-    }),
-    pText(params.unitLine.toUpperCase(), {
-      bold: true,
-      size: 28,
-      align: AlignmentType.CENTER,
-      spaceAfter: 2200,
-    }),
-    pText('MAYAPADA HOSPITAL KUNINGAN', {
-      bold: true,
-      size: 26,
-      color: MHKN_BLUE_HEX,
-      align: AlignmentType.CENTER,
-      spaceAfter: 60,
-    }),
-    pText(`TAHUN ${year}`, {
-      bold: true,
-      size: 24,
-      align: AlignmentType.CENTER,
-      spaceAfter: 120,
-    }),
-    new Paragraph({ children: [new PageBreak()] }),
-  ];
-}
-
-function buildKebijakanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null): Document {
-  const titleText = (meta.title?.trim() || 'KEBIJAKAN ...').toUpperCase();
+/**
+ * Builds the Kebijakan .docx template matching CONTOH_TEMPLATE_KEBIJAKAN_BESAR_c5cf4165.pdf 1:1:
+ * - Page 1: Dark-navy banner bar + 4-column merged Header Metadata Table + 4-column 8-row Riwayat Perubahan Table
+ * - Page 2: DAFTAR ISI
+ * - Body: Sections 1..8 including Kode Divisi, Departemen dan Unit 3-column table with merged group headers
+ * - Final Page: 5-column 5-row APPROVAL Table (navy top bar + white column headers + 3 spacious signature rows)
+ */
+function buildKebijakanDoc(
+  meta: OfficialTemplateMeta,
+  healthcareLogoBytes: Uint8Array | null
+): Document {
+  const bannerTitle = meta.title?.trim()
+    ? meta.title.trim().toUpperCase()
+    : 'KEBIJAKAN ... (isi judul dengan kebijakan terkait apa)';
+  const docTitleDisplay = meta.title?.trim() || 'Judul Kebijakan';
   const docNo = meta.docNumber?.trim() || 'Diisi oleh QRM';
 
-  const headerMetaTable = new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
+  // Letter width 12240 twips - 2 * 1417 twips (2.5cm margins) = 9406 twips content width
+  const CONTENT_W = 9406;
+
+  // Top dark-navy banner box (separate block above header table, identical to Page 1 of reference PDF)
+  const titleBannerTable = new Table({
+    width: { size: CONTENT_W, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: [CONTENT_W],
     rows: [
       new TableRow({
+        cantSplit: true,
+        height: { value: 760, rule: HeightRule.ATLEAST },
         children: [
           new TableCell({
-            width: { size: 100, type: WidthType.PERCENTAGE },
-            columnSpan: 3,
-            shading: { type: ShadingType.CLEAR, color: 'auto', fill: NAVY_HEX },
-            borders: SOLID_BORDERS,
-            children: [
-              pText(titleText, {
-                bold: true,
-                size: 26,
-                color: 'FFFFFF',
-                align: AlignmentType.CENTER,
-                spaceBefore: 60,
-                spaceAfter: 60,
-              }),
-            ],
-          }),
-        ],
-      }),
-      new TableRow({
-        children: [
-          new TableCell({
-            width: { size: 28, type: WidthType.PERCENTAGE },
+            width: { size: CONTENT_W, type: WidthType.DXA },
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: NAVY_BANNER_HEX },
             borders: SOLID_BORDERS,
             verticalAlign: VerticalAlign.CENTER,
+            margins: { top: 100, bottom: 100, left: 140, right: 140 },
             children: [
-              makeLogoParagraph(logoBytes, AlignmentType.CENTER, 125, 36),
-              pText('KEBIJAKAN', { bold: true, size: 22, align: AlignmentType.CENTER, spaceAfter: 40 }),
-            ],
-          }),
-          new TableCell({
-            width: { size: 42, type: WidthType.PERCENTAGE },
-            borders: SOLID_BORDERS,
-            children: [
-              pText(`JUDUL: ${meta.title?.trim() || '[Isi Judul Kebijakan]'}`, { bold: true, size: 20, spaceAfter: 60 }),
-              pText('TINGKAT:', { bold: true, size: 20, spaceAfter: 20 }),
-              pText('☐ System   ☐ Organization   ☐ Division   ☐ Departement', { size: 18, spaceAfter: 60 }),
-              pText('KATEGORI:', { bold: true, size: 20, spaceAfter: 20 }),
-              pText('☐ Clinical   ☐ Manajemen   ☐ Regulatory', { size: 18, spaceAfter: 40 }),
-            ],
-          }),
-          new TableCell({
-            width: { size: 30, type: WidthType.PERCENTAGE },
-            borders: SOLID_BORDERS,
-            children: [
-              pText(`No: ${docNo}`, { bold: true, size: 20, spaceAfter: 60 }),
-              pText('TANGGAL TERBIT:', { bold: true, size: 18, spaceAfter: 40 }),
-              pText('DD / MM / YYYY', { size: 18, color: MUTED_HEX, spaceAfter: 60 }),
-              pText('TANGGAL EFEKTIF:', { bold: true, size: 18, spaceAfter: 40 }),
-              pText('DD / MM / YYYY', { size: 18, color: MUTED_HEX, spaceAfter: 40 }),
+              pText(bannerTitle, {
+                bold: true,
+                size: 30, // 15pt
+                color: 'FFFFFF',
+                align: AlignmentType.CENTER,
+                spaceBefore: 20,
+                spaceAfter: 20,
+              }),
             ],
           }),
         ],
       }),
+    ],
+  });
+
+  // Exact 4-column Header Metadata Table (31% / 20% / 21% / 28% = 9406 twips)
+  const H_COL = [2916, 1881, 1975, 2634];
+  const headerMetaTable = new Table({
+    width: { size: CONTENT_W, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: H_COL,
+    rows: [
+      // Row 1: Logo | JUDUL (colSpan 2) | No: Diisi oleh QRM
       new TableRow({
+        cantSplit: true,
+        height: { value: 1120, rule: HeightRule.ATLEAST },
         children: [
           new TableCell({
+            width: { size: H_COL[0], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.CENTER,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              makeLogoParagraph(healthcareLogoBytes, AlignmentType.CENTER, 148, 63, 'jpg'),
+            ],
+          }),
+          new TableCell({
+            width: { size: H_COL[1] + H_COL[2], type: WidthType.DXA },
             columnSpan: 2,
             borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
             children: [
-              pText('SIKLUS REVIEW:  ☐ 1 Tahun   ☐ 3 Tahun     |     TANGGAL REVIEW TERAKHIR: ........................', {
-                size: 18,
-                spaceBefore: 40,
-                spaceAfter: 40,
+              pText('JUDUL :', { bold: true, size: 20, spaceAfter: 80 }),
+              pText(docTitleDisplay, { size: 20, align: AlignmentType.CENTER, spaceAfter: 40 }),
+            ],
+          }),
+          new TableCell({
+            width: { size: H_COL[3], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              pText('No:', { bold: true, size: 20, spaceAfter: 40 }),
+              pText(docNo, { size: 20, spaceAfter: 40 }),
+            ],
+          }),
+        ],
+      }),
+      // Row 2: KEBIJAKAN | TINGKAT | KATEGORI | TANGGAL TERBIT & TANGGAL EFEKTIF
+      new TableRow({
+        cantSplit: true,
+        height: { value: 1520, rule: HeightRule.ATLEAST },
+        children: [
+          new TableCell({
+            width: { size: H_COL[0], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.CENTER,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              pText('KEBIJAKAN', {
+                bold: true,
+                size: 28, // 14pt bold
+                align: AlignmentType.CENTER,
+                spaceAfter: 0,
               }),
             ],
           }),
           new TableCell({
+            width: { size: H_COL[1], type: WidthType.DXA },
             borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
             children: [
-              pText('MENGGANTIKAN JUDUL: Nil', { size: 18, spaceBefore: 40, spaceAfter: 20 }),
-              pText('TANGGAL EFEKTIF: Nil', { size: 18, spaceAfter: 40 }),
+              pText('TINGKAT :', { bold: true, size: 20, spaceAfter: 30 }),
+              pText('☑ System', { size: 20, spaceAfter: 20 }),
+              pText('☐ Organization', { size: 20, spaceAfter: 20 }),
+              pText('☐ Division', { size: 20, spaceAfter: 20 }),
+              pText('☐ Departement', { size: 20, spaceAfter: 0 }),
+            ],
+          }),
+          new TableCell({
+            width: { size: H_COL[2], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              pText('KATEGORI:', { bold: true, size: 20, spaceAfter: 30 }),
+              pText('☐ Clinical', { size: 20, spaceAfter: 20 }),
+              pText('☑ Manajemen', { size: 20, spaceAfter: 20 }),
+              pText('☐ Regulatory', { size: 20, spaceAfter: 0 }),
+            ],
+          }),
+          new TableCell({
+            width: { size: H_COL[3], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              pText('TANGGAL TERBIT:', { bold: true, size: 20, spaceAfter: 20 }),
+              pText('01/02/2024', { size: 20, spaceAfter: 120 }),
+              pText('TANGGAL EFEKTIF:', { bold: true, size: 20, spaceAfter: 20 }),
+              pText('01/03/2024', { size: 20, spaceAfter: 0 }),
+            ],
+          }),
+        ],
+      }),
+      // Row 3: SIKLUS REVIEW + TANGGAL REVIEW TERAKHIR (colSpan 2) | MENGGANTIKAN JUDUL + TANGGAL EFEKTIF (colSpan 2)
+      new TableRow({
+        cantSplit: true,
+        height: { value: 960, rule: HeightRule.ATLEAST },
+        children: [
+          new TableCell({
+            width: { size: H_COL[0] + H_COL[1], type: WidthType.DXA },
+            columnSpan: 2,
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              new Paragraph({
+                spacing: { before: 0, after: 40, line: 276 },
+                children: [
+                  new TextRun({ text: 'SIKLUS REVIEW   ', font: FONT_FAMILY, size: 20, bold: true }),
+                  new TextRun({ text: '☐ 1 Tahun    ☑ 3 Tahun', font: FONT_FAMILY, size: 20 }),
+                ],
+              }),
+              new Paragraph({
+                spacing: { before: 0, after: 0, line: 276 },
+                children: [
+                  new TextRun({
+                    text: 'TANGGAL REVIEW TERAKHIR: ',
+                    font: FONT_FAMILY,
+                    size: 20,
+                    bold: true,
+                  }),
+                  new TextRun({ text: '01/02/2024', font: FONT_FAMILY, size: 20 }),
+                ],
+              }),
+            ],
+          }),
+          new TableCell({
+            width: { size: H_COL[2] + H_COL[3], type: WidthType.DXA },
+            columnSpan: 2,
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              new Paragraph({
+                spacing: { before: 0, after: 140, line: 276 },
+                children: [
+                  new TextRun({
+                    text: 'MENGGANTIKAN JUDUL: ',
+                    font: FONT_FAMILY,
+                    size: 20,
+                    bold: true,
+                  }),
+                  new TextRun({ text: 'Nil', font: FONT_FAMILY, size: 20 }),
+                ],
+              }),
+              new Paragraph({
+                spacing: { before: 0, after: 0, line: 276 },
+                children: [
+                  new TextRun({
+                    text: 'TANGGAL EFEKTIF: ',
+                    font: FONT_FAMILY,
+                    size: 20,
+                    bold: true,
+                  }),
+                  new TextRun({ text: 'Nil', font: FONT_FAMILY, size: 20 }),
+                ],
+              }),
             ],
           }),
         ],
@@ -444,79 +772,271 @@ function buildKebijakanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | n
     ],
   });
 
+  // Exact 4-column Riwayat Perubahan Table (white header + 1 example row + 6 blank rows matching Page 1 of reference PDF)
+  const R_COL = [846, 1975, 1505, 5080];
   const riwayatTable = new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
+    width: { size: CONTENT_W, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: R_COL,
     rows: [
       new TableRow({
-        children: ['No. Dokumen', 'Revisi', 'Tanggal', 'Ringkasan Perubahan'].map(
+        tableHeader: true,
+        cantSplit: true,
+        height: { value: 520, rule: HeightRule.ATLEAST },
+        children: [
+          { label: 'No.', w: R_COL[0] },
+          { label: 'Nomor Dokumen', w: R_COL[1] },
+          { label: 'Nomor Revisi', w: R_COL[2] },
+          { label: 'Isi Perubahan', w: R_COL[3] },
+        ].map(
           (col) =>
             new TableCell({
+              width: { size: col.w, type: WidthType.DXA },
               borders: SOLID_BORDERS,
-              shading: { type: ShadingType.CLEAR, color: 'auto', fill: LIGHT_SHADE_HEX },
-              children: [pText(col, { bold: true, size: 20, align: AlignmentType.CENTER, spaceAfter: 40 })],
-            })
-        ),
-      }),
-      new TableRow({
-        children: [docNo, '00', '...', 'Penerbitan dokumen awal / baru'].map(
-          (val) =>
-            new TableCell({
-              borders: SOLID_BORDERS,
-              children: [pText(val, { size: 20, spaceAfter: 40 })],
-            })
-        ),
-      }),
-    ],
-  });
-
-  const approvalTable = new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
-    rows: [
-      new TableRow({
-        children: ['Role', 'Name', 'Title', 'Signature', 'Date'].map(
-          (head) =>
-            new TableCell({
-              borders: SOLID_BORDERS,
-              shading: { type: ShadingType.CLEAR, color: 'auto', fill: NAVY_HEX },
+              verticalAlign: VerticalAlign.CENTER,
+              margins: CELL_MARGINS_KEBIJAKAN,
               children: [
-                pText(head, { bold: true, size: 20, color: 'FFFFFF', align: AlignmentType.CENTER, spaceAfter: 40 }),
+                pText(col.label, {
+                  bold: true,
+                  size: 21,
+                  align: AlignmentType.CENTER,
+                  spaceAfter: 0,
+                }),
               ],
             })
         ),
       }),
-      ...[
-        ['Prepared by', '[Nama Kepala Unit terkait]', `Kepala Unit ${meta.unit || '...'}`],
-        ['Reviewed by', '[Nama Kadept / Kadiv terkait]', 'Kepala Departemen / Kepala Divisi'],
-        ['Approved by', DEFAULT_DIRECTOR_NAME, DEFAULT_DIRECTOR_TITLE],
-      ].map(
-        ([role, name, title]) =>
+      new TableRow({
+        cantSplit: true,
+        height: { value: 1180, rule: HeightRule.ATLEAST },
+        children: [
+          new TableCell({
+            width: { size: R_COL[0], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [pText('1', { size: 20, align: AlignmentType.CENTER, spaceAfter: 0 })],
+          }),
+          new TableCell({
+            width: { size: R_COL[1], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              pText(meta.docNumber?.trim() || 'POL/MHG/QRM/007', {
+                size: 20,
+                align: AlignmentType.CENTER,
+                spaceAfter: 0,
+              }),
+            ],
+          }),
+          new TableCell({
+            width: { size: R_COL[2], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [pText('00', { size: 20, align: AlignmentType.CENTER, spaceAfter: 0 })],
+          }),
+          new TableCell({
+            width: { size: R_COL[3], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.TOP,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [
+              pText(
+                '•  Jika ada kebijakan baru dibuat, maka diisi dengan → Pembuatan kebijakan terbaru',
+                { size: 20, spaceAfter: 80 }
+              ),
+              pText(
+                '•  Jika kebijakan revisi, maka diisi dengan → Isi kolom dengan perubahan yang dilakukan, pointnya apa saja',
+                { size: 20, spaceAfter: 0 }
+              ),
+            ],
+          }),
+        ],
+      }),
+      // 6 blank rows with exact crisp row height (identical to Page 1 of reference PDF)
+      ...Array.from({ length: 6 }).map(
+        () =>
           new TableRow({
+            cantSplit: true,
+            height: { value: 420, rule: HeightRule.ATLEAST },
+            children: R_COL.map(
+              (w) =>
+                new TableCell({
+                  width: { size: w, type: WidthType.DXA },
+                  borders: SOLID_BORDERS,
+                  margins: CELL_MARGINS_KEBIJAKAN,
+                  children: [pText(' ', { size: 20, spaceAfter: 0 })],
+                })
+            ),
+          })
+      ),
+    ],
+  });
+
+  // Reference 3-column Kode Divisi, Departemen dan Unit table (matching Page 8-9 of reference PDF)
+  const K_COL = [1050, 2100, 6256];
+  const kodeDivisiTable = new Table({
+    width: { size: CONTENT_W, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: K_COL,
+    rows: [
+      new TableRow({
+        tableHeader: true,
+        cantSplit: true,
+        height: { value: 360, rule: HeightRule.ATLEAST },
+        children: [
+          new TableCell({
+            columnSpan: 3,
+            width: { size: CONTENT_W, type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            verticalAlign: VerticalAlign.CENTER,
+            children: [pText('Kode Divisi', { bold: true, size: 20, align: AlignmentType.CENTER, spaceAfter: 0 })],
+          }),
+        ],
+      }),
+      new TableRow({
+        tableHeader: true,
+        cantSplit: true,
+        height: { value: 340, rule: HeightRule.ATLEAST },
+        children: [
+          { label: 'No', w: K_COL[0] },
+          { label: 'Kode', w: K_COL[1] },
+          { label: 'Deskripsi', w: K_COL[2] },
+        ].map(
+          (col) =>
+            new TableCell({
+              width: { size: col.w, type: WidthType.DXA },
+              borders: SOLID_BORDERS,
+              verticalAlign: VerticalAlign.CENTER,
+              children: [pText(col.label, { bold: true, size: 20, align: AlignmentType.CENTER, spaceAfter: 0 })],
+            })
+        ),
+      }),
+      ...[
+        ['1', 'MED', 'Medical'],
+        ['2', 'NUR', 'Nursing'],
+        ['3', 'ANCL', 'Ancillary'],
+        ['4', 'BO', 'Business Office'],
+        ['5', 'CMR', 'Commercial'],
+        ['6', 'FA', 'Finance Accounting'],
+        ['7', 'FGA', 'FMS-GA'],
+        ['8', 'MLN', 'Mayapada Laboratory Network'],
+      ].map(
+        ([no, code, desc]) =>
+          new TableRow({
+            cantSplit: true,
+            height: { value: 320, rule: HeightRule.ATLEAST },
             children: [
               new TableCell({
+                width: { size: K_COL[0], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
                 verticalAlign: VerticalAlign.CENTER,
-                children: [pText(role, { bold: true, size: 20, spaceBefore: 120, spaceAfter: 120 })],
+                children: [pText(no, { size: 20, align: AlignmentType.CENTER, spaceAfter: 0 })],
               }),
               new TableCell({
+                width: { size: K_COL[1], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
                 verticalAlign: VerticalAlign.CENTER,
-                children: [pText(name, { size: 20, spaceBefore: 120, spaceAfter: 120 })],
+                children: [pText(code, { size: 20, align: AlignmentType.CENTER, spaceAfter: 0 })],
               }),
               new TableCell({
+                width: { size: K_COL[2], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
                 verticalAlign: VerticalAlign.CENTER,
-                children: [pText(title, { size: 20, spaceBefore: 120, spaceAfter: 120 })],
+                children: [pText(desc, { size: 20, italic: true, align: AlignmentType.CENTER, spaceAfter: 0 })],
               }),
+            ],
+          })
+      ),
+    ],
+  });
+
+  // Exact 5-column 5-row APPROVAL Table (matching Page 16 of CONTOH_TEMPLATE_KEBIJAKAN_BESAR_c5cf4165.pdf 1:1)
+  const A_COL = [1410, 2446, 2540, 1410, 1600];
+  const approvalTable = new Table({
+    width: { size: CONTENT_W, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: A_COL,
+    rows: [
+      // Row 0: Navy bar with APPROVAL: in Col 1, navy Col 2, navy Col 3+4+5
+      new TableRow({
+        cantSplit: true,
+        height: { value: 380, rule: HeightRule.ATLEAST },
+        children: [
+          new TableCell({
+            width: { size: A_COL[0], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: APPROVAL_NAVY_HEX },
+            verticalAlign: VerticalAlign.CENTER,
+            margins: CELL_MARGINS_KEBIJAKAN,
+            children: [pText('APPROVAL:', { bold: true, size: 22, color: 'FFFFFF', spaceAfter: 0 })],
+          }),
+          new TableCell({
+            width: { size: A_COL[1], type: WidthType.DXA },
+            borders: SOLID_BORDERS,
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: APPROVAL_NAVY_HEX },
+            children: [pText(' ', { size: 20, spaceAfter: 0 })],
+          }),
+          new TableCell({
+            width: { size: A_COL[2] + A_COL[3] + A_COL[4], type: WidthType.DXA },
+            columnSpan: 3,
+            borders: SOLID_BORDERS,
+            shading: { type: ShadingType.CLEAR, color: 'auto', fill: APPROVAL_NAVY_HEX },
+            children: [pText(' ', { size: 20, spaceAfter: 0 })],
+          }),
+        ],
+      }),
+      // Row 1: White header row: [empty] | Name | Title | Signature | Date
+      new TableRow({
+        tableHeader: true,
+        cantSplit: true,
+        height: { value: 360, rule: HeightRule.ATLEAST },
+        children: ['', 'Name', 'Title', 'Signature', 'Date'].map(
+          (head, i) =>
+            new TableCell({
+              width: { size: A_COL[i], type: WidthType.DXA },
+              borders: SOLID_BORDERS,
+              verticalAlign: VerticalAlign.CENTER,
+              margins: CELL_MARGINS_KEBIJAKAN,
+              children: [
+                pText(head || ' ', {
+                  bold: true,
+                  size: 21,
+                  align: AlignmentType.CENTER,
+                  spaceAfter: 0,
+                }),
+              ],
+            })
+        ),
+      }),
+      // Rows 2-4: Prepared by, Reviewed by, Approved by (generous height, cantSplit)
+      ...['Prepared by', 'Reviewed by', 'Approved by'].map(
+        (roleLabel) =>
+          new TableRow({
+            cantSplit: true,
+            height: { value: 860, rule: HeightRule.ATLEAST },
+            children: [
               new TableCell({
+                width: { size: A_COL[0], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
                 verticalAlign: VerticalAlign.CENTER,
-                children: [pText(' ', { size: 20, spaceBefore: 240, spaceAfter: 240 })],
+                margins: CELL_MARGINS_KEBIJAKAN,
+                children: [
+                  pText(roleLabel, { size: 21, align: AlignmentType.CENTER, spaceAfter: 0 }),
+                ],
               }),
-              new TableCell({
-                borders: SOLID_BORDERS,
-                verticalAlign: VerticalAlign.CENTER,
-                children: [pText(' ', { size: 20, spaceBefore: 120, spaceAfter: 120 })],
-              }),
+              ...A_COL.slice(1).map(
+                (w) =>
+                  new TableCell({
+                    width: { size: w, type: WidthType.DXA },
+                    borders: SOLID_BORDERS,
+                    verticalAlign: VerticalAlign.CENTER,
+                    margins: CELL_MARGINS_KEBIJAKAN,
+                    children: [pText(' ', { size: 20, spaceAfter: 0 })],
+                  })
+              ),
             ],
           })
       ),
@@ -528,41 +1048,93 @@ function buildKebijakanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | n
       {
         properties: {
           page: {
-            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 }, // 2.5cm A4
+            size: { width: 12240, height: 15840 }, // US Letter 612x792pt matching CONTOH_TEMPLATE_KEBIJAKAN_BESAR
+            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 }, // 2.5cm margins
           },
         },
-        footers: { default: makeMhknFooter('KEBIJAKAN MAYAPADA HOSPITAL KUNINGAN') },
         children: [
+          // Page 1: Title Banner + 4-col Header Metadata Table + 4-col Riwayat Perubahan Table
+          titleBannerTable,
+          pText('', { spaceBefore: 100, spaceAfter: 100 }),
           headerMetaTable,
-          pText('RIWAYAT PERUBAHAN', { bold: true, spaceBefore: 200, spaceAfter: 80 }),
+          pText('Riwayat Perubahan:', { size: 22, spaceBefore: 240, spaceAfter: 80 }),
           riwayatTable,
-          pText('DAFTAR ISI', { bold: true, spaceBefore: 240, spaceAfter: 80 }),
-          pText('1. PERNYATAAN KEBIJAKAN', { spaceAfter: 40 }),
-          pText('2. TUJUAN', { spaceAfter: 40 }),
-          pText('3. RUANG LINGKUP', { spaceAfter: 40 }),
-          pText('4. DEFINISI', { spaceAfter: 40 }),
-          pText('5. KEBIJAKAN UMUM & KHUSUS', { spaceAfter: 40 }),
-          pText('6. TANGGUNG JAWAB', { spaceAfter: 40 }),
-          pText('7. REFERENSI', { spaceAfter: 40 }),
-          pText('8. LAMPIRAN', { spaceAfter: 200 }),
-          pText('1. PERNYATAAN KEBIJAKAN', { bold: true, spaceBefore: 160, spaceAfter: 60 }),
-          pText('[Uraikan pernyataan kebijakan resmi rumah sakit...]', { align: AlignmentType.JUSTIFIED }),
-          pText('2. TUJUAN', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Uraikan tujuan kebijakan...]', { align: AlignmentType.JUSTIFIED }),
-          pText('3. RUANG LINGKUP', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Uraikan ruang lingkup dan unit yang tercakup...]', { align: AlignmentType.JUSTIFIED }),
-          pText('4. DEFINISI', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Uraikan definisi istilah penting...]', { align: AlignmentType.JUSTIFIED }),
-          pText('5. KEBIJAKAN UMUM & KHUSUS', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Uraikan poin-poin kebijakan umum dan kebijakan khusus...]', { align: AlignmentType.JUSTIFIED }),
-          pText('6. TANGGUNG JAWAB', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Uraikan peran dan tanggung jawab masing-masing unit...]', { align: AlignmentType.JUSTIFIED }),
-          pText('7. REFERENSI', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Cantumkan regulasi dan standar akreditasi acuan...]', { align: AlignmentType.JUSTIFIED }),
-          pText('8. LAMPIRAN', { bold: true, spaceBefore: 140, spaceAfter: 60 }),
-          pText('[Cantumkan daftar lampiran bila ada...]', { align: AlignmentType.JUSTIFIED }),
+
+          // Page 2: DAFTAR ISI
           new Paragraph({ children: [new PageBreak()] }),
-          pText('APPROVAL:', { bold: true, size: 24, spaceBefore: 100, spaceAfter: 120 }),
+          pText('DAFTAR ISI', { bold: true, size: 26, spaceBefore: 80, spaceAfter: 240 }),
+          pText('1.  PERNYATAAN KEBIJAKAN', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('2.  TUJUAN', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('3.  CAKUPAN', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('4.  DEFINISI', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('5.  TANGGUNG JAWAB', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('6.  PROSEDUR', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('7.  REFERENSI', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+          pText('8.  LAMPIRAN', { bold: true, size: 22, leftIndent: 240, spaceAfter: 120 }),
+
+          // Page 3: Body Content
+          new Paragraph({ children: [new PageBreak()] }),
+          pText('PERNYATAAN KEBIJAKAN', { bold: true, spaceBefore: 60, spaceAfter: 60 }),
+          pText('[Uraikan pernyataan kebijakan resmi rumah sakit...]', {
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 160,
+          }),
+          pText('TUJUAN', { bold: true, spaceBefore: 100, spaceAfter: 60 }),
+          pText('1. [Uraikan tujuan kebijakan pertama...]', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 60,
+          }),
+          pText('2. [Uraikan tujuan kebijakan kedua...]', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 160,
+          }),
+          pText('CAKUPAN', { bold: true, spaceBefore: 100, spaceAfter: 60 }),
+          pText('Kebijakan ini berlaku di seluruh lingkungan Mayapada Healthcare Group dan Mayapada Hospital Kuningan.', {
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 160,
+          }),
+          pText('DEFINISI', { bold: true, spaceBefore: 100, spaceAfter: 60 }),
+          pText('1. [Uraikan definisi operasional istilah penting...]', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 160,
+          }),
+          pText('TANGGUNG JAWAB', { bold: true, spaceBefore: 100, spaceAfter: 60 }),
+          pText('1. [Uraikan peran dan tanggung jawab masing-masing pihak...]', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 160,
+          }),
+          pText('PROSEDUR', { bold: true, spaceBefore: 100, spaceAfter: 60 }),
+          pText('1. [Uraikan poin-poin prosedur pelaksanaan kebijakan...]', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 160,
+          }),
+          pText('Kode Divisi, Departemen dan Unit', {
+            bold: true,
+            align: AlignmentType.CENTER,
+            spaceBefore: 120,
+            spaceAfter: 80,
+          }),
+          kodeDivisiTable,
+          pText('REFERENSI', { bold: true, spaceBefore: 200, spaceAfter: 60 }),
+          pText('1. Joint Commission International (JCI) & Standar Akreditasi Rumah Sakit Kemenkes RI.', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 140,
+          }),
+          pText('LAMPIRAN', { bold: true, spaceBefore: 100, spaceAfter: 60 }),
+          pText('1. [Cantumkan daftar lampiran bila ada...]', {
+            leftIndent: 360,
+            align: AlignmentType.JUSTIFIED,
+            spaceAfter: 120,
+          }),
+
+          // Final Page: APPROVAL Table (isolated on its own page, identical to Page 16 of reference PDF)
+          new Paragraph({ children: [new PageBreak()] }),
           approvalTable,
         ],
       },
@@ -570,21 +1142,35 @@ function buildKebijakanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | n
   });
 }
 
-function buildPanduanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null): Document {
+function buildPanduanDoc(
+  meta: OfficialTemplateMeta,
+  logoBytes: Uint8Array | null,
+  coverBgBytes: Uint8Array | null
+): Document {
   const unitName = meta.unit || 'NAMA UNIT';
   const titleText = meta.title?.trim() || 'JUDUL PANDUAN';
   return new Document({
     sections: [
+      // Page 1: Full-Bleed Official Cover Page (identical to FIX_Template_Panduan)
+      buildCoverSection({
+        coverBgBytes,
+        logoBytes,
+        docTitleLine: titleText,
+        unitLine: `UNIT ${unitName}`,
+      }),
+      // Page 2+: SK Direktur + BAB I-V with Header Logo & Red Square Page Badge starting at 1
       {
-        properties: { page: { margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 } } },
+        properties: {
+          type: SectionType.NEXT_PAGE,
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 },
+            pageNumbers: { start: 1 },
+          },
+        },
         headers: { default: makeMhknHeader(logoBytes) },
-        footers: { default: makeMhknFooter(`PANDUAN ${String(unitName).toUpperCase()}_00`) },
+        footers: { default: makeMhknBadgedFooter(`PANDUAN ${String(unitName).toUpperCase()}_00`) },
         children: [
-          ...buildCoverBlocks({
-            logoBytes,
-            docTitleLine: titleText,
-            unitLine: `UNIT ${unitName}`,
-          }),
           ...buildSkDirekturBlocks({
             titlePlaceholder: titleText.toUpperCase(),
             tentangPrefix: '',
@@ -592,21 +1178,35 @@ function buildPanduanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | nul
             docNumber: meta.docNumber,
           }),
           new Paragraph({ children: [new PageBreak()] }),
-          pText('BAB I', { bold: true, align: AlignmentType.CENTER, spaceAfter: 40 }),
-          pText('DEFINISI', { bold: true, align: AlignmentType.CENTER, spaceAfter: 120 }),
-          pText('[Tuliskan definisi operasional panduan di sini...]', { align: AlignmentType.JUSTIFIED, spaceAfter: 180 }),
-          pText('BAB II', { bold: true, align: AlignmentType.CENTER, spaceAfter: 40 }),
-          pText('RUANG LINGKUP', { bold: true, align: AlignmentType.CENTER, spaceAfter: 120 }),
-          pText('[Tuliskan ruang lingkup pelaksanaan panduan di sini...]', { align: AlignmentType.JUSTIFIED, spaceAfter: 180 }),
-          pText('BAB III', { bold: true, align: AlignmentType.CENTER, spaceAfter: 40 }),
-          pText('KEBIJAKAN', { bold: true, align: AlignmentType.CENTER, spaceAfter: 120 }),
-          pText('[Tuliskan kebijakan yang mendasari panduan di sini...]', { align: AlignmentType.JUSTIFIED, spaceAfter: 180 }),
-          pText('BAB IV', { bold: true, align: AlignmentType.CENTER, spaceAfter: 40 }),
-          pText('TATA LAKSANA', { bold: true, align: AlignmentType.CENTER, spaceAfter: 120 }),
-          pText('[Tuliskan tata laksana rinci langkah demi langkah di sini...]', { align: AlignmentType.JUSTIFIED, spaceAfter: 180 }),
-          pText('BAB V', { bold: true, align: AlignmentType.CENTER, spaceAfter: 40 }),
-          pText('DOKUMENTASI', { bold: true, align: AlignmentType.CENTER, spaceAfter: 120 }),
-          pText('[Tuliskan formulir, pencatatan, dan dokumentasi pendukung di sini...]', { align: AlignmentType.JUSTIFIED }),
+          pText('BAB I DEFINISI', { bold: true, spaceAfter: 100 }),
+          pText('[Tuliskan definisi operasional panduan di sini...]', {
+            align: AlignmentType.JUSTIFIED,
+            color: MUTED_HEX,
+            spaceAfter: 180,
+          }),
+          pText('BAB II RUANG LINGKUP', { bold: true, spaceAfter: 100 }),
+          pText('[Tuliskan ruang lingkup pelaksanaan panduan di sini...]', {
+            align: AlignmentType.JUSTIFIED,
+            color: MUTED_HEX,
+            spaceAfter: 180,
+          }),
+          pText('BAB III KEBIJAKAN', { bold: true, spaceAfter: 100 }),
+          pText('[Tuliskan kebijakan yang mendasari panduan di sini...]', {
+            align: AlignmentType.JUSTIFIED,
+            color: MUTED_HEX,
+            spaceAfter: 180,
+          }),
+          pText('BAB IV TATA LAKSANA', { bold: true, spaceAfter: 100 }),
+          pText('[Tuliskan tata laksana rinci langkah demi langkah di sini...]', {
+            align: AlignmentType.JUSTIFIED,
+            color: MUTED_HEX,
+            spaceAfter: 180,
+          }),
+          pText('BAB V DOKUMENTASI', { bold: true, spaceAfter: 100 }),
+          pText('[Tuliskan formulir, pencatatan, dan dokumentasi pendukung di sini...]', {
+            align: AlignmentType.JUSTIFIED,
+            color: MUTED_HEX,
+          }),
         ],
       },
     ],
@@ -615,11 +1215,12 @@ function buildPanduanDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | nul
 
 function buildPedomanDoc(
   meta: OfficialTemplateMeta,
-  logoBytes: Uint8Array | null
+  logoBytes: Uint8Array | null,
+  coverBgBytes: Uint8Array | null
 ): Document {
   const sub = meta.subcategory || 'Pedoman Pelayanan';
   const unitName = meta.unit || 'NAMA UNIT';
-  const titleText = meta.title?.trim() || `${sub.toUpperCase()} UNIT ${unitName}`;
+  const titleText = meta.title?.trim() || `JUDUL ${sub.toUpperCase()}`;
 
   let chapters: Array<{ bab: string; heading: string; subItems?: string[] }> = [];
   let footerCode = `PEDOMAN PELAYANAN ${String(unitName).toUpperCase()}_01`;
@@ -628,9 +1229,9 @@ function buildPedomanDoc(
     footerCode = `PEDOMAN PENGORGANISASIAN ${String(unitName).toUpperCase()}_00`;
     chapters = [
       { bab: 'BAB I', heading: 'PENDAHULUAN', subItems: ['A. Latar Belakang', 'B. Tujuan', 'C. Ruang Lingkup'] },
-      { bab: 'BAB II', heading: 'GAMBARAN UMUM MAYAPADA HOSPITAL KUNINGAN' },
-      { bab: 'BAB III', heading: 'VISI, MISI, FALSAFAH, NILAI DAN TUJUAN RUMAH SAKIT' },
-      { bab: 'BAB IV', heading: 'STRUKTUR ORGANISASI RUMAH SAKIT' },
+      { bab: 'BAB II', heading: 'GAMBARAN UMUM RS' },
+      { bab: 'BAB III', heading: 'VISI, MISI, FALSAFAH, NILAI DAN TUJUAN RS' },
+      { bab: 'BAB IV', heading: 'STRUKTUR ORGANISASI RS' },
       { bab: 'BAB V', heading: `STRUKTUR ORGANISASI UNIT ${String(unitName).toUpperCase()}` },
       { bab: 'BAB VI', heading: 'URAIAN JABATAN' },
       { bab: 'BAB VII', heading: 'TATA HUBUNGAN KERJA' },
@@ -643,14 +1244,14 @@ function buildPedomanDoc(
     footerCode = `PEDOMAN KERJA ${String(unitName).toUpperCase()}_01`;
     chapters = [
       { bab: 'BAB I', heading: 'PENDAHULUAN' },
-      { bab: 'BAB II', heading: 'GAMBARAN UMUM RUMAH SAKIT' },
-      { bab: 'BAB III', heading: 'VISI, MISI, NILAI DAN TUJUAN' },
-      { bab: 'BAB IV', heading: 'STRUKTUR ORGANISASI DAN TATA KERJA' },
-      { bab: 'BAB V', heading: 'URAIAN TUGAS DAN WEWENANG' },
-      { bab: 'BAB VI', heading: 'TATA HUBUNGAN KERJA' },
-      { bab: 'BAB VII', heading: 'STANDAR FASILITAS DAN SARANA' },
-      { bab: 'BAB VIII', heading: 'TATA LAKSANA KERJA' },
-      { bab: 'BAB IX', heading: 'PENGENDALIAN MUTU DAN KESELAMATAN PASIEN' },
+      { bab: 'BAB II', heading: 'GAMBARAN UMUM RS' },
+      { bab: 'BAB III', heading: 'VISI, MISI, FALSAFAH, NILAI & TUJUAN RS' },
+      { bab: 'BAB IV', heading: 'STRUKTUR ORGANISASI' },
+      { bab: 'BAB V', heading: `STRUKTUR ORGANISASI UNIT ${String(unitName).toUpperCase()}` },
+      { bab: 'BAB VI', heading: 'URAIAN JABATAN' },
+      { bab: 'BAB VII', heading: 'TATA HUBUNGAN KERJA' },
+      { bab: 'BAB VIII', heading: 'PERTEMUAN / RAPAT' },
+      { bab: 'BAB IX', heading: 'PELAPORAN' },
       { bab: 'BAB X', heading: 'PENUTUP' },
     ];
   } else {
@@ -678,12 +1279,9 @@ function buildPedomanDoc(
     ];
   }
 
-  const chapterParagraphs: Paragraph[] = [
-    pText('DAFTAR ISI / KERANGKA PEDOMAN', { bold: true, align: AlignmentType.CENTER, spaceAfter: 160 }),
-  ];
-
+  const chapterParagraphs: Paragraph[] = [];
   for (const ch of chapters) {
-    chapterParagraphs.push(pText(ch.bab, { bold: true, align: AlignmentType.CENTER, spaceBefore: 140, spaceAfter: 20 }));
+    chapterParagraphs.push(pText(ch.bab, { bold: true, align: AlignmentType.CENTER, spaceBefore: 120, spaceAfter: 20 }));
     chapterParagraphs.push(pText(ch.heading, { bold: true, align: AlignmentType.CENTER, spaceAfter: 80 }));
     if (ch.subItems) {
       for (const item of ch.subItems) {
@@ -697,16 +1295,26 @@ function buildPedomanDoc(
 
   return new Document({
     sections: [
+      // Page 1: Full-Bleed Official Cover Page (identical to FIX_Template_Pedoman_*)
+      buildCoverSection({
+        coverBgBytes,
+        logoBytes,
+        docTitleLine: titleText,
+        unitLine: `UNIT ${unitName}`,
+      }),
+      // Page 2+: SK Direktur + Chapters with Header Logo & Red Square Page Badge starting at 1
       {
-        properties: { page: { margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 } } },
+        properties: {
+          type: SectionType.NEXT_PAGE,
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 },
+            pageNumbers: { start: 1 },
+          },
+        },
         headers: { default: makeMhknHeader(logoBytes) },
-        footers: { default: makeMhknFooter(footerCode) },
+        footers: { default: makeMhknBadgedFooter(footerCode) },
         children: [
-          ...buildCoverBlocks({
-            logoBytes,
-            docTitleLine: titleText,
-            unitLine: `UNIT ${unitName}`,
-          }),
           ...buildSkDirekturBlocks({
             titlePlaceholder: titleText.toUpperCase(),
             tentangPrefix: '',
@@ -726,6 +1334,7 @@ function buildTwoSignerTable(programPicName: string, unitLabel: string): Table {
     width: { size: 100, type: WidthType.PERCENTAGE },
     rows: [
       new TableRow({
+        cantSplit: true,
         children: [
           new TableCell({
             width: { size: 50, type: WidthType.PERCENTAGE },
@@ -763,42 +1372,61 @@ function buildTwoSignerTable(programPicName: string, unitLabel: string): Table {
   });
 }
 
-function buildProgramKerjaDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null): Document {
+function buildProgramKerjaDoc(
+  meta: OfficialTemplateMeta,
+  logoBytes: Uint8Array | null,
+  coverBgBytes: Uint8Array | null
+): Document {
   const unitName = meta.unit || 'NAMA UNIT';
-  const titleText = meta.title?.trim() || `PROGRAM KERJA UNIT ${unitName}`;
+  const titleText = meta.title?.trim() || 'JUDUL PROGRAM KERJA';
   const picName = meta.programPicName?.trim() || `[Nama Ketua Program / PIC ${unitName}]`;
 
   const chapters = [
-    ['BAB I', 'PENDAHULUAN'],
-    ['BAB II', 'LATAR BELAKANG'],
-    ['BAB III', 'TUJUAN UMUM DAN TUJUAN KHUSUS'],
-    ['BAB IV', 'KEGIATAN POKOK DAN RINCIAN KEGIATAN'],
-    ['BAB V', 'CARA MELAKSANAKAN KEGIATAN'],
-    ['BAB VI', 'SASARAN'],
-    ['BAB VII', 'JADWAL PELAKSANAAN KEGIATAN'],
-    ['BAB VIII', 'EVALUASI PELAKSANAAN KEGIATAN DAN PELAPORAN'],
-    ['BAB IX', 'PENCATATAN, PELAPORAN DAN EVALUASI KEGIATAN'],
+    ['BAB I', 'Pendahuluan'],
+    ['BAB II', 'Latar belakang'],
+    ['BAB III', 'Tujuan umum dan tujuan khusus'],
+    ['BAB IV', 'Kegiatan pokok dan rincian kegiatan'],
+    ['BAB V', 'Cara melaksanakan kegiatan'],
+    ['BAB VI', 'Sasaran'],
+    ['BAB VII', 'Jadwal pelaksanaan kegiatan'],
+    ['BAB VIII', 'Evaluasi pelaksanaan kegiatan dan pelaporan'],
+    ['BAB IX', 'Pencatatan, pelaporan dan evaluasi kegiatan'],
   ];
 
   const body: Paragraph[] = [];
   for (const [bab, heading] of chapters) {
-    body.push(pText(bab, { bold: true, align: AlignmentType.CENTER, spaceBefore: 120, spaceAfter: 20 }));
-    body.push(pText(heading, { bold: true, align: AlignmentType.CENTER, spaceAfter: 80 }));
-    body.push(pText('[Tuliskan uraian bab secara lengkap di sini...]', { align: AlignmentType.JUSTIFIED, color: MUTED_HEX, spaceAfter: 100 }));
+    body.push(pText(`${bab}    ${heading}`, { bold: true, spaceBefore: 100, spaceAfter: 60 }));
+    body.push(
+      pText('[Tuliskan uraian bab secara lengkap di sini...]', {
+        align: AlignmentType.JUSTIFIED,
+        color: MUTED_HEX,
+        spaceAfter: 100,
+      })
+    );
   }
 
   return new Document({
     sections: [
+      // Page 1: Full-Bleed Official Cover Page (identical to FIX_Template_Program_Kerja)
+      buildCoverSection({
+        coverBgBytes,
+        logoBytes,
+        docTitleLine: titleText,
+        unitLine: `UNIT ${unitName}`,
+      }),
+      // Page 2+: Chapters + Lembar Pengesahan with Header Logo & Red Square Page Badge starting at 1
       {
-        properties: { page: { margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 } } },
+        properties: {
+          type: SectionType.NEXT_PAGE,
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 },
+            pageNumbers: { start: 1 },
+          },
+        },
         headers: { default: makeMhknHeader(logoBytes) },
-        footers: { default: makeMhknFooter(`PROGRAM KERJA ${String(unitName).toUpperCase()}`) },
+        footers: { default: makeMhknBadgedFooter(`PROGRAM KERJA ${String(unitName).toUpperCase()}_00`) },
         children: [
-          ...buildCoverBlocks({
-            logoBytes,
-            docTitleLine: titleText,
-            unitLine: `UNIT ${unitName}`,
-          }),
           ...body,
           new Paragraph({ children: [new PageBreak()] }),
           pText('LEMBAR PENGESAHAN PROGRAM KERJA', {
@@ -826,22 +1454,30 @@ function buildSkTimDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null)
     pText(`Tentang   : ${tentangText}`, { spaceAfter: 200 }),
   ];
 
+  const SK_COL = [900, 4086, 4086];
   const teamTable = new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
+    width: { size: 9072, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    columnWidths: SK_COL,
     rows: [
       new TableRow({
+        tableHeader: true,
+        cantSplit: true,
+        height: { value: 420, rule: HeightRule.ATLEAST },
         children: [
-          { label: 'No.', pct: 10 },
-          { label: 'Jabatan/Tugas', pct: 45 },
-          { label: 'Nama Penanggung Jawab', pct: 45 },
+          { label: 'No.', w: SK_COL[0] },
+          { label: 'Jabatan/Tugas', w: SK_COL[1] },
+          { label: 'Nama Penanggung Jawab', w: SK_COL[2] },
         ].map(
           (col) =>
             new TableCell({
-              width: { size: col.pct, type: WidthType.PERCENTAGE },
+              width: { size: col.w, type: WidthType.DXA },
               borders: SOLID_BORDERS,
-              shading: { type: ShadingType.CLEAR, color: 'auto', fill: NAVY_HEX },
+              shading: { type: ShadingType.CLEAR, color: 'auto', fill: APPROVAL_NAVY_HEX },
+              verticalAlign: VerticalAlign.CENTER,
+              margins: CELL_MARGINS_KEBIJAKAN,
               children: [
-                pText(col.label, { bold: true, color: 'FFFFFF', align: AlignmentType.CENTER, spaceAfter: 40 }),
+                pText(col.label, { bold: true, color: 'FFFFFF', align: AlignmentType.CENTER, spaceAfter: 0 }),
               ],
             })
         ),
@@ -849,18 +1485,29 @@ function buildSkTimDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null)
       ...[1, 2, 3, 4, 5, 6].map(
         (num) =>
           new TableRow({
+            cantSplit: true,
+            height: { value: 380, rule: HeightRule.ATLEAST },
             children: [
               new TableCell({
+                width: { size: SK_COL[0], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
-                children: [pText(`${num}.`, { align: AlignmentType.CENTER, spaceAfter: 40 })],
+                verticalAlign: VerticalAlign.CENTER,
+                margins: CELL_MARGINS_KEBIJAKAN,
+                children: [pText(`${num}.`, { align: AlignmentType.CENTER, spaceAfter: 0 })],
               }),
               new TableCell({
+                width: { size: SK_COL[1], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
-                children: [pText(num === 1 ? 'Ketua Tim / Komite' : '', { spaceAfter: 40 })],
+                verticalAlign: VerticalAlign.CENTER,
+                margins: CELL_MARGINS_KEBIJAKAN,
+                children: [pText(num === 1 ? 'Ketua Tim / Komite' : ' ', { spaceAfter: 0 })],
               }),
               new TableCell({
+                width: { size: SK_COL[2], type: WidthType.DXA },
                 borders: SOLID_BORDERS,
-                children: [pText(num === 1 ? '[Nama Penanggung Jawab]' : '', { spaceAfter: 40 })],
+                verticalAlign: VerticalAlign.CENTER,
+                margins: CELL_MARGINS_KEBIJAKAN,
+                children: [pText(num === 1 ? '[Nama Penanggung Jawab]' : ' ', { spaceAfter: 0 })],
               }),
             ],
           })
@@ -878,23 +1525,25 @@ function buildSkTimDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null)
   return new Document({
     sections: [
       {
-        properties: { page: { margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 } } },
+        properties: {
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 },
+          },
+        },
         headers: { default: makeMhknHeader(logoBytes) },
-        footers: { default: makeMhknFooter('SK TIM MAYAPADA HOSPITAL KUNINGAN') },
+        footers: { default: makeSimpleFooter('SK TIM MAYAPADA HOSPITAL KUNINGAN') },
         children: [
-          // Page 1: SK Direktur
           ...buildSkDirekturBlocks({
             titlePlaceholder: titleText.toUpperCase(),
             tentangPrefix: '',
             kesatuText: `KEPUTUSAN DIREKTUR MAYAPADA HOSPITAL KUNINGAN TENTANG ${titleText.toUpperCase()}...`,
             docNumber: docNo,
           }),
-          // Page 2: Lampiran Susunan Tim
           new Paragraph({ children: [new PageBreak()] }),
           ...lampiranMetaBlock(titleText),
           teamTable,
           ...dirSignBlock(),
-          // Page 3: Lampiran Uraian Tugas & Tanggung Jawab
           new Paragraph({ children: [new PageBreak()] }),
           ...lampiranMetaBlock(titleText),
           pText('A. Uraian Tugas PIC Pengumpul Data dan Penanggung Jawab Data Indikator Mutu Unit', {
@@ -918,23 +1567,37 @@ function buildSkTimDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null)
   });
 }
 
-function buildLaporanEvaluasiDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Array | null): Document {
+function buildLaporanEvaluasiDoc(
+  meta: OfficialTemplateMeta,
+  logoBytes: Uint8Array | null,
+  coverBgBytes: Uint8Array | null
+): Document {
   const unitName = meta.unit || 'NAMA UNIT';
-  const titleText = meta.title?.trim() || `LAPORAN KERJA EVALUASI UNIT ${unitName}`;
+  const titleText = meta.title?.trim() || 'LAPORAN KERJA EVALUASI';
   const picName = meta.programPicName?.trim() || `[Nama Ketua Program / PIC ${unitName}]`;
 
   return new Document({
     sections: [
+      // Page 1: Full-Bleed Official Cover Page (identical to MHKN cover templates)
+      buildCoverSection({
+        coverBgBytes,
+        logoBytes,
+        docTitleLine: titleText,
+        unitLine: `UNIT ${unitName}`,
+      }),
+      // Page 2+: Evaluation chapters + Lembar Pengesahan
       {
-        properties: { page: { margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 } } },
+        properties: {
+          type: SectionType.NEXT_PAGE,
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1417, right: 1417, bottom: 1417, left: 1417 },
+            pageNumbers: { start: 1 },
+          },
+        },
         headers: { default: makeMhknHeader(logoBytes) },
-        footers: { default: makeMhknFooter(`LAPORAN EVALUASI ${String(unitName).toUpperCase()}`) },
+        footers: { default: makeMhknBadgedFooter(`LAPORAN EVALUASI ${String(unitName).toUpperCase()}_00`) },
         children: [
-          ...buildCoverBlocks({
-            logoBytes,
-            docTitleLine: titleText,
-            unitLine: `UNIT ${unitName}`,
-          }),
           pText('BAB I — RINGKASAN EKSEKUTIF', { bold: true, spaceAfter: 80 }),
           pText('[Tuliskan ringkasan capaian program kerja pada periode evaluasi...]', {
             align: AlignmentType.JUSTIFIED,
@@ -973,41 +1636,77 @@ function buildLaporanEvaluasiDoc(meta: OfficialTemplateMeta, logoBytes: Uint8Arr
   });
 }
 
+async function packDocumentToUint8Array(doc: Document): Promise<Uint8Array> {
+  if (typeof Buffer !== 'undefined' && typeof window === 'undefined') {
+    const buf = await Packer.toBuffer(doc);
+    return new Uint8Array(buf);
+  }
+  const blob = await Packer.toBlob(doc);
+  const ab = await blob.arrayBuffer();
+  return new Uint8Array(ab);
+}
+
 /**
  * Generates an authentic editable Microsoft Word (.docx) template Blob
- * faithfully mirroring the official Mayapada Hospital Kuningan (MHKN) templates.
+ * faithfully mirroring the official Mayapada Hospital Kuningan (MHKN) templates,
+ * including Page 1 Cover Pages (Pedoman, Panduan, Program Kerja, Laporan Evaluasi)
+ * and exact Kebijakan tables (Header Metadata, Riwayat Perubahan, Kode Divisi, APPROVAL).
  */
-export async function generateOfficialTemplateDocxBlob(
+export async function generateOfficialTemplateDocxBytes(
   meta: OfficialTemplateMeta
-): Promise<{ blob: Blob; fileName: string }> {
-  const logoBytes = await fetchMhknLogoBytes();
+): Promise<{ bytes: Uint8Array; fileName: string }> {
+  const logoBytes =
+    meta.assetOverrides?.logoBytes !== undefined
+      ? meta.assetOverrides.logoBytes
+      : await fetchMhknLogoBytes();
+  const healthcareLogoBytes =
+    meta.assetOverrides?.healthcareLogoBytes !== undefined
+      ? meta.assetOverrides.healthcareLogoBytes
+      : await fetchHealthcareLogoBytes();
+  const coverBgBytes =
+    meta.assetOverrides?.coverBgBytes !== undefined
+      ? meta.assetOverrides.coverBgBytes
+      : await fetchCoverBgBytes();
+
   const ref = getOfficialPdfReferenceInfo(meta.category, meta.subcategory);
 
   let doc: Document;
   switch (meta.category) {
     case 'Kebijakan':
-      doc = buildKebijakanDoc(meta, logoBytes);
+      doc = buildKebijakanDoc(meta, healthcareLogoBytes ?? logoBytes);
       break;
     case 'Panduan':
-      doc = buildPanduanDoc(meta, logoBytes);
+      doc = buildPanduanDoc(meta, logoBytes, coverBgBytes);
       break;
     case 'Pedoman':
-      doc = buildPedomanDoc(meta, logoBytes);
+      doc = buildPedomanDoc(meta, logoBytes, coverBgBytes);
       break;
     case 'Program Kerja':
-      doc = buildProgramKerjaDoc(meta, logoBytes);
+      doc = buildProgramKerjaDoc(meta, logoBytes, coverBgBytes);
       break;
     case 'SK':
       doc = buildSkTimDoc(meta, logoBytes);
       break;
     case 'Laporan Evaluasi':
     default:
-      doc = buildLaporanEvaluasiDoc(meta, logoBytes);
+      doc = buildLaporanEvaluasiDoc(meta, logoBytes, coverBgBytes);
       break;
   }
 
-  const blob = await Packer.toBlob(doc);
-  return { blob, fileName: ref.fileName };
+  const bytes = await packDocumentToUint8Array(doc);
+  return { bytes, fileName: ref.fileName };
+}
+
+export async function generateOfficialTemplateDocxBlob(
+  meta: OfficialTemplateMeta
+): Promise<{ blob: Blob; fileName: string }> {
+  const { bytes, fileName } = await generateOfficialTemplateDocxBytes(meta);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  return { blob, fileName };
 }
 
 export async function downloadOfficialTemplateDocx(meta: OfficialTemplateMeta): Promise<string> {

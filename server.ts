@@ -1,12 +1,34 @@
 import 'dotenv/config';
 import express from 'express';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { PDFDocument } from 'pdf-lib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
+const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+let cachedSofficePath: string | null | undefined;
+async function findSofficeBinary(): Promise<string | null> {
+  if (cachedSofficePath !== undefined) return cachedSofficePath;
+  for (const candidate of ['soffice', 'libreoffice', '/usr/bin/soffice', '/usr/bin/libreoffice']) {
+    try {
+      await execFileAsync(candidate, ['--version'], { timeout: 3000 });
+      cachedSofficePath = candidate;
+      return candidate;
+    } catch {
+      // try next
+    }
+  }
+  cachedSofficePath = null;
+  return null;
+}
 
 const isProduction = process.env.NODE_ENV === 'production';
 
@@ -77,7 +99,7 @@ interface CompactDoc {
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '18mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -92,6 +114,121 @@ async function createServer() {
       epochMs: now.getTime(),
       timeZone: 'Asia/Jakarta',
     });
+  });
+
+  app.post('/api/convert/word-to-pdf', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : '';
+    const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64.trim() : '';
+    const lower = fileName.toLowerCase();
+
+    if (!fileName || (!lower.endsWith('.docx') && !lower.endsWith('.doc'))) {
+      return res.status(400).json({
+        ok: false,
+        fallbackAllowed: false,
+        error: 'Format file tidak valid. Hanya file Microsoft Word (.docx atau .doc) yang dapat dikonversi.',
+      });
+    }
+
+    if (!fileBase64) {
+      return res.status(400).json({
+        ok: false,
+        fallbackAllowed: false,
+        error: 'Data file Word kosong.',
+      });
+    }
+
+    const cleanB64 = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
+    const rawBuffer = Buffer.from(cleanB64, 'base64');
+    if (rawBuffer.byteLength === 0 || rawBuffer.byteLength > 10 * 1024 * 1024) {
+      return res.status(400).json({
+        ok: false,
+        fallbackAllowed: false,
+        error: 'Ukuran file Word tidak valid atau melebihi batas maksimal 10 MB.',
+      });
+    }
+
+    const soffice = await findSofficeBinary();
+    if (!soffice) {
+      return res.status(200).json({
+        ok: false,
+        engine: 'unavailable',
+        fallbackAllowed: true,
+        reason: 'Konverter LibreOffice server belum terpasang pada lingkungan hosting ini.',
+      });
+    }
+
+    const jobId = crypto.randomUUID();
+    const tmpDir = path.join(os.tmpdir(), `mhkn-w2p-${jobId}`);
+    const profileDir = path.join(os.tmpdir(), `mhkn-lo-${jobId}`);
+    const ext = lower.endsWith('.doc') ? '.doc' : '.docx';
+    const inputPath = path.join(tmpDir, `input${ext}`);
+    const outputPath = path.join(tmpDir, 'input.pdf');
+
+    try {
+      fs.mkdirSync(tmpDir, { recursive: true });
+      fs.mkdirSync(profileDir, { recursive: true });
+      fs.writeFileSync(inputPath, rawBuffer);
+
+      await execFileAsync(
+        soffice,
+        [
+          '--headless',
+          '--nologo',
+          '--nodefault',
+          '--nofirststartwizard',
+          `-env:UserInstallation=file://${profileDir}`,
+          '--convert-to',
+          'pdf:writer_pdf_Export',
+          '--outdir',
+          tmpDir,
+          inputPath,
+        ],
+        { timeout: 30_000 }
+      );
+
+      if (!fs.existsSync(outputPath)) {
+        return res.status(502).json({
+          ok: false,
+          engine: 'libreoffice',
+          fallbackAllowed: false,
+          error: 'Konverter server tidak menghasilkan file PDF. Silakan coba lagi.',
+        });
+      }
+
+      const pdfBytes = fs.readFileSync(outputPath);
+      const parsedPdf = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+      const pageCount = parsedPdf.getPageCount();
+      if (pageCount <= 0) {
+        return res.status(502).json({
+          ok: false,
+          engine: 'libreoffice',
+          fallbackAllowed: false,
+          error: 'Hasil konversi PDF tidak memiliki halaman.',
+        });
+      }
+
+      return res.json({
+        ok: true,
+        engine: 'libreoffice',
+        pdfBase64: pdfBytes.toString('base64'),
+        pageCount,
+        fidelity: 'native',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Konversi Word ke PDF di server gagal.';
+      return res.status(502).json({
+        ok: false,
+        engine: 'libreoffice',
+        fallbackAllowed: false,
+        error: msg,
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 
   const FORBIDDEN_PII_KEYS = new Set([

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Building2,
   Calendar,
   ChevronDown,
   ChevronRight,
@@ -22,7 +23,11 @@ import {
   type DocumentAuditEntry,
   type HospitalUnit,
 } from '../types/qr';
-import { buildDocumentVisitList, filterAuditLogs } from '../utils/documentLogic';
+import {
+  buildDocumentVisitList,
+  filterAuditLogs,
+  UNKNOWN_VISIT_UNIT_LABEL,
+} from '../utils/documentLogic';
 import { exportAuditLogsToExcel } from '../utils/excelService';
 import {
   compareTimestampsAsc,
@@ -83,8 +88,10 @@ export const AuditLogView: React.FC = () => {
   const { currentUser, documents, auditLogs, addToast } = useAppStore();
   const [activeTab, setActiveTab] = useState<'visits' | 'activity'>('visits');
   const [visitQuery, setVisitQuery] = useState('');
+  const [visitUnitFilter, setVisitUnitFilter] = useState<string>('ALL');
   const [visitDateFrom, setVisitDateFrom] = useState('');
   const [visitDateTo, setVisitDateTo] = useState('');
+  const [expandedVisitDocIds, setExpandedVisitDocIds] = useState<Record<string, boolean>>({});
   const [actionFilter, setActionFilter] = useState<AuditActionType | 'ALL'>('ALL');
   const [unitFilter, setUnitFilter] = useState<HospitalUnit | 'ALL'>('ALL');
   const [query, setQuery] = useState('');
@@ -97,14 +104,37 @@ export const AuditLogView: React.FC = () => {
     [documents, auditLogs]
   );
 
+  const availableVisitUnits = useMemo(() => {
+    const unitSet = new Set<string>(HOSPITAL_UNITS);
+    let hasUnknown = false;
+    for (const row of allVisitedDocuments) {
+      for (const u of row.accessingUnits) {
+        if (u.unit === UNKNOWN_VISIT_UNIT_LABEL) {
+          hasUnknown = true;
+        } else {
+          unitSet.add(u.unit);
+        }
+      }
+      if (row.legacyUnattributedCount > 0) {
+        hasUnknown = true;
+      }
+    }
+    const list = Array.from(unitSet);
+    if (hasUnknown) {
+      list.push(UNKNOWN_VISIT_UNIT_LABEL);
+    }
+    return list;
+  }, [allVisitedDocuments]);
+
   const filteredVisits = useMemo(
     () =>
       buildDocumentVisitList(documents, auditLogs, {
         query: visitQuery,
+        unit: visitUnitFilter,
         dateFrom: visitDateFrom,
         dateTo: visitDateTo,
       }),
-    [documents, auditLogs, visitQuery, visitDateFrom, visitDateTo]
+    [documents, auditLogs, visitQuery, visitUnitFilter, visitDateFrom, visitDateTo]
   );
 
   const filtered = useMemo(
@@ -180,7 +210,10 @@ export const AuditLogView: React.FC = () => {
     dateTo !== '';
 
   const hasActiveVisitFilter =
-    visitQuery.trim() !== '' || visitDateFrom !== '' || visitDateTo !== '';
+    visitQuery.trim() !== '' ||
+    visitUnitFilter !== 'ALL' ||
+    visitDateFrom !== '' ||
+    visitDateTo !== '';
 
   const resetFilters = () => {
     setActionFilter('ALL');
@@ -192,8 +225,13 @@ export const AuditLogView: React.FC = () => {
 
   const resetVisitFilters = () => {
     setVisitQuery('');
+    setVisitUnitFilter('ALL');
     setVisitDateFrom('');
     setVisitDateTo('');
+  };
+
+  const toggleVisitRow = (docId: string) => {
+    setExpandedVisitDocIds((prev) => ({ ...prev, [docId]: !prev[docId] }));
   };
 
   const toggleGroup = (key: string) => {
@@ -404,13 +442,32 @@ export const AuditLogView: React.FC = () => {
                   type="search"
                   value={visitQuery}
                   onChange={(e) => setVisitQuery(e.target.value)}
-                  placeholder="Cari judul dokumen, kode dokumen, jenis regulasi, atau unit..."
+                  placeholder="Cari judul dokumen, kode, jenis, unit yang mengakses, atau nama pengguna..."
                   aria-label="Cari daftar Dokumen Visit"
                   className="w-full rounded-full border border-white/90 bg-white/80 pl-10 pr-4 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#0065A4] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0065A4]/20"
                 />
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <div className="relative inline-flex items-center">
+                  <Building2 className="w-3.5 h-3.5 text-[#0065A4] absolute left-3 pointer-events-none" />
+                  <select
+                    aria-label="Filter unit yang mengakses dokumen"
+                    value={visitUnitFilter}
+                    onChange={(e) => setVisitUnitFilter(e.target.value)}
+                    className="rounded-full border border-white/90 bg-white/85 pl-8 pr-3.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-[#0065A4] focus:outline-none"
+                  >
+                    <option value="ALL">Semua Unit Pengakses</option>
+                    {availableVisitUnits.map((unitName) => (
+                      <option key={unitName} value={unitName}>
+                        {unitName === UNKNOWN_VISIT_UNIT_LABEL
+                          ? UNKNOWN_VISIT_UNIT_LABEL
+                          : `Unit ${unitName}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600">
                   <Calendar className="w-3.5 h-3.5 text-[#0065A4]" />
                   <span>Tanggal:</span>
@@ -456,7 +513,7 @@ export const AuditLogView: React.FC = () => {
                   Daftar Dokumen Visit ({filteredVisits.length} dokumen)
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Diurutkan dari waktu kunjungan terbaru. Menampilkan dokumen yang pernah dibuka atau dipratinjau.
+                  Diurutkan dari waktu kunjungan terbaru (WIB). Unit pengakses dicatat otomatis dari akun yang login — klik baris untuk melihat rincian per unit.
                 </p>
               </div>
             </div>
@@ -468,7 +525,7 @@ export const AuditLogView: React.FC = () => {
                   Belum ada data kunjungan dokumen yang sesuai filter saat ini.
                 </p>
                 <p className="text-xs text-slate-500">
-                  Coba ubah kata kunci pencarian atau rentang tanggal kunjungan.
+                  Coba ubah kata kunci pencarian, pilihan unit pengakses, atau rentang tanggal kunjungan.
                 </p>
                 {hasActiveVisitFilter && (
                   <button
@@ -482,51 +539,238 @@ export const AuditLogView: React.FC = () => {
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[760px] text-left border-collapse">
+                <table className="w-full min-w-[960px] text-left border-collapse">
                   <thead className="bg-white/60 border-b border-slate-200/70 text-xs text-slate-500">
                     <tr>
                       <th className="py-3 px-4 font-semibold">Judul Dokumen</th>
-                      <th className="py-3 px-3 font-semibold">Kode Dokumen</th>
+                      <th className="py-3 px-3 font-semibold">Kode</th>
                       <th className="py-3 px-3 font-semibold">Jenis</th>
-                      <th className="py-3 px-3 font-semibold text-right">Jumlah Kunjungan</th>
-                      <th className="py-3 px-4 font-semibold text-right">Waktu Kunjungan Terakhir</th>
+                      <th className="py-3 px-3 font-semibold">Unit yang Mengakses</th>
+                      <th className="py-3 px-3 font-semibold">Pengguna</th>
+                      <th className="py-3 px-3 font-semibold text-right">Kunjungan</th>
+                      <th className="py-3 px-4 font-semibold text-right">Kunjungan Terakhir (WIB)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
-                    {filteredVisits.map((row) => (
-                      <tr key={row.docId} className="hover:bg-white/75 transition-colors">
-                        <td className="py-3.5 px-4 max-w-md">
-                          <div className="flex items-start gap-2.5">
-                            <FileText className="w-4 h-4 text-[#0065A4] shrink-0 mt-0.5" />
-                            <div className="min-w-0">
-                              <p className="font-semibold text-slate-900 leading-snug">
-                                {row.docTitle}
-                              </p>
-                              <p className="text-[11px] text-slate-500 mt-0.5">
-                                Unit {row.unit}
-                              </p>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-3 font-mono text-xs font-semibold text-[#004E82] whitespace-nowrap">
-                          {row.docNumber}
-                        </td>
-                        <td className="py-3.5 px-3 whitespace-nowrap">
-                          <span className="inline-flex items-center rounded-full border border-[#0065A4]/20 bg-[#0065A4]/8 px-2.5 py-0.5 text-[11px] font-semibold text-[#004E82]">
-                            {row.categoryLabel}
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-3 text-right whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-mono text-xs font-bold text-emerald-800 tabular-nums">
-                            <Eye className="w-3 h-3" />
-                            <span>{row.visitCount}</span>
-                          </span>
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                          {formatWibDateTime(row.lastVisitedAt)}
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredVisits.map((row) => {
+                      const isExpanded = Boolean(expandedVisitDocIds[row.docId]);
+                      const extraUnitsCount = Math.max(0, row.accessingUnits.length - 1);
+                      const isUnknownPrimary =
+                        row.primaryAccessingUnit === UNKNOWN_VISIT_UNIT_LABEL;
+                      const isUnknownUser = row.lastAccessedBy === UNKNOWN_VISIT_UNIT_LABEL;
+                      const extraUsersCount = Math.max(0, row.distinctUserCount - 1);
+
+                      return (
+                        <React.Fragment key={row.docId}>
+                          <tr
+                            onClick={() => toggleVisitRow(row.docId)}
+                            role="button"
+                            tabIndex={0}
+                            aria-expanded={isExpanded}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                toggleVisitRow(row.docId);
+                              }
+                            }}
+                            className={`cursor-pointer transition-colors ${
+                              isExpanded ? 'bg-[#0065A4]/[0.04]' : 'hover:bg-white/75'
+                            }`}
+                          >
+                            <td className="py-3.5 px-4 max-w-xs">
+                              <div className="flex items-start gap-2">
+                                <span className="mt-0.5 text-slate-400 shrink-0">
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-4 h-4 text-[#0065A4]" />
+                                  ) : (
+                                    <ChevronRight className="w-4 h-4" />
+                                  )}
+                                </span>
+                                <FileText className="w-4 h-4 text-[#0065A4] shrink-0 mt-0.5" />
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-900 leading-snug">
+                                    {row.docTitle}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 mt-0.5">
+                                    Pemilik: Unit {row.unit}
+                                  </p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-3 font-mono text-xs font-semibold text-[#004E82] whitespace-nowrap">
+                              {row.docNumber}
+                            </td>
+                            <td className="py-3.5 px-3 whitespace-nowrap">
+                              <span className="inline-flex items-center rounded-full border border-[#0065A4]/20 bg-[#0065A4]/8 px-2.5 py-0.5 text-[11px] font-semibold text-[#004E82]">
+                                {row.categoryLabel}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-3 whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                                    isUnknownPrimary
+                                      ? 'border-slate-200 bg-slate-100/80 text-slate-500 italic'
+                                      : 'border-[#0065A4]/25 bg-sky-50/90 text-[#004E82]'
+                                  }`}
+                                >
+                                  <Building2 className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    {isUnknownPrimary
+                                      ? UNKNOWN_VISIT_UNIT_LABEL
+                                      : `Unit ${row.primaryAccessingUnit}`}
+                                  </span>
+                                </span>
+                                {extraUnitsCount > 0 && (
+                                  <span
+                                    title="Klik baris untuk melihat seluruh unit yang mengakses"
+                                    className="inline-flex items-center rounded-full border border-[#00A63E]/25 bg-[#00A63E]/10 px-2 py-0.5 text-[11px] font-bold text-[#008532]"
+                                  >
+                                    +{extraUnitsCount} unit
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-3 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                <span
+                                  className={`text-xs truncate max-w-[170px] ${
+                                    isUnknownUser
+                                      ? 'text-slate-400 italic'
+                                      : 'font-medium text-slate-800'
+                                  }`}
+                                  title={row.lastAccessedBy}
+                                >
+                                  {row.lastAccessedBy}
+                                </span>
+                                {extraUsersCount > 0 && (
+                                  <span className="text-[11px] font-semibold text-slate-500">
+                                    +{extraUsersCount}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-3 text-right whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-mono text-xs font-bold text-emerald-800 tabular-nums">
+                                <Eye className="w-3 h-3" />
+                                <span>{row.visitCount}</span>
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-right font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                              {formatWibDateTime(row.lastVisitedAt)}
+                            </td>
+                          </tr>
+
+                          {isExpanded && (
+                            <tr className="bg-slate-50/75">
+                              <td colSpan={7} className="px-5 py-3.5 border-t border-slate-200/60">
+                                <div className="space-y-2.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                                      <Building2 className="w-3.5 h-3.5 text-[#0065A4]" />
+                                      <span>
+                                        Rincian Unit yang Mengakses ({row.accessingUnits.length}{' '}
+                                        {row.accessingUnits.length === 1 &&
+                                        row.accessingUnits[0].unit === UNKNOWN_VISIT_UNIT_LABEL
+                                          ? 'catatan historis'
+                                          : 'unit'}
+                                        )
+                                      </span>
+                                    </p>
+                                    <span className="text-[11px] text-slate-500">
+                                      Unit diambil otomatis dari akun pengguna saat dokumen dibuka/dipratinjau
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                                    {row.accessingUnits.map((unitItem) => {
+                                      const unknownUnit =
+                                        unitItem.unit === UNKNOWN_VISIT_UNIT_LABEL;
+                                      return (
+                                        <div
+                                          key={`${row.docId}-${unitItem.unit}`}
+                                          className="rounded-xl border border-slate-200/80 bg-white/90 p-3 space-y-1.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span
+                                              className={`inline-flex items-center gap-1.5 text-xs font-bold ${
+                                                unknownUnit
+                                                  ? 'text-slate-500 italic'
+                                                  : 'text-[#004E82]'
+                                              }`}
+                                            >
+                                              <Building2 className="w-3.5 h-3.5 shrink-0" />
+                                              <span>
+                                                {unknownUnit
+                                                  ? UNKNOWN_VISIT_UNIT_LABEL
+                                                  : `Unit ${unitItem.unit}`}
+                                              </span>
+                                            </span>
+                                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-800 tabular-nums">
+                                              {unitItem.visitCount}x
+                                            </span>
+                                          </div>
+
+                                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 font-mono">
+                                            <Clock className="w-3 h-3 text-slate-400 shrink-0" />
+                                            <span>
+                                              Terakhir:{' '}
+                                              {formatWibDateTime(unitItem.lastVisitedAt)}
+                                            </span>
+                                          </div>
+
+                                          {unitItem.users.length > 0 ? (
+                                            <div className="pt-1 border-t border-slate-100 space-y-1">
+                                              {unitItem.users.map((usr) => (
+                                                <div
+                                                  key={`${unitItem.unit}-${usr.userName}`}
+                                                  className="flex items-center justify-between gap-2 text-[11px]"
+                                                >
+                                                  <span className="inline-flex items-center gap-1 text-slate-700 font-medium truncate">
+                                                    <User className="w-3 h-3 text-slate-400 shrink-0" />
+                                                    <span className="truncate">{usr.userName}</span>
+                                                  </span>
+                                                  <span className="font-mono text-slate-500 shrink-0 tabular-nums">
+                                                    {usr.visitCount}x
+                                                  </span>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          ) : (
+                                            <p className="pt-1 border-t border-slate-100 text-[11px] text-slate-400 italic">
+                                              Data kunjungan lama sebelum pencatatan unit &amp; pengguna aktif.
+                                            </p>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+
+                                  {row.legacyUnattributedCount > 0 &&
+                                    !(
+                                      row.accessingUnits.length === 1 &&
+                                      row.accessingUnits[0].unit === UNKNOWN_VISIT_UNIT_LABEL
+                                    ) && (
+                                      <p className="text-[11px] text-slate-500 bg-white/70 border border-slate-200/70 rounded-lg px-3 py-1.5">
+                                        Selain kunjungan tercatat di atas, terdapat{' '}
+                                        <span className="font-mono font-semibold text-slate-700">
+                                          {row.legacyUnattributedCount}
+                                        </span>{' '}
+                                        kunjungan historis sebelumnya dengan unit pengakses{' '}
+                                        <span className="italic font-medium">
+                                          {UNKNOWN_VISIT_UNIT_LABEL}
+                                        </span>
+                                        .
+                                      </p>
+                                    )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

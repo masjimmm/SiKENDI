@@ -1482,20 +1482,56 @@ function addDaysIso(baseIso: string, days: number): string {
   return shifted.toISOString().slice(0, 10);
 }
 
+function isWorkflowEventRelevantToRole(
+  evt: WorkflowEventNotification,
+  user: UserAccount
+): boolean {
+  if (!isUnitInRoleScope(user, evt.unit)) return false;
+  if (user.role === 'admin_qr') {
+    return (
+      evt.eventType === 'entered_qr_review' ||
+      evt.eventType === 'qr_reviewed' ||
+      evt.eventType === 'signed_uploaded' ||
+      evt.eventType === 'cc_completed' ||
+      evt.eventType === 'uman_recorded' ||
+      evt.eventType === 'document_released'
+    );
+  }
+  if (user.role === 'approver') {
+    return (
+      evt.eventType === 'submitted_to_approver' ||
+      evt.eventType === 'approver_decided' ||
+      evt.eventType === 'qr_reviewed' ||
+      evt.eventType === 'ready_to_print' ||
+      evt.eventType === 'document_released'
+    );
+  }
+  return (
+    evt.eventType === 'approver_decided' ||
+    evt.eventType === 'qr_reviewed' ||
+    evt.eventType === 'ready_to_print' ||
+    evt.eventType === 'document_released'
+  );
+}
+
 /**
- * Generates actionable notifications for all 6 regulation workflow stages + expiry/annual review,
- * scoped cleanly to the currently visible documents.
+ * Generates actionable notifications for all 6 regulation workflow stages + expiry/annual review.
+ * When `user` is provided, strictly scopes every notification to the user's role & unit authority.
  */
 export function buildPortalNotifications(
   documents: HospitalDocument[],
   referenceDate: Date = new Date(),
-  workflowEvents: WorkflowEventNotification[] = []
+  workflowEvents: WorkflowEventNotification[] = [],
+  user?: UserAccount | null
 ): PortalNotification[] {
+  if (user && !user.active) return [];
+
   const alerts: PortalNotification[] = [];
   const visibleDocIds = new Set(documents.map((d) => d.id));
 
   for (const evt of workflowEvents) {
     if (!visibleDocIds.has(evt.docId)) continue;
+    if (user && !isWorkflowEventRelevantToRole(evt, user)) continue;
     alerts.push({
       id: evt.id,
       docId: evt.docId,
@@ -1518,8 +1554,9 @@ export function buildPortalNotifications(
 
   for (const doc of documents) {
     if (doc.stage === 'archived') continue;
+    if (user && !isUnitInRoleScope(user, doc.unit)) continue;
 
-    // Stage 1 returned to KANIT for revision
+    // Stage 1 returned for revision
     if (
       doc.stage === 'draft' &&
       (doc.workflowSubStatus === 'perlu_revisi' || doc.workflowSubStatus === 'revisi_qr')
@@ -1527,6 +1564,18 @@ export function buildPortalNotifications(
       const lastTs = doc.reviewFeedback?.date ?? doc.createdAt;
       const deadlineDate = addDaysIso(lastTs, 5);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
+      const badgeLabel =
+        user?.role === 'user_unit'
+          ? doc.workflowSubStatus === 'revisi_qr'
+            ? 'Perlu revisi (QR)'
+            : 'Perlu revisi'
+          : user?.role === 'admin_qr'
+          ? doc.workflowSubStatus === 'revisi_qr'
+            ? 'Dikembalikan QR'
+            : 'Dikembalikan Approver'
+          : doc.workflowSubStatus === 'revisi_qr'
+          ? 'Revisi QR'
+          : 'Perlu Revisi Approver';
       alerts.push({
         id: `notif-revision-${doc.id}`,
         docId: doc.id,
@@ -1535,8 +1584,11 @@ export function buildPortalNotifications(
         unit: doc.unit,
         category: 'approval',
         severity: 'warning',
-        badgeLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi QR' : 'Perlu Revisi Approver',
-        title: `Perbaikan Diperlukan: ${doc.title}`,
+        badgeLabel,
+        title:
+          user?.role === 'user_unit'
+            ? `Perlu revisi: ${doc.title}`
+            : `Perbaikan Diperlukan: ${doc.title}`,
         description:
           doc.reviewFeedback?.note ||
           `Dikembalikan ke KANIT Unit ${doc.unit} untuk perbaikan sebelum diajukan kembali.`,
@@ -1547,11 +1599,13 @@ export function buildPortalNotifications(
       continue;
     }
 
-    // Stage 2: Waiting Approver (KADEPT / KADIV)
+    // Stage 2: Waiting Approver (KADEPT / KADIV) — only relevant to Approver (or unscoped caller)
     if (doc.stage === 'approver_review') {
+      if (user && user.role !== 'approver') continue;
       const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
       const deadlineDate = addDaysIso(lastTs, 5);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
+      const roleTitle = user?.positionLevel === 'kadiv' ? 'Kadiv' : 'Kadept';
       alerts.push({
         id: `notif-approver-${doc.id}`,
         docId: doc.id,
@@ -1563,8 +1617,13 @@ export function buildPortalNotifications(
         badgeLabel:
           daysRemaining < 0
             ? `Terlambat Approval (${Math.abs(daysRemaining)} hari)`
+            : user?.role === 'approver'
+            ? `Perlu persetujuan Anda · H-${Math.max(0, daysRemaining)}`
             : `Menunggu Persetujuan · H-${Math.max(0, daysRemaining)}`,
-        title: `Menunggu Persetujuan KADEPT/KADIV: ${doc.title}`,
+        title:
+          user?.role === 'approver'
+            ? `Perlu persetujuan Anda (${roleTitle}): ${doc.title}`
+            : `Menunggu Persetujuan KADEPT/KADIV: ${doc.title}`,
         description: `Dokumen ${doc.category} Unit ${doc.unit} menunggu persetujuan alur kerja dari ${doc.assignedApproverUnit}.`,
         deadlineDate,
         daysRemaining,
@@ -1573,8 +1632,9 @@ export function buildPortalNotifications(
       continue;
     }
 
-    // Stage 3: QR Review
+    // Stage 3: QR Review — only relevant to Admin QR (or unscoped caller)
     if (doc.stage === 'qr_review') {
+      if (user && user.role !== 'admin_qr') continue;
       const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
       const deadlineDate = addDaysIso(lastTs, 5);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
@@ -1590,8 +1650,8 @@ export function buildPortalNotifications(
           daysRemaining < 0
             ? `SLA Review QR Terlewati (${Math.abs(daysRemaining)} hari)`
             : `Review QR · H-${Math.max(0, daysRemaining)}`,
-        title: `Menunggu Review Departemen QR: ${doc.title}`,
-        description: `Dokumen ${doc.category} Unit ${doc.unit} telah disetujui KADEPT/KADIV dan menunggu review QR.`,
+        title: `Perlu review QR: ${doc.title}`,
+        description: `Dokumen ${doc.category} Unit ${doc.unit} menunggu pemeriksaan dan penomoran Departemen QR.`,
         deadlineDate,
         daysRemaining,
         targetAction: 'approval_queue',
@@ -1599,8 +1659,9 @@ export function buildPortalNotifications(
       continue;
     }
 
-    // Stage 4: Disetujui QR – Siap Dicetak (auto-returned to owner KANIT)
+    // Stage 4: Disetujui QR – Siap Dicetak (follow-up by unit owner KANIT / Approver in scope, NOT Admin QR)
     if (doc.stage === 'ready_to_print') {
+      if (user && user.role === 'admin_qr') continue;
       const lastTs = doc.qrReviewedAt ?? doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
       const deadlineDate = addDaysIso(lastTs, 7);
       const daysRemaining = diffInDays(deadlineDate, referenceDate);
@@ -1613,8 +1674,8 @@ export function buildPortalNotifications(
         category: 'approval',
         severity: 'info',
         badgeLabel: 'Disetujui QR – Siap Dicetak',
-        title: `Siap Dicetak & TTD Manual: ${doc.title}`,
-        description: `Review QR selesai! Unduh Word & PDF, cetak untuk TTD manual (KANIT, KADEPT/KADIV, DIREKTUR), lalu unggah hasil scan PDF bertanda tangan.`,
+        title: `Perlu tindak lanjut (Cetak & TTD): ${doc.title}`,
+        description: `Review QR selesai! Unduh Word & PDF, cetak untuk TTD manual, lalu unggah hasil scan PDF bertanda tangan.`,
         deadlineDate,
         daysRemaining,
         targetAction: 'approval_queue',
@@ -1622,8 +1683,9 @@ export function buildPortalNotifications(
       continue;
     }
 
-    // Stage 5: Menunggu Verifikasi Dokumen Bertanda Tangan
+    // Stage 5: Menunggu Verifikasi Dokumen Bertanda Tangan — only Admin QR (or unscoped caller)
     if (doc.stage === 'pending_verification') {
+      if (user && user.role !== 'admin_qr') continue;
       const lastTs =
         doc.signedPackageUploadedAt ?? doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
       const deadlineDate = addDaysIso(lastTs, 3);
@@ -1636,9 +1698,9 @@ export function buildPortalNotifications(
         unit: doc.unit,
         category: 'approval',
         severity: daysRemaining <= 1 ? 'critical' : 'warning',
-        badgeLabel: 'Verifikasi TTD Manual',
-        title: `Menunggu Verifikasi Dokumen Bertanda Tangan: ${doc.title}`,
-        description: `Scan PDF bertanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) & Word final telah diunggah Unit ${doc.unit}. Verifikasi untuk rilis resmi.`,
+        badgeLabel: 'Verifikasi TTD & Rilis',
+        title: `Menunggu Verifikasi TTD & Rilis: ${doc.title}`,
+        description: `Scan PDF bertanda tangan manual & Word final telah diunggah Unit ${doc.unit}. Verifikasi untuk rilis resmi.`,
         deadlineDate,
         daysRemaining,
         targetAction: 'approval_queue',
@@ -1857,10 +1919,26 @@ export interface RoleLeftNotificationItem {
   unit: HospitalUnit;
   kind: 'review' | 'expiry';
   severity: 'critical' | 'warning' | 'info';
+  soundType: 'biasa' | 'penting';
+  isUrgentExpiry: boolean;
+  stageLabel: string;
   statusLabel: string;
   remainingLabel: string;
+  timestamp: string;
   daysRemaining: number;
   targetSubTab: 'files' | 'revisions' | 'approvals';
+}
+
+export interface LoginNotificationSummary {
+  totalCount: number;
+  reviewCount: number;
+  expiredCount: number;
+  nearExpiryCount: number;
+  annualReviewCount: number;
+  expiryTotalCount: number;
+  soundType: 'biasa' | 'penting';
+  headline: string;
+  message: string;
 }
 
 function isUnitInRoleScope(user: UserAccount, unit: HospitalUnit): boolean {
@@ -1875,7 +1953,7 @@ function isUnitInRoleScope(user: UserAccount, unit: HospitalUnit): boolean {
 
 /**
  * Builds role-relevant left-panel notifications strictly for:
- * 1) Documents needing review / revision / action by the signed-in role
+ * 1) Documents needing review / approval / revision / follow-up by the signed-in role
  * 2) Documents nearing or past expiry (plus annual review due) in the role's unit scope
  */
 export function buildRoleLeftNotifications(
@@ -1895,7 +1973,7 @@ export function buildRoleLeftNotifications(
     const categoryLabel = getRegulationFolderLabel(doc.category);
     const lastTs = doc.history[doc.history.length - 1]?.timestamp ?? doc.createdAt;
 
-    // 1. Role-relevant review / revision / follow-up items
+    // 1. Role-relevant review / approval / revision / follow-up items
     if (user.role === 'admin_qr') {
       if (doc.stage === 'qr_review') {
         const deadlineDate = addDaysIso(lastTs, 5);
@@ -1910,13 +1988,17 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: daysRemaining <= 1 ? 'critical' : 'warning',
-          statusLabel: 'Menunggu Review QR',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 3 · Review QR',
+          statusLabel: 'Perlu review QR',
           remainingLabel:
             daysRemaining < 0
               ? `Terlambat ${Math.abs(daysRemaining)} hari`
               : daysRemaining === 0
               ? 'Jatuh tempo hari ini'
               : `Sisa ${daysRemaining} hari`,
+          timestamp: lastTs,
           daysRemaining,
           targetSubTab: 'approvals',
         });
@@ -1934,6 +2016,9 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: daysRemaining <= 1 ? 'critical' : 'warning',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 5 · Verifikasi TTD & Rilis',
           statusLabel: 'Verifikasi TTD & Rilis QR',
           remainingLabel:
             daysRemaining < 0
@@ -1941,11 +2026,46 @@ export function buildRoleLeftNotifications(
               : daysRemaining === 0
               ? 'Jatuh tempo hari ini'
               : `Sisa ${daysRemaining} hari`,
+          timestamp: verifyTs,
           daysRemaining,
           targetSubTab: 'approvals',
         });
+      } else if (
+        doc.stage === 'draft' &&
+        (doc.workflowSubStatus === 'revisi_qr' || doc.workflowSubStatus === 'perlu_revisi')
+      ) {
+        const revTs = doc.reviewFeedback?.date ?? lastTs;
+        const deadlineDate = addDaysIso(revTs, 5);
+        const daysRemaining = diffInDays(deadlineDate, referenceDate);
+        items.push({
+          id: `left-qr-ret-${doc.id}`,
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docCategory: doc.category,
+          docCategoryLabel: categoryLabel,
+          unit: doc.unit,
+          kind: 'review',
+          severity: 'info',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 1 · Dokumen Dikembalikan',
+          statusLabel:
+            doc.workflowSubStatus === 'revisi_qr'
+              ? 'Dikembalikan (Revisi QR)'
+              : 'Dikembalikan (Revisi Unit)',
+          remainingLabel:
+            daysRemaining < 0
+              ? `Lewat ${Math.abs(daysRemaining)} hari`
+              : `Sisa ${daysRemaining} hari`,
+          timestamp: revTs,
+          daysRemaining,
+          targetSubTab: 'revisions',
+        });
       }
     } else if (user.role === 'approver') {
+      const approverLevelLabel =
+        user.positionLevel === 'kadiv' ? 'Persetujuan Kadiv' : 'Persetujuan Kadept';
       if (doc.stage === 'approver_review') {
         const deadlineDate = addDaysIso(lastTs, 5);
         const daysRemaining = diffInDays(deadlineDate, referenceDate);
@@ -1959,13 +2079,17 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: daysRemaining <= 1 ? 'critical' : 'warning',
-          statusLabel: 'Menunggu Review KADEPT/KADIV',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: `Tahap 2 · ${approverLevelLabel}`,
+          statusLabel: 'Perlu persetujuan Anda',
           remainingLabel:
             daysRemaining < 0
               ? `Terlambat ${Math.abs(daysRemaining)} hari`
               : daysRemaining === 0
               ? 'Jatuh tempo hari ini'
               : `Sisa ${daysRemaining} hari`,
+          timestamp: lastTs,
           daysRemaining,
           targetSubTab: 'approvals',
         });
@@ -1986,11 +2110,15 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: 'warning',
-          statusLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi dari QR' : 'Perlu Revisi',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 1 · Perlu Revisi',
+          statusLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Perlu revisi (dari QR)' : 'Perlu revisi',
           remainingLabel:
             daysRemaining < 0
               ? `Lewat ${Math.abs(daysRemaining)} hari`
               : `Sisa ${daysRemaining} hari`,
+          timestamp: revTs,
           daysRemaining,
           targetSubTab: 'revisions',
         });
@@ -2008,11 +2136,15 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: 'info',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 4 · Siap Dicetak & TTD',
           statusLabel: 'Siap Dicetak & TTD Manual',
           remainingLabel:
             daysRemaining < 0
               ? `Lewat ${Math.abs(daysRemaining)} hari`
               : `Sisa ${daysRemaining} hari`,
+          timestamp: readyTs,
           daysRemaining,
           targetSubTab: 'approvals',
         });
@@ -2035,13 +2167,17 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: daysRemaining <= 1 ? 'critical' : 'warning',
-          statusLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi dari QR' : 'Perlu Revisi',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 1 · Revisi Dokumen',
+          statusLabel: doc.workflowSubStatus === 'revisi_qr' ? 'Perlu revisi (dari QR)' : 'Perlu revisi',
           remainingLabel:
             daysRemaining < 0
               ? `Terlambat ${Math.abs(daysRemaining)} hari`
               : daysRemaining === 0
               ? 'Jatuh tempo hari ini'
               : `Sisa ${daysRemaining} hari`,
+          timestamp: revTs,
           daysRemaining,
           targetSubTab: 'revisions',
         });
@@ -2059,11 +2195,15 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'review',
           severity: 'info',
-          statusLabel: 'Siap Dicetak & TTD Manual',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Tahap 4 · Siap Dicetak & TTD',
+          statusLabel: 'Perlu tindak lanjut (Cetak & TTD)',
           remainingLabel:
             daysRemaining < 0
               ? `Lewat ${Math.abs(daysRemaining)} hari`
               : `Sisa ${daysRemaining} hari`,
+          timestamp: readyTs,
           daysRemaining,
           targetSubTab: 'approvals',
         });
@@ -2084,12 +2224,17 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'expiry',
           severity: 'critical',
+          soundType: 'penting',
+          isUrgentExpiry: true,
+          stageLabel: 'Masa Berlaku Berakhir',
           statusLabel: 'Kedaluwarsa (Expired)',
           remainingLabel: `Lewat ${Math.abs(health.daysUntilExpiry)} hari (${formatWibDateOnly(doc.expiryDate)})`,
+          timestamp: doc.expiryDate || lastTs,
           daysRemaining: health.daysUntilExpiry,
           targetSubTab: 'files',
         });
       } else if (health.expiryWindow !== null) {
+        const isH1 = health.expiryWindow === 'H-1 Bulan';
         items.push({
           id: `left-near-${doc.id}`,
           docId: doc.id,
@@ -2099,9 +2244,13 @@ export function buildRoleLeftNotifications(
           docCategoryLabel: categoryLabel,
           unit: doc.unit,
           kind: 'expiry',
-          severity: health.expiryWindow === 'H-1 Bulan' ? 'critical' : 'warning',
+          severity: isH1 ? 'critical' : 'warning',
+          soundType: isH1 ? 'penting' : 'biasa',
+          isUrgentExpiry: isH1,
+          stageLabel: `Masa Berlaku · ${health.expiryWindow}`,
           statusLabel: `Mendekati Expired · ${health.expiryWindow}`,
           remainingLabel: `Sisa ${health.daysUntilExpiry} hari (${formatWibDateOnly(doc.expiryDate)})`,
+          timestamp: doc.expiryDate || lastTs,
           daysRemaining: health.daysUntilExpiry,
           targetSubTab: 'files',
         });
@@ -2116,8 +2265,12 @@ export function buildRoleLeftNotifications(
           unit: doc.unit,
           kind: 'expiry',
           severity: 'warning',
+          soundType: 'biasa',
+          isUrgentExpiry: false,
+          stageLabel: 'Evaluasi Berkala 1 Tahun',
           statusLabel: 'Wajib Review Tahunan',
           remainingLabel: `${health.daysSinceLastReview} hari sejak review terakhir`,
+          timestamp: doc.lastReviewedAt || lastTs,
           daysRemaining: Math.min(health.daysUntilExpiry, 14),
           targetSubTab: 'files',
         });
@@ -2138,6 +2291,79 @@ export function buildRoleLeftNotifications(
   });
 }
 
+/**
+ * Builds the concise login summary toast text and sound urgency for the signed-in user.
+ */
+export function buildLoginNotificationSummary(
+  items: RoleLeftNotificationItem[],
+  user?: UserAccount | null
+): LoginNotificationSummary {
+  const reviewCount = items.filter((n) => n.kind === 'review').length;
+  const expiredCount = items.filter(
+    (n) => n.kind === 'expiry' && n.id.startsWith('left-exp-')
+  ).length;
+  const nearExpiryCount = items.filter(
+    (n) => n.kind === 'expiry' && n.id.startsWith('left-near-')
+  ).length;
+  const annualReviewCount = items.filter(
+    (n) => n.kind === 'expiry' && n.id.startsWith('left-annual-')
+  ).length;
+  const expiryTotalCount = expiredCount + nearExpiryCount + annualReviewCount;
+  const hasUrgent = items.some((n) => n.soundType === 'penting');
+
+  const reviewPhrase =
+    user?.role === 'approver'
+      ? `${reviewCount} dokumen perlu persetujuan Anda`
+      : user?.role === 'user_unit'
+      ? `${reviewCount} dokumen perlu tindak lanjut/revisi`
+      : `${reviewCount} dokumen perlu review`;
+
+  const parts: string[] = [];
+  if (reviewCount > 0) parts.push(reviewPhrase);
+  if (expiredCount > 0) parts.push(`${expiredCount} expired`);
+  if (nearExpiryCount > 0) parts.push(`${nearExpiryCount} mendekati expired`);
+  if (annualReviewCount > 0) parts.push(`${annualReviewCount} wajib review tahunan`);
+
+  let message = 'Tidak ada dokumen yang perlu ditindaklanjuti saat ini.';
+  if (parts.length === 1) {
+    message = `Anda memiliki ${parts[0]}.`;
+  } else if (parts.length === 2) {
+    message = `Anda memiliki ${parts[0]} dan ${parts[1]}.`;
+  } else if (parts.length > 2) {
+    message = `Anda memiliki ${parts.slice(0, -1).join(', ')}, dan ${parts[parts.length - 1]}.`;
+  }
+
+  return {
+    totalCount: items.length,
+    reviewCount,
+    expiredCount,
+    nearExpiryCount,
+    annualReviewCount,
+    expiryTotalCount,
+    soundType: hasUrgent ? 'penting' : 'biasa',
+    headline:
+      hasUrgent
+        ? 'Perhatian Dokumen Prioritas'
+        : 'Ringkasan Tindak Lanjut Dokumen',
+    message,
+  };
+}
+
+export const UNKNOWN_VISIT_UNIT_LABEL = 'Tidak tercatat' as const;
+
+export interface DocumentVisitUserBreakdown {
+  userName: string;
+  visitCount: number;
+  lastVisitedAt: string;
+}
+
+export interface DocumentVisitUnitBreakdown {
+  unit: string;
+  visitCount: number;
+  lastVisitedAt: string;
+  users: DocumentVisitUserBreakdown[];
+}
+
 export interface DocumentVisitRow {
   docId: string;
   docTitle: string;
@@ -2147,11 +2373,34 @@ export interface DocumentVisitRow {
   unit: HospitalUnit;
   visitCount: number;
   lastVisitedAt: string;
+  accessingUnits: DocumentVisitUnitBreakdown[];
+  primaryAccessingUnit: string;
+  lastAccessedBy: string;
+  distinctUserCount: number;
+  legacyUnattributedCount: number;
+}
+
+interface RawVisitEvent {
+  unit: string;
+  userName: string;
+  timestamp: string;
+}
+
+function normalizeVisitUnit(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  return trimmed ? trimmed : UNKNOWN_VISIT_UNIT_LABEL;
+}
+
+function normalizeVisitUserName(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  return trimmed ? trimmed : UNKNOWN_VISIT_UNIT_LABEL;
 }
 
 /**
  * Aggregates visited/opened documents from real document access logs & audit logs
- * into a clean list sorted by most recent visit descending, with optional search & date filtering.
+ * into a clean list sorted by most recent visit descending, including per-unit
+ * accessing breakdown, user names, optional search, accessing-unit filter, & WIB date filtering.
+ * Legacy visit counts without recorded unit metadata are preserved as "Tidak tercatat".
  */
 export function buildDocumentVisitList(
   documents: HospitalDocument[],
@@ -2160,18 +2409,22 @@ export function buildDocumentVisitList(
     query?: string;
     dateFrom?: string;
     dateTo?: string;
+    unit?: string;
   }
 ): DocumentVisitRow[] {
   const q = (filters?.query ?? '').trim().toLowerCase();
   const dateFrom = (filters?.dateFrom ?? '').trim();
   const dateTo = (filters?.dateTo ?? '').trim();
+  const unitFilter = (filters?.unit ?? 'ALL').trim();
+  const isUnitFilterActive = unitFilter !== '' && unitFilter !== 'ALL';
+  const isDateFilterActive = Boolean(dateFrom || dateTo);
 
   const docById = new Map<string, HospitalDocument>();
   for (const d of documents) {
     docById.set(d.id, d);
   }
 
-  // Track visit timestamps & baseline counts per document
+  // Track deduplicated visit events & baseline counts per document
   const visitMap = new Map<
     string,
     {
@@ -2180,23 +2433,62 @@ export function buildDocumentVisitList(
       docNumber: string;
       category: DocumentCategory;
       unit: HospitalUnit;
-      timestamps: string[];
+      eventMap: Map<string, RawVisitEvent>;
       fallbackTimestamp: string;
       baselineCount: number;
     }
   >();
 
+  const addVisitEvent = (
+    eventMap: Map<string, RawVisitEvent>,
+    ev: RawVisitEvent,
+    fallbackId: string
+  ) => {
+    const key = ev.timestamp
+      ? `${ev.timestamp}|${ev.userName.toLowerCase()}`
+      : `noid|${fallbackId}`;
+    const existing = eventMap.get(key);
+    if (!existing) {
+      eventMap.set(key, ev);
+      return;
+    }
+    // Prefer recorded unit/user over 'Tidak tercatat' when merging accessLogs + auditLogs
+    if (
+      existing.unit === UNKNOWN_VISIT_UNIT_LABEL &&
+      ev.unit !== UNKNOWN_VISIT_UNIT_LABEL
+    ) {
+      existing.unit = ev.unit;
+    }
+    if (
+      existing.userName === UNKNOWN_VISIT_UNIT_LABEL &&
+      ev.userName !== UNKNOWN_VISIT_UNIT_LABEL
+    ) {
+      existing.userName = ev.userName;
+    }
+  };
+
   for (const doc of documents) {
     const viewAccessLogs = doc.accessLogs.filter((l) => l.action === 'view');
-    const timestamps = viewAccessLogs.map((l) => l.timestamp).filter(Boolean);
-    if (doc.visitorsCount > 0 || timestamps.length > 0) {
+    if (doc.visitorsCount > 0 || viewAccessLogs.length > 0) {
+      const eventMap = new Map<string, RawVisitEvent>();
+      for (const log of viewAccessLogs) {
+        addVisitEvent(
+          eventMap,
+          {
+            unit: normalizeVisitUnit(log.userUnit),
+            userName: normalizeVisitUserName(log.userName),
+            timestamp: log.timestamp || '',
+          },
+          log.id
+        );
+      }
       visitMap.set(doc.id, {
         docId: doc.id,
         docTitle: doc.title,
         docNumber: doc.docNumber,
         category: doc.category,
         unit: doc.unit,
-        timestamps,
+        eventMap,
         fallbackTimestamp: doc.lastReviewedAt || doc.effectiveDate || doc.createdAt || '',
         baselineCount: doc.visitorsCount,
       });
@@ -2207,59 +2499,221 @@ export function buildDocumentVisitList(
     if (entry.action !== 'view' && entry.action !== 'preview') continue;
     const key = entry.docId || entry.docNumber;
     const matchedDoc = docById.get(entry.docId);
-    const existing = visitMap.get(key);
-    if (existing) {
-      if (entry.timestamp && !existing.timestamps.includes(entry.timestamp)) {
-        existing.timestamps.push(entry.timestamp);
-      }
-    } else {
-      visitMap.set(key, {
+    let rec = visitMap.get(key);
+    if (!rec) {
+      rec = {
         docId: key,
         docTitle: matchedDoc?.title ?? entry.docTitle,
         docNumber: matchedDoc?.docNumber ?? entry.docNumber,
         category: matchedDoc?.category ?? 'SPO',
         unit: matchedDoc?.unit ?? entry.docUnit,
-        timestamps: entry.timestamp ? [entry.timestamp] : [],
+        eventMap: new Map<string, RawVisitEvent>(),
         fallbackTimestamp:
           matchedDoc?.lastReviewedAt || matchedDoc?.effectiveDate || matchedDoc?.createdAt || '',
         baselineCount: matchedDoc?.visitorsCount ?? 0,
-      });
+      };
+      visitMap.set(key, rec);
     }
+    addVisitEvent(
+      rec.eventMap,
+      {
+        unit: normalizeVisitUnit(entry.actorUnit),
+        userName: normalizeVisitUserName(entry.actorName),
+        timestamp: entry.timestamp || '',
+      },
+      entry.id
+    );
   }
 
   const rows: DocumentVisitRow[] = [];
   for (const rec of visitMap.values()) {
-    const effectiveTimestamps =
-      rec.timestamps.length > 0
-        ? rec.timestamps
-        : rec.fallbackTimestamp
-        ? [rec.fallbackTimestamp]
-        : [];
-    const sortedTs = [...effectiveTimestamps].filter(Boolean).sort(compareTimestampsDesc);
-    const filteredTs =
-      dateFrom || dateTo
-        ? sortedTs.filter((ts) => {
-            const d = toWibDateKeyFromValue(ts);
-            if (dateFrom && d < dateFrom) return false;
-            if (dateTo && d > dateTo) return false;
-            return true;
-          })
-        : sortedTs;
+    const allEvents = Array.from(rec.eventMap.values());
+    const categoryLabel = getRegulationFolderLabel(rec.category);
 
-    if ((dateFrom || dateTo) && filteredTs.length === 0) continue;
+    // Case 1: Pure legacy visits (visitorsCount > 0 with zero detailed visit logs)
+    if (allEvents.length === 0) {
+      if (rec.baselineCount <= 0) continue;
+      if (isDateFilterActive) {
+        if (!rec.fallbackTimestamp) continue;
+        const d = toWibDateKeyFromValue(rec.fallbackTimestamp);
+        if (dateFrom && d < dateFrom) continue;
+        if (dateTo && d > dateTo) continue;
+      }
+      if (isUnitFilterActive && unitFilter !== UNKNOWN_VISIT_UNIT_LABEL) {
+        continue;
+      }
 
-    const lastVisitedAt = filteredTs[0] ?? sortedTs[0] ?? '';
-    const visitCount =
-      dateFrom || dateTo
-        ? filteredTs.length
-        : Math.max(rec.baselineCount, sortedTs.length);
+      if (q) {
+        const hay =
+          `${rec.docTitle} ${rec.docNumber} ${categoryLabel} ${rec.category} ${rec.unit} ${UNKNOWN_VISIT_UNIT_LABEL}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+
+      rows.push({
+        docId: rec.docId,
+        docTitle: rec.docTitle,
+        docNumber: rec.docNumber,
+        category: rec.category,
+        categoryLabel,
+        unit: rec.unit,
+        visitCount: rec.baselineCount,
+        lastVisitedAt: rec.fallbackTimestamp,
+        accessingUnits: [
+          {
+            unit: UNKNOWN_VISIT_UNIT_LABEL,
+            visitCount: rec.baselineCount,
+            lastVisitedAt: rec.fallbackTimestamp,
+            users: [],
+          },
+        ],
+        primaryAccessingUnit: UNKNOWN_VISIT_UNIT_LABEL,
+        lastAccessedBy: UNKNOWN_VISIT_UNIT_LABEL,
+        distinctUserCount: 0,
+        legacyUnattributedCount: rec.baselineCount,
+      });
+      continue;
+    }
+
+    // Case 2: Has detailed visit logs (possibly alongside older baselineCount)
+    const dateFilteredEvents = isDateFilterActive
+      ? allEvents.filter((ev) => {
+          if (!ev.timestamp) return false;
+          const d = toWibDateKeyFromValue(ev.timestamp);
+          if (dateFrom && d < dateFrom) return false;
+          if (dateTo && d > dateTo) return false;
+          return true;
+        })
+      : allEvents;
+
+    const unitFilteredEvents = isUnitFilterActive
+      ? dateFilteredEvents.filter((ev) => ev.unit === unitFilter)
+      : dateFilteredEvents;
+
+    // If explicitly filtering by "Tidak tercatat" with no date filter and the doc has
+    // older unattributed legacy visits beyond its detailed logs, preserve those honestly.
+    const rawLegacyDelta = Math.max(0, rec.baselineCount - allEvents.length);
+    if (unitFilteredEvents.length === 0) {
+      if (
+        isUnitFilterActive &&
+        unitFilter === UNKNOWN_VISIT_UNIT_LABEL &&
+        !isDateFilterActive &&
+        rawLegacyDelta > 0
+      ) {
+        if (q) {
+          const hay =
+            `${rec.docTitle} ${rec.docNumber} ${categoryLabel} ${rec.category} ${rec.unit} ${UNKNOWN_VISIT_UNIT_LABEL}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        rows.push({
+          docId: rec.docId,
+          docTitle: rec.docTitle,
+          docNumber: rec.docNumber,
+          category: rec.category,
+          categoryLabel,
+          unit: rec.unit,
+          visitCount: rawLegacyDelta,
+          lastVisitedAt: rec.fallbackTimestamp,
+          accessingUnits: [
+            {
+              unit: UNKNOWN_VISIT_UNIT_LABEL,
+              visitCount: rawLegacyDelta,
+              lastVisitedAt: rec.fallbackTimestamp,
+              users: [],
+            },
+          ],
+          primaryAccessingUnit: UNKNOWN_VISIT_UNIT_LABEL,
+          lastAccessedBy: UNKNOWN_VISIT_UNIT_LABEL,
+          distinctUserCount: 0,
+          legacyUnattributedCount: rawLegacyDelta,
+        });
+      }
+      continue;
+    }
+
+    const sortedEvents = [...unitFilteredEvents].sort((a, b) =>
+      compareTimestampsDesc(a.timestamp, b.timestamp)
+    );
+
+    const unitGroupMap = new Map<
+      string,
+      {
+        unit: string;
+        visitCount: number;
+        lastVisitedAt: string;
+        users: Map<string, DocumentVisitUserBreakdown>;
+      }
+    >();
+    const distinctUsers = new Set<string>();
+
+    for (const ev of sortedEvents) {
+      if (ev.userName !== UNKNOWN_VISIT_UNIT_LABEL) {
+        distinctUsers.add(ev.userName);
+      }
+      let ug = unitGroupMap.get(ev.unit);
+      if (!ug) {
+        ug = {
+          unit: ev.unit,
+          visitCount: 0,
+          lastVisitedAt: ev.timestamp,
+          users: new Map<string, DocumentVisitUserBreakdown>(),
+        };
+        unitGroupMap.set(ev.unit, ug);
+      }
+      ug.visitCount += 1;
+      if (compareTimestampsDesc(ev.timestamp, ug.lastVisitedAt) < 0) {
+        ug.lastVisitedAt = ev.timestamp;
+      }
+
+      const existingUser = ug.users.get(ev.userName);
+      if (!existingUser) {
+        ug.users.set(ev.userName, {
+          userName: ev.userName,
+          visitCount: 1,
+          lastVisitedAt: ev.timestamp,
+        });
+      } else {
+        existingUser.visitCount += 1;
+        if (compareTimestampsDesc(ev.timestamp, existingUser.lastVisitedAt) < 0) {
+          existingUser.lastVisitedAt = ev.timestamp;
+        }
+      }
+    }
+
+    const accessingUnits: DocumentVisitUnitBreakdown[] = Array.from(unitGroupMap.values())
+      .map((ug) => ({
+        unit: ug.unit,
+        visitCount: ug.visitCount,
+        lastVisitedAt: ug.lastVisitedAt,
+        users: Array.from(ug.users.values()).sort((a, b) => {
+          const tDiff = compareTimestampsDesc(a.lastVisitedAt, b.lastVisitedAt);
+          if (tDiff !== 0) return tDiff;
+          return b.visitCount - a.visitCount;
+        }),
+      }))
+      .sort((a, b) => {
+        const tDiff = compareTimestampsDesc(a.lastVisitedAt, b.lastVisitedAt);
+        if (tDiff !== 0) return tDiff;
+        return b.visitCount - a.visitCount;
+      });
+
+    const lastVisitedAt = sortedEvents[0]?.timestamp || rec.fallbackTimestamp || '';
+    const lastAccessedBy = sortedEvents[0]?.userName || UNKNOWN_VISIT_UNIT_LABEL;
+    const primaryAccessingUnit = accessingUnits[0]?.unit || UNKNOWN_VISIT_UNIT_LABEL;
+    const hasActiveFilter = isDateFilterActive || isUnitFilterActive;
+    const visitCount = hasActiveFilter
+      ? sortedEvents.length
+      : Math.max(rec.baselineCount, sortedEvents.length);
+    const legacyUnattributedCount = hasActiveFilter ? 0 : rawLegacyDelta;
 
     if (visitCount <= 0) continue;
 
-    const categoryLabel = getRegulationFolderLabel(rec.category);
     if (q) {
+      const unitNames = accessingUnits.map((u) => u.unit).join(' ');
+      const userNames = accessingUnits
+        .flatMap((u) => u.users.map((usr) => usr.userName))
+        .join(' ');
       const hay =
-        `${rec.docTitle} ${rec.docNumber} ${categoryLabel} ${rec.category} ${rec.unit}`.toLowerCase();
+        `${rec.docTitle} ${rec.docNumber} ${categoryLabel} ${rec.category} ${rec.unit} ${unitNames} ${userNames}`.toLowerCase();
       if (!hay.includes(q)) continue;
     }
 
@@ -2272,6 +2726,11 @@ export function buildDocumentVisitList(
       unit: rec.unit,
       visitCount,
       lastVisitedAt,
+      accessingUnits,
+      primaryAccessingUnit,
+      lastAccessedBy,
+      distinctUserCount: distinctUsers.size,
+      legacyUnattributedCount,
     });
   }
 
@@ -2279,5 +2738,54 @@ export function buildDocumentVisitList(
     const timeDiff = compareTimestampsDesc(a.lastVisitedAt, b.lastVisitedAt);
     if (timeDiff !== 0) return timeDiff;
     return b.visitCount - a.visitCount;
+  });
+}
+
+export interface UnitBreakdownChartRow {
+  unit: HospitalUnit;
+  Aktif: number;
+  Perhatian: number;
+  Proses: number;
+  total: number;
+}
+
+/**
+ * Computes stacked document counts per unit using the exact existing health definitions
+ * and sorts units from highest total document count to lowest.
+ */
+export function buildUnitBreakdownChartData(
+  documents: HospitalDocument[],
+  referenceDate: Date = new Date()
+): UnitBreakdownChartRow[] {
+  const analyzed = documents
+    .filter((doc) => doc.stage !== 'archived')
+    .map((doc) => ({
+      doc,
+      health: analyzeDocumentHealth(doc, referenceDate),
+    }));
+
+  const rows: UnitBreakdownChartRow[] = HOSPITAL_UNITS.map((unit) => {
+    const unitDocs = analyzed.filter((a) => a.doc.unit === unit);
+    const Aktif = unitDocs.filter((a) => a.health.status === 'berlaku').length;
+    const Perhatian = unitDocs.filter(
+      (a) =>
+        a.health.status === 'mendekati_expired' ||
+        a.health.status === 'perlu_review' ||
+        a.health.status === 'expired'
+    ).length;
+    const Proses = unitDocs.filter((a) => a.health.status === 'dalam_proses').length;
+    return {
+      unit,
+      Aktif,
+      Perhatian,
+      Proses,
+      total: unitDocs.length,
+    };
+  });
+
+  return rows.sort((a, b) => {
+    if (b.total !== a.total) return b.total - a.total;
+    if (b.Perhatian !== a.Perhatian) return b.Perhatian - a.Perhatian;
+    return a.unit.localeCompare(b.unit, 'id');
   });
 }

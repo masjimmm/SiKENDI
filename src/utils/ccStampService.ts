@@ -732,10 +732,32 @@ export async function processOfficialCcForDocument(
     preCcWordDataUrl = await blobToBase64DataUrl(preBlob);
   }
 
-  const stampedWordBytes = await generateCcStampedEditableDocxBytes(doc, stampAsset);
-  const postCcWordDataUrl = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${uint8ArrayToBase64(
-    stampedWordBytes
-  )}`;
+  let postCcWordDataUrl: string;
+  if (!doc.spoData && preCcWordDataUrl) {
+    // Preserve uploaded original .docx verbatim (keeping Cover Page 1, Kebijakan tables, headers, footers, and images 100% intact)
+    const uploadedWordBytes = base64ToUint8Array(preCcWordDataUrl);
+    const isValidDocxZip =
+      uploadedWordBytes.length >= 4 &&
+      uploadedWordBytes[0] === 0x50 &&
+      uploadedWordBytes[1] === 0x4b;
+    if (isValidDocxZip) {
+      postCcWordDataUrl = preCcWordDataUrl.startsWith('data:')
+        ? preCcWordDataUrl
+        : `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${uint8ArrayToBase64(
+            uploadedWordBytes
+          )}`;
+    } else {
+      const stampedWordBytes = await generateCcStampedEditableDocxBytes(doc, stampAsset);
+      postCcWordDataUrl = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${uint8ArrayToBase64(
+        stampedWordBytes
+      )}`;
+    }
+  } else {
+    const stampedWordBytes = await generateCcStampedEditableDocxBytes(doc, stampAsset);
+    postCcWordDataUrl = `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${uint8ArrayToBase64(
+      stampedWordBytes
+    )}`;
+  }
 
   const suffix = copyType === 'uncc' ? '_UNCC' : '_CC';
   const basePdfName = (doc.signedPdfFileName || doc.pdfFileName || `${doc.docNumber}.pdf`)

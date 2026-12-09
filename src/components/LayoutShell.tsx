@@ -107,6 +107,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [bellShaking, setBellShaking] = useState(false);
   const serverNow = useServerWibClock();
   const wibDateKey = getWibDateKey(serverNow);
 
@@ -125,15 +126,38 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
   const activeNotifications = useMemo(() => {
     const dismissedSet = new Set(dismissedNotificationIds);
     const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
-    return buildPortalNotifications(visibleDocuments, refDate, workflowNotifications).filter(
-      (n) => !dismissedSet.has(n.id)
-    );
-  }, [visibleDocuments, workflowNotifications, dismissedNotificationIds, wibDateKey]);
+    return buildPortalNotifications(
+      visibleDocuments,
+      refDate,
+      workflowNotifications,
+      currentUser
+    ).filter((n) => !dismissedSet.has(n.id));
+  }, [visibleDocuments, workflowNotifications, dismissedNotificationIds, wibDateKey, currentUser]);
 
   const unreadNotificationCount = useMemo(() => {
     const readSet = new Set(readNotificationIds);
     return activeNotifications.filter((n) => !readSet.has(n.id)).length;
   }, [activeNotifications, readNotificationIds]);
+
+  // Sync browser tab title with live notification count, e.g. "(3) QR Portal — Mayapada Hospital Kuningan"
+  useEffect(() => {
+    const baseTitle = 'QR Portal — Mayapada Hospital Kuningan | Experience Better Care';
+    if (currentUser && unreadNotificationCount > 0) {
+      document.title = `(${unreadNotificationCount}) QR Portal — Mayapada Hospital Kuningan`;
+    } else {
+      document.title = baseTitle;
+    }
+    return () => {
+      document.title = baseTitle;
+    };
+  }, [currentUser, unreadNotificationCount]);
+
+  const handleBellPulse = React.useCallback(() => {
+    setBellShaking(true);
+    window.setTimeout(() => {
+      setBellShaking(false);
+    }, 850);
+  }, []);
 
   if (!currentUser) return null;
 
@@ -375,7 +399,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
               aria-expanded={notifOpen}
               className="relative inline-flex items-center justify-center w-9 h-9 rounded-full border border-white/90 bg-white/75 text-slate-700 hover:text-[#0065A4] hover:bg-white hover:shadow-sm transition-all shrink-0"
             >
-              <Bell className="w-4 h-4" />
+              <Bell className={`w-4 h-4 ${bellShaking ? 'animate-bell-ring text-[#0065A4]' : ''}`} />
               {unreadNotificationCount > 0 && (
                 <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white font-mono text-[10px] font-bold tabular-nums flex items-center justify-center ring-2 ring-white shadow-sm">
                   {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
@@ -470,7 +494,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
       <CommandPaletteModal open={cmdOpen} onClose={() => setCmdOpen(false)} />
       <NotificationCenterDrawer open={notifOpen} onClose={() => setNotifOpen(false)} />
-      <LeftNotificationPanel />
+      <LeftNotificationPanel onBellPulse={handleBellPulse} />
     </div>
   );
 };

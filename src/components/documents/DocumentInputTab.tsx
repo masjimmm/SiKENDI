@@ -41,8 +41,10 @@ import {
   MAX_UPLOAD_FILE_LABEL,
   convertWordFileToPdf,
   validateUploadFile,
+  type WordToPdfVerification,
 } from '../../utils/wordToPdfConverter';
 import { SpoBuilderForm } from './SpoBuilderForm';
+import { SyncedPdfPreviewPane } from './SyncedPdfPreviewPane';
 import { getServerSyncedNow } from '../../hooks/useServerWibClock';
 import { getWibDateKey } from '../../utils/wibTime';
 
@@ -114,12 +116,14 @@ export const DocumentInputTab: React.FC = () => {
   const [pdfFileSize, setPdfFileSize] = useState<number>(0);
   const [pdfFileBase64, setPdfFileBase64] = useState<string | undefined>(undefined);
   const [pdfUploadError, setPdfUploadError] = useState('');
-  const [pdfPreviewBlobUrl, setPdfPreviewBlobUrl] = useState<string | null>(null);
+  const [pdfUploadKey, setPdfUploadKey] = useState('');
 
-  // Automatic Word -> PDF synced preview state (Requirement #1 & #6)
+  // Automatic Word -> PDF synced preview state (1:1 direct Word conversion, zero stale cache)
   const [convertedPdfBase64, setConvertedPdfBase64] = useState<string | undefined>(undefined);
-  const [convertedPdfBlobUrl, setConvertedPdfBlobUrl] = useState<string | null>(null);
   const [convertedPageCount, setConvertedPageCount] = useState<number>(0);
+  const [convertedKey, setConvertedKey] = useState<string>('');
+  const [convertedVerification, setConvertedVerification] =
+    useState<WordToPdfVerification | null>(null);
   const [convertingWordToPdf, setConvertingWordToPdf] = useState(false);
   const [conversionError, setConversionError] = useState('');
   const [showPreviewPanel, setShowPreviewPanel] = useState(true);
@@ -127,76 +131,46 @@ export const DocumentInputTab: React.FC = () => {
 
   const [formError, setFormError] = useState('');
 
-  // Build Blob URL whenever manual PDF is uploaded
-  useEffect(() => {
-    if (!pdfFileBase64) {
-      setPdfPreviewBlobUrl(null);
-      return;
-    }
-    try {
-      const binStr = atob(pdfFileBase64);
-      const bytes = new Uint8Array(binStr.length);
-      for (let i = 0; i < binStr.length; i++) {
-        bytes[i] = binStr.charCodeAt(i);
-      }
-      const blob = new Blob([bytes], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      setPdfPreviewBlobUrl(url);
-      return () => {
-        URL.revokeObjectURL(url);
-      };
-    } catch {
-      setPdfPreviewBlobUrl(null);
-      return undefined;
-    }
-  }, [pdfFileBase64]);
-
-  // Revoke converted PDF blob URL on replacement/unmount
-  useEffect(() => {
-    return () => {
-      if (convertedPdfBlobUrl) {
-        URL.revokeObjectURL(convertedPdfBlobUrl);
-      }
-    };
-  }, [convertedPdfBlobUrl]);
-
-  const runWordToPdfConversion = useCallback(async (file: File) => {
-    const jobId = ++conversionJobRef.current;
-    setConvertingWordToPdf(true);
-    setConversionError('');
-    setShowPreviewPanel(true);
-
-    try {
-      const result = await convertWordFileToPdf(file);
-      if (conversionJobRef.current !== jobId) return;
-
-      const url = URL.createObjectURL(result.pdfBlob);
-      setConvertedPdfBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
-      });
-      setConvertedPdfBase64(result.pdfBase64);
-      setConvertedPageCount(result.pageCount);
+  const runWordToPdfConversion = useCallback(
+    async (file: File, targetCategory: DocumentCategory) => {
+      const jobId = ++conversionJobRef.current;
+      // Immediately clear previous preview state so zero stale cache can ever remain
+      setConvertingWordToPdf(true);
       setConversionError('');
-    } catch (err) {
-      if (conversionJobRef.current !== jobId) return;
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Gagal mengonversi file Word ke pratinjau PDF. Silakan coba lagi.';
-      setConvertedPdfBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
       setConvertedPdfBase64(undefined);
       setConvertedPageCount(0);
-      setConversionError(msg);
-    } finally {
-      if (conversionJobRef.current === jobId) {
-        setConvertingWordToPdf(false);
+      setConvertedKey('');
+      setConvertedVerification(null);
+      setShowPreviewPanel(true);
+
+      try {
+        const result = await convertWordFileToPdf(file, { category: targetCategory });
+        if (conversionJobRef.current !== jobId) return;
+
+        setConvertedPdfBase64(result.pdfBase64);
+        setConvertedPageCount(result.pageCount);
+        setConvertedKey(result.conversionId);
+        setConvertedVerification(result.verification);
+        setConversionError('');
+      } catch (err) {
+        if (conversionJobRef.current !== jobId) return;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengonversi file Word ke pratinjau PDF. Silakan coba lagi.';
+        setConvertedPdfBase64(undefined);
+        setConvertedPageCount(0);
+        setConvertedKey('');
+        setConvertedVerification(null);
+        setConversionError(msg);
+      } finally {
+        if (conversionJobRef.current === jobId) {
+          setConvertingWordToPdf(false);
+        }
       }
-    }
-  }, []);
+    },
+    []
+  );
 
   // Sync Word -> PDF automatically whenever Word file is uploaded/replaced and no manual PDF overrides it
   useEffect(() => {
@@ -206,16 +180,14 @@ export const DocumentInputTab: React.FC = () => {
       setConversionError('');
       setConvertedPdfBase64(undefined);
       setConvertedPageCount(0);
-      setConvertedPdfBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
+      setConvertedKey('');
+      setConvertedVerification(null);
       return;
     }
     if (!pdfFileBase64) {
-      void runWordToPdfConversion(wordFileObj);
+      void runWordToPdfConversion(wordFileObj, category);
     }
-  }, [wordFileObj, pdfFileBase64, runWordToPdfConversion]);
+  }, [wordFileObj, pdfFileBase64, category, runWordToPdfConversion]);
 
   const policy = useMemo(() => getDocumentWorkflowPolicy(category), [category]);
   const categoryLabel = getDocumentCategoryLabel(category);
@@ -344,6 +316,7 @@ export const DocumentInputTab: React.FC = () => {
       if (typeof reader.result === 'string') {
         const base64 = reader.result.split(',')[1];
         setPdfFileBase64(base64);
+        setPdfUploadKey(`pdf-${file.name}-${file.size}-${file.lastModified}-${Date.now()}`);
       }
     };
     reader.readAsDataURL(file);
@@ -360,16 +333,15 @@ export const DocumentInputTab: React.FC = () => {
     setConversionError('');
     setConvertedPdfBase64(undefined);
     setConvertedPageCount(0);
-    setConvertedPdfBlobUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
+    setConvertedKey('');
+    setConvertedVerification(null);
   };
 
   const handleRemovePdfFile = () => {
     setPdfFileName('');
     setPdfFileSize(0);
     setPdfFileBase64(undefined);
+    setPdfUploadKey('');
     setPdfUploadError('');
   };
 
@@ -388,15 +360,14 @@ export const DocumentInputTab: React.FC = () => {
     setPdfFileName('');
     setPdfFileSize(0);
     setPdfFileBase64(undefined);
+    setPdfUploadKey('');
     setPdfUploadError('');
     setConvertingWordToPdf(false);
     setConversionError('');
     setConvertedPdfBase64(undefined);
     setConvertedPageCount(0);
-    setConvertedPdfBlobUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
+    setConvertedKey('');
+    setConvertedVerification(null);
     setFormError('');
   };
 
@@ -469,6 +440,18 @@ export const DocumentInputTab: React.FC = () => {
       );
       return;
     }
+    if (!pdfFileBase64 && wordFileObj && convertingWordToPdf) {
+      setFormError(
+        'Mohon tunggu proses konversi pratinjau PDF dari file Word selesai terlebih dahulu.'
+      );
+      return;
+    }
+    if (!saveAsDraft && !pdfFileBase64 && wordFileObj && !convertedPdfBase64 && conversionError) {
+      setFormError(
+        'Konversi pratinjau PDF dari file Word belum berhasil. Klik "Coba Lagi" pada panel pratinjau atau unggah file PDF hasil ekspor Microsoft Word.'
+      );
+      return;
+    }
 
     const needsProgramPic = category === 'Program Kerja' || category === 'Laporan Evaluasi';
     if (needsProgramPic && !saveAsDraft && !programPicName.trim()) {
@@ -526,17 +509,18 @@ export const DocumentInputTab: React.FC = () => {
     jumpToDocuments('approvals');
   };
 
-  // Shared Synced PDF Preview Panel (Requirement #1 & #6)
+  // Shared Synced PDF Preview Panel (Direct 1:1 Word -> PDF conversion, zero stale cache)
   const renderSyncedPdfPreviewPanel = () => {
-    const hasUploadedPdf = Boolean(pdfPreviewBlobUrl && pdfFileName);
+    const hasUploadedPdf = Boolean(pdfFileBase64 && pdfFileName);
     const hasWord = Boolean(wordFileObj || wordFileName);
     if (!hasUploadedPdf && !hasWord) return null;
 
-    const activeUrl = hasUploadedPdf ? pdfPreviewBlobUrl : convertedPdfBlobUrl;
+    const activePdfBase64 = hasUploadedPdf ? pdfFileBase64 : convertedPdfBase64;
+    const activeKey = hasUploadedPdf ? pdfUploadKey || pdfFileName : convertedKey || wordFileName;
     const sourceBadge = hasUploadedPdf
       ? 'Sumber: File PDF yang Diunggah'
-      : convertedPdfBlobUrl
-      ? `Sumber: Sinkron Otomatis dari Word (${convertedPageCount} hal.)`
+      : convertedPdfBase64
+      ? `Sumber: Sinkron 1:1 dari Word (${convertedPageCount} hal.)`
       : 'Sumber: Konversi Otomatis dari Word';
 
     const displayFileName = hasUploadedPdf
@@ -564,7 +548,7 @@ export const DocumentInputTab: React.FC = () => {
             {!hasUploadedPdf && wordFileObj && !convertingWordToPdf && (
               <button
                 type="button"
-                onClick={() => void runWordToPdfConversion(wordFileObj)}
+                onClick={() => void runWordToPdfConversion(wordFileObj, category)}
                 className="inline-flex items-center gap-1 rounded-full border border-[#0065A4]/25 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -592,7 +576,7 @@ export const DocumentInputTab: React.FC = () => {
                   <p className="text-sm font-bold text-slate-900">Memproses pratinjau...</p>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Mengonversi file Word (<span className="font-mono">{wordFileName}</span>) ke PDF
-                    sesuai tata letak dan format aslinya.
+                    sesuai tata letak, cover, tabel, dan format aslinya.
                   </p>
                 </div>
               </div>
@@ -610,7 +594,7 @@ export const DocumentInputTab: React.FC = () => {
                 {wordFileObj && (
                   <button
                     type="button"
-                    onClick={() => void runWordToPdfConversion(wordFileObj)}
+                    onClick={() => void runWordToPdfConversion(wordFileObj, category)}
                     className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -618,11 +602,13 @@ export const DocumentInputTab: React.FC = () => {
                   </button>
                 )}
               </div>
-            ) : activeUrl ? (
-              <iframe
-                title={`Pratinjau PDF ${displayFileName}`}
-                src={activeUrl}
-                className="w-full h-[500px] bg-slate-100"
+            ) : activePdfBase64 ? (
+              <SyncedPdfPreviewPane
+                key={activeKey}
+                pdfBase64={activePdfBase64}
+                conversionKey={activeKey}
+                fileName={displayFileName}
+                verification={hasUploadedPdf ? null : convertedVerification}
               />
             ) : (
               <div className="py-10 px-4 text-center text-xs text-slate-500">

@@ -9,6 +9,8 @@ import {
   FileCheck2,
   RotateCcw,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
@@ -16,6 +18,12 @@ import { buildPortalNotifications, canAccessModule } from '../utils/documentLogi
 import type { NotificationCategory, PortalNotification } from '../types/qr';
 import { useServerWibClock } from '../hooks/useServerWibClock';
 import { formatWibDateTime, getWibDateKey } from '../utils/wibTime';
+import {
+  getNotificationPreferences,
+  setNotifSoundEnabled,
+  subscribeNotificationPrefs,
+  unlockNotifAudio,
+} from '../utils/notificationSound';
 
 interface NotificationCenterDrawerProps {
   open: boolean;
@@ -45,8 +53,17 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
   } = useAppStore();
 
   const [filter, setFilter] = useState<DrawerFilter>('all');
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(
+    () => getNotificationPreferences().soundEnabled
+  );
   const serverNow = useServerWibClock();
   const wibDateKey = getWibDateKey(serverNow);
+
+  useEffect(() => {
+    return subscribeNotificationPrefs(() => {
+      setSoundEnabled(getNotificationPreferences().soundEnabled);
+    });
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -62,8 +79,8 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
 
   const allNotifications = useMemo(() => {
     const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
-    return buildPortalNotifications(documents, refDate, workflowNotifications);
-  }, [documents, workflowNotifications, wibDateKey]);
+    return buildPortalNotifications(documents, refDate, workflowNotifications, currentUser);
+  }, [documents, workflowNotifications, wibDateKey, currentUser]);
 
   const activeNotifications = useMemo(() => {
     const dismissedSet = new Set(dismissedNotificationIds);
@@ -139,14 +156,33 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
               {activeNotifications.length} peringatan aktif · {unreadVisibleCount} belum dibaca
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Tutup Pusat Notifikasi"
-            className="rounded-full p-1.5 bg-white/80 border border-white text-slate-500 hover:bg-white hover:text-[#0065A4] transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !soundEnabled;
+                setNotifSoundEnabled(next);
+                if (next) void unlockNotifAudio(false);
+              }}
+              aria-label={soundEnabled ? 'Senyapkan suara notifikasi' : 'Aktifkan suara notifikasi'}
+              title={soundEnabled ? 'Suara notifikasi aktif' : 'Suara notifikasi senyap'}
+              className={`rounded-full p-1.5 border transition-colors ${
+                soundEnabled
+                  ? 'bg-white/80 border-white text-[#0065A4] hover:bg-white'
+                  : 'bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Tutup Pusat Notifikasi"
+              className="rounded-full p-1.5 bg-white/80 border border-white text-slate-500 hover:bg-white hover:text-[#0065A4] transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Filter Segmented Bar + Bulk Actions */}
@@ -258,8 +294,12 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
               return (
                 <div
                   key={notif.id}
-                  className={`px-5 py-4 transition-colors ${
-                    isRead ? 'bg-transparent' : 'bg-[#0065A4]/[0.05]'
+                  className={`px-5 py-4 transition-colors border-l-[3px] ${
+                    isRead
+                      ? 'bg-transparent border-l-transparent'
+                      : isCritical
+                      ? 'bg-rose-50/45 border-l-rose-500'
+                      : 'bg-[#0065A4]/[0.05] border-l-[#0065A4]'
                   } hover:bg-white/75`}
                 >
                   <div className="flex items-start gap-3">
