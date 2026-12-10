@@ -712,7 +712,7 @@ export async function generateSpoDocxBlob(
   }
 
   const doc = new Document({
-    creator: 'QR Portal – Mayapada Hospital Kuningan (MHKN)',
+    creator: 'SiKENDI – Sistem Kendali Dokumen Terintegrasi (MHKN)',
     title: spo.title || 'Standar Prosedur Operasional (SPO)',
     description: `SPO ${spo.docNumber} - Unit ${spo.unit} - Mayapada Hospital Kuningan`,
     styles: {

@@ -9,10 +9,230 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { PDFDocument } from 'pdf-lib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { createSeedUsers } from './src/data/seedData';
+import type { UserAccount, UserPositionLevel, UserRole } from './src/types/qr';
+import { verifyUserPassword } from './src/utils/authCrypto';
+import { getRoleDisplayLabel, normalizeUserRole } from './src/utils/documentLogic';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// ============================================================================
+// Persistent Server-Side Account Store (SiKENDI — Sistem Kendali Dokumen)
+// ============================================================================
+interface StoredUserRecord extends Omit<UserAccount, 'password' | 'passwordHash' | 'passwordSalt'> {
+  serverPasswordHash: string;
+  legacyPasswordHash?: string;
+  legacyPasswordSalt?: string;
+}
+
+const VALID_ROLES = new Set<UserRole>(['admin_qr', 'kanit', 'kadep', 'kadiv', 'direktur']);
+const VALID_POSITIONS = new Set<UserPositionLevel>([
+  'admin_qr',
+  'kanit',
+  'kadept',
+  'kadiv',
+  'direktur',
+  'staff',
+]);
+
+const ACCOUNTS_DB_PATH = path.resolve(__dirname, 'data', 'sikendi-accounts.json');
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const activeSessions = new Map<string, { userId: string; createdAt: number }>();
+
+function hashServerPassword(plainPassword: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plainPassword, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyServerPassword(candidate: string, record: StoredUserRecord): boolean {
+  if (record.serverPasswordHash && record.serverPasswordHash.startsWith('scrypt$')) {
+    const parts = record.serverPasswordHash.split('$');
+    if (parts.length === 3) {
+      const [, salt, expectedHex] = parts;
+      const derived = crypto.scryptSync(candidate, salt, 64);
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (derived.length === expected.length && crypto.timingSafeEqual(derived, expected)) {
+        return true;
+      }
+      return false;
+    }
+  }
+  if (record.legacyPasswordHash && record.legacyPasswordSalt) {
+    return verifyUserPassword(candidate, {
+      passwordHash: record.legacyPasswordHash,
+      passwordSalt: record.legacyPasswordSalt,
+    });
+  }
+  return false;
+}
+
+function sanitizeAccountForClient(record: StoredUserRecord): UserAccount {
+  return {
+    id: record.id,
+    name: record.name,
+    email: record.email,
+    password: '',
+    role: normalizeUserRole(record.role, record.positionLevel),
+    positionLevel: record.positionLevel,
+    title: record.title,
+    unit: record.unit,
+    managedUnits:
+      record.role === 'kadep' || record.role === 'kadiv'
+        ? record.managedUnits && record.managedUnits.length > 0
+          ? [...record.managedUnits]
+          : [record.unit]
+        : undefined,
+    active: Boolean(record.active),
+    createdAt: record.createdAt,
+  };
+}
+
+function buildSeedAccountRecords(): StoredUserRecord[] {
+  return createSeedUsers().map((u) => {
+    const role = normalizeUserRole(u.role, u.positionLevel);
+    return {
+      id: u.id,
+      name: u.name.trim(),
+      email: u.email.trim().toLowerCase(),
+      role,
+      positionLevel: u.positionLevel,
+      title: u.title.trim(),
+      unit: u.unit.trim(),
+      managedUnits:
+        role === 'kadep' || role === 'kadiv'
+          ? u.managedUnits && u.managedUnits.length > 0
+            ? [...u.managedUnits]
+            : [u.unit.trim()]
+          : undefined,
+      active: Boolean(u.active),
+      createdAt: u.createdAt,
+      serverPasswordHash: hashServerPassword(u.password || 'mhkn2026'),
+    };
+  });
+}
+
+function writeAccountsDbAtomic(records: StoredUserRecord[]): void {
+  const dir = path.dirname(ACCOUNTS_DB_PATH);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${ACCOUNTS_DB_PATH}.tmp.${crypto.randomUUID()}`;
+  fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), users: records }, null, 2), 'utf8');
+  fs.renameSync(tmpPath, ACCOUNTS_DB_PATH);
+}
+
+function readAccountsDb(): StoredUserRecord[] {
+  try {
+    if (fs.existsSync(ACCOUNTS_DB_PATH)) {
+      const raw = fs.readFileSync(ACCOUNTS_DB_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as { users?: StoredUserRecord[] };
+      if (Array.isArray(parsed.users) && parsed.users.length > 0) {
+        return parsed.users.map((u) => ({
+          ...u,
+          role: normalizeUserRole(u.role, u.positionLevel),
+          email: String(u.email ?? '').trim().toLowerCase(),
+          name: String(u.name ?? '').trim(),
+          title: String(u.title ?? '').trim(),
+          unit: String(u.unit ?? '').trim(),
+          active: Boolean(u.active),
+        }));
+      }
+    }
+  } catch {
+    // Re-seed below if file is missing or unreadable
+  }
+  const seeded = buildSeedAccountRecords();
+  try {
+    writeAccountsDbAtomic(seeded);
+  } catch {
+    // Keep in-memory fallback if filesystem is read-only
+  }
+  return seeded;
+}
+
+let cachedAccounts: StoredUserRecord[] = readAccountsDb();
+
+function getAccountsStore(): StoredUserRecord[] {
+  cachedAccounts = readAccountsDb();
+  return cachedAccounts;
+}
+
+function saveAccountsStore(nextRecords: StoredUserRecord[]): void {
+  cachedAccounts = nextRecords;
+  writeAccountsDbAtomic(nextRecords);
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || typeof authHeader !== 'string') return null;
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token.length > 0 ? token : null;
+}
+
+function resolveAuthenticatedUser(req: express.Request): StoredUserRecord | null {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  const session = activeSessions.get(token);
+  if (!session) return null;
+  if (Date.now() - session.createdAt > SESSION_TTL_MS) {
+    activeSessions.delete(token);
+    return null;
+  }
+  const accounts = getAccountsStore();
+  const user = accounts.find((u) => u.id === session.userId);
+  if (!user || !user.active) {
+    activeSessions.delete(token);
+    return null;
+  }
+  return user;
+}
+
+function requireAdminQr(
+  req: express.Request,
+  res: express.Response
+): StoredUserRecord | null {
+  const actor = resolveAuthenticatedUser(req);
+  if (!actor) {
+    res.status(401).json({
+      ok: false,
+      error: 'Sesi autentikasi tidak valid atau telah berakhir. Silakan login ulang.',
+    });
+    return null;
+  }
+  if (actor.role !== 'admin_qr') {
+    res.status(403).json({
+      ok: false,
+      error: 'Akses ditolak. Hanya Admin QR yang berwenang mengelola data akun.',
+    });
+    return null;
+  }
+  return actor;
+}
+
+function defaultPositionForRole(role: UserRole): UserPositionLevel {
+  if (role === 'admin_qr') return 'admin_qr';
+  if (role === 'kadep') return 'kadept';
+  if (role === 'kadiv') return 'kadiv';
+  if (role === 'direktur') return 'direktur';
+  return 'kanit';
+}
+
+function normalizeManagedUnitsInput(
+  role: UserRole,
+  unit: string,
+  rawManagedUnits: unknown
+): string[] | undefined {
+  if (role !== 'kadep' && role !== 'kadiv') return undefined;
+  const list = Array.isArray(rawManagedUnits)
+    ? rawManagedUnits
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u) => u.trim())
+    : [];
+  const unique = Array.from(new Set(list));
+  return unique.length > 0 ? unique : [unit];
+}
 
 let cachedSofficePath: string | null | undefined;
 async function findSofficeBinary(): Promise<string | null> {
@@ -113,6 +333,340 @@ async function createServer() {
       utcIso: now.toISOString(),
       epochMs: now.getTime(),
       timeZone: 'Asia/Jakarta',
+    });
+  });
+
+  // ==========================================================================
+  // Persistent Account & Authentication API (SiKENDI Database)
+  // ==========================================================================
+  app.get('/api/accounts', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const accounts = getAccountsStore();
+    return res.json({
+      ok: true,
+      users: accounts.map(sanitizeAccountForClient),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const selectedRole = typeof req.body?.selectedRole === 'string' ? (req.body.selectedRole.trim() as UserRole) : null;
+
+    if (!rawEmail || !password) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Email karyawan dan kata sandi wajib diisi.',
+      });
+    }
+
+    const accounts = getAccountsStore();
+    const found = accounts.find((u) => u.email.toLowerCase() === rawEmail);
+    if (!found) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Akun email tidak terdaftar. Hubungi Admin QR untuk pembuatan akun resmi.',
+      });
+    }
+    if (!found.active) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Akun Anda sedang dinonaktifkan oleh Admin QR.',
+      });
+    }
+    if (!verifyServerPassword(password, found)) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Kata sandi salah. Silakan periksa kembali.',
+      });
+    }
+    if (selectedRole && found.role !== selectedRole) {
+      const expectedLabel = getRoleDisplayLabel(selectedRole);
+      const actualLabel = getRoleDisplayLabel(found.role);
+      return res.status(403).json({
+        ok: false,
+        error: `Akun ini terdaftar pada peran "${actualLabel}", bukan "${expectedLabel}". Silakan pilih tab peran yang sesuai.`,
+      });
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    activeSessions.set(token, { userId: found.id, createdAt: Date.now() });
+
+    return res.json({
+      ok: true,
+      token,
+      user: sanitizeAccountForClient(found),
+      users: accounts.map(sanitizeAccountForClient),
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = extractBearerToken(req);
+    if (token) {
+      activeSessions.delete(token);
+    }
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const user = resolveAuthenticatedUser(req);
+    if (!user) {
+      return res.status(401).json({ ok: false, error: 'Sesi tidak aktif.' });
+    }
+    return res.json({
+      ok: true,
+      user: sanitizeAccountForClient(user),
+    });
+  });
+
+  app.post('/api/accounts', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const actor = requireAdminQr(req, res);
+    if (!actor) return;
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const unit = typeof req.body?.unit === 'string' ? req.body.unit.trim() : '';
+    const rawRole = typeof req.body?.role === 'string' ? (req.body.role.trim() as UserRole) : 'kanit';
+    const rawPos = typeof req.body?.positionLevel === 'string' ? (req.body.positionLevel.trim() as UserPositionLevel) : defaultPositionForRole(rawRole);
+
+    if (!name || !email || !title || !unit) {
+      return res.status(400).json({ ok: false, error: 'Nama, email, jabatan, dan unit wajib diisi.' });
+    }
+    if (!email.includes('@') || email.length > 160) {
+      return res.status(400).json({ ok: false, error: 'Format email karyawan tidak valid.' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ ok: false, error: 'Kata sandi minimal 6 karakter.' });
+    }
+    if (!VALID_ROLES.has(rawRole)) {
+      return res.status(400).json({ ok: false, error: 'Peran akun tidak valid.' });
+    }
+    const positionLevel = VALID_POSITIONS.has(rawPos) ? rawPos : defaultPositionForRole(rawRole);
+
+    const accounts = getAccountsStore();
+    if (accounts.some((u) => u.email.toLowerCase() === email)) {
+      return res.status(409).json({ ok: false, error: 'Email karyawan sudah terdaftar pada sistem.' });
+    }
+
+    const managedUnits = normalizeManagedUnitsInput(rawRole, unit, req.body?.managedUnits);
+    const todayWib = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+    const created: StoredUserRecord = {
+      id: `usr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      name: name.slice(0, 140),
+      email,
+      role: rawRole,
+      positionLevel,
+      title: title.slice(0, 140),
+      unit: unit.slice(0, 120),
+      managedUnits,
+      active: true,
+      createdAt: todayWib,
+      serverPasswordHash: hashServerPassword(password),
+    };
+
+    const nextAccounts = [created, ...accounts];
+    try {
+      saveAccountsStore(nextAccounts);
+    } catch {
+      return res.status(500).json({ ok: false, error: 'Gagal menyimpan akun baru ke database server.' });
+    }
+
+    return res.status(201).json({
+      ok: true,
+      user: sanitizeAccountForClient(created),
+      users: nextAccounts.map(sanitizeAccountForClient),
+    });
+  });
+
+  app.put('/api/accounts/:id', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const actor = requireAdminQr(req, res);
+    if (!actor) return;
+
+    const userId = String(req.params.id ?? '').trim();
+    const accounts = getAccountsStore();
+    const existing = accounts.find((u) => u.id === userId);
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: 'Akun tidak ditemukan di database.' });
+    }
+
+    // Support partial status toggle (`{ active: boolean }`) as well as full profile edit
+    const isToggleOnly =
+      typeof req.body?.active === 'boolean' &&
+      req.body?.name === undefined &&
+      req.body?.email === undefined;
+
+    if (isToggleOnly) {
+      if (userId === actor.id && req.body.active === false) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Anda tidak dapat menonaktifkan akun yang sedang digunakan untuk login.',
+        });
+      }
+      const nextAccounts = accounts.map((u) =>
+        u.id === userId ? { ...u, active: Boolean(req.body.active) } : u
+      );
+      saveAccountsStore(nextAccounts);
+      const updated = nextAccounts.find((u) => u.id === userId)!;
+      return res.json({
+        ok: true,
+        user: sanitizeAccountForClient(updated),
+        users: nextAccounts.map(sanitizeAccountForClient),
+      });
+    }
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const unit = typeof req.body?.unit === 'string' ? req.body.unit.trim() : '';
+    const rawRole = typeof req.body?.role === 'string' ? (req.body.role.trim() as UserRole) : existing.role;
+    const rawPos =
+      typeof req.body?.positionLevel === 'string'
+        ? (req.body.positionLevel.trim() as UserPositionLevel)
+        : defaultPositionForRole(rawRole);
+
+    if (!name || !email || !title || !unit) {
+      return res.status(400).json({ ok: false, error: 'Nama, email, jabatan, dan unit wajib diisi.' });
+    }
+    if (!email.includes('@') || email.length > 160) {
+      return res.status(400).json({ ok: false, error: 'Format email tidak valid.' });
+    }
+    if (!VALID_ROLES.has(rawRole)) {
+      return res.status(400).json({ ok: false, error: 'Peran akun tidak valid.' });
+    }
+    if (userId === actor.id && rawRole !== 'admin_qr') {
+      return res.status(400).json({
+        ok: false,
+        error: 'Anda tidak dapat menurunkan peran Admin QR pada akun Anda sendiri.',
+      });
+    }
+    if (accounts.some((u) => u.id !== userId && u.email.toLowerCase() === email)) {
+      return res.status(409).json({ ok: false, error: 'Email tersebut sudah digunakan akun lain.' });
+    }
+
+    const positionLevel = VALID_POSITIONS.has(rawPos) ? rawPos : defaultPositionForRole(rawRole);
+    const managedUnits = normalizeManagedUnitsInput(rawRole, unit, req.body?.managedUnits);
+    const nextActive = typeof req.body?.active === 'boolean' ? req.body.active : existing.active;
+    if (userId === actor.id && !nextActive) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Anda tidak dapat menonaktifkan akun Anda sendiri.',
+      });
+    }
+
+    const updatedRecord: StoredUserRecord = {
+      ...existing,
+      name: name.slice(0, 140),
+      email,
+      role: rawRole,
+      positionLevel,
+      title: title.slice(0, 140),
+      unit: unit.slice(0, 120),
+      managedUnits,
+      active: nextActive,
+    };
+
+    const nextAccounts = accounts.map((u) => (u.id === userId ? updatedRecord : u));
+    try {
+      saveAccountsStore(nextAccounts);
+    } catch {
+      return res.status(500).json({ ok: false, error: 'Gagal memperbarui data akun di database server.' });
+    }
+
+    return res.json({
+      ok: true,
+      user: sanitizeAccountForClient(updatedRecord),
+      users: nextAccounts.map(sanitizeAccountForClient),
+    });
+  });
+
+  app.post('/api/accounts/:id/reset-password', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const actor = requireAdminQr(req, res);
+    if (!actor) return;
+
+    const userId = String(req.params.id ?? '').trim();
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+    if (newPassword.length < 6) {
+      return res.status(400).json({ ok: false, error: 'Kata sandi baru minimal 6 karakter.' });
+    }
+
+    const accounts = getAccountsStore();
+    const existing = accounts.find((u) => u.id === userId);
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: 'Akun tidak ditemukan.' });
+    }
+
+    const nextAccounts = accounts.map((u) =>
+      u.id === userId
+        ? {
+            ...u,
+            serverPasswordHash: hashServerPassword(newPassword),
+            legacyPasswordHash: undefined,
+            legacyPasswordSalt: undefined,
+          }
+        : u
+    );
+    try {
+      saveAccountsStore(nextAccounts);
+    } catch {
+      return res.status(500).json({ ok: false, error: 'Gagal menyimpan kata sandi baru ke database server.' });
+    }
+
+    return res.json({
+      ok: true,
+      user: sanitizeAccountForClient(nextAccounts.find((u) => u.id === userId)!),
+    });
+  });
+
+  app.delete('/api/accounts/:id', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const actor = requireAdminQr(req, res);
+    if (!actor) return;
+
+    const userId = String(req.params.id ?? '').trim();
+    if (userId === actor.id) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Anda tidak dapat menghapus akun yang sedang digunakan untuk login.',
+      });
+    }
+
+    const accounts = getAccountsStore();
+    const existing = accounts.find((u) => u.id === userId);
+    if (!existing) {
+      return res.status(404).json({ ok: false, error: 'Akun tidak ditemukan.' });
+    }
+
+    const nextAccounts = accounts.filter((u) => u.id !== userId);
+    for (const [token, session] of activeSessions.entries()) {
+      if (session.userId === userId) {
+        activeSessions.delete(token);
+      }
+    }
+
+    try {
+      saveAccountsStore(nextAccounts);
+    } catch {
+      return res.status(500).json({ ok: false, error: 'Gagal menghapus akun dari database server.' });
+    }
+
+    return res.json({
+      ok: true,
+      users: nextAccounts.map(sanitizeAccountForClient),
     });
   });
 
@@ -403,14 +957,14 @@ async function createServer() {
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction:
-            'Anda adalah konsultan Quality & Risk (QR) dan keselamatan pasien rumah sakit Indonesia. Jawab selalu dalam Bahasa Indonesia yang ringkas, akurat, dan terstruktur JSON sesuai skema. Hanya pilih ID dokumen yang benar-benar ada di katalog.',
+            'Anda adalah konsultan pengendalian dokumen rumah sakit pada sistem SiKENDI (Sistem Kendali Dokumen Terintegrasi) Mayapada Hospital Kuningan. Jawab selalu dalam Bahasa Indonesia yang ringkas, akurat, dan terstruktur JSON sesuai skema. Hanya pilih ID dokumen yang benar-benar ada di katalog.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
               incidentSummary: {
                 type: Type.STRING,
-                description: 'Ringkasan singkat klasifikasi insiden dan fokus keselamatan.',
+                description: 'Ringkasan singkat klasifikasi skenario dan fokus referensi dokumen.',
               },
               quickActions: {
                 type: Type.ARRAY,
@@ -496,7 +1050,7 @@ async function createServer() {
   }
 
   const httpServer = app.listen(PORT, HOST, () => {
-    console.log(`QR Portal MHKN server listening on http://${HOST}:${PORT}`);
+    console.log(`SiKENDI MHKN server listening on http://${HOST}:${PORT}`);
   });
 
   const shutdown = () => {
@@ -514,6 +1068,6 @@ async function createServer() {
 }
 
 createServer().catch((err) => {
-  console.error('Failed to start QR Portal MHKN server:', err);
+  console.error('Failed to start SiKENDI MHKN server:', err);
   process.exit(1);
 });

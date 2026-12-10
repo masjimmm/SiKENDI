@@ -134,6 +134,10 @@ export function buildUmandPaketVaultKey(umandId: string): string {
   return `uman_${umandId}_paket_pdf`;
 }
 
+export function buildPokjaFileVaultKey(pokjaCode: string, fileId: string): string {
+  return `pokja_${pokjaCode}_${fileId}`;
+}
+
 export async function saveOfficialCcAsset(record: Omit<VaultBinaryRecord, 'key'>): Promise<void> {
   await putVaultFile({
     ...record,

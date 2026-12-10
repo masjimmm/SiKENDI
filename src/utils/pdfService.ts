@@ -319,7 +319,7 @@ export function buildDocumentPreviewPdfBytes(
     pdf.setFontSize(7.5);
     pdf.setTextColor(100, 116, 139);
     pdf.text(
-      `Salinan Terkendali QR Portal MHKN · ${doc.docNumber} (${doc.version}) · Mayapada Hospital Kuningan`,
+      `Salinan Terkendali SiKENDI MHKN · ${doc.docNumber} (${doc.version}) · Mayapada Hospital Kuningan`,
       14,
       287
     );
@@ -363,7 +363,8 @@ export function exportDashboardSummaryPdf(params: {
   );
   const waitingApproval = documents.filter(
     (d) =>
-      d.stage === 'approver_review' ||
+      d.stage === 'kadep_review' ||
+      d.stage === 'kadiv_review' ||
       d.stage === 'qr_review' ||
       d.stage === 'ready_to_print' ||
       d.stage === 'pending_verification'
@@ -379,12 +380,12 @@ export function exportDashboardSummaryPdf(params: {
   pdf.setTextColor(255, 255, 255);
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(14);
-  pdf.text('LAPORAN RINGKASAN MUTU & PENGENDALIAN DOKUMEN', 14, 15);
+  pdf.text('LAPORAN RINGKASAN PENGENDALIAN DOKUMEN (SiKENDI)', 14, 15);
 
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(9.5);
   pdf.setTextColor(224, 242, 254);
-  pdf.text('Mayapada Hospital Kuningan (MHKN) · Departemen Quality & Risk (QR) — Tinjauan Manajemen', 14, 22);
+  pdf.text('Mayapada Hospital Kuningan (MHKN) · Sistem Kendali Dokumen Terintegrasi', 14, 22);
   pdf.setFontSize(8.5);
   pdf.text(`Tanggal Cetak: ${datePretty}   |   Disusun oleh: ${generatedBy} (${generatedRole})`, 14, 29);
 
@@ -461,18 +462,27 @@ export function exportDashboardSummaryPdf(params: {
   pdf.setFontSize(11);
   pdf.text('2. Breakdown Jumlah Dokumen per Unit Kerja', 14, y);
 
-  const unitRows = HOSPITAL_UNITS.map((unit) => {
-    const unitDocs = analyzed.filter((a) => a.doc.unit === unit && a.doc.stage !== 'archived');
-    const aktif = unitDocs.filter((a) => a.health.status === 'berlaku').length;
-    const perhatian = unitDocs.filter(
-      (a) =>
-        a.health.status === 'mendekati_expired' ||
-        a.health.status === 'perlu_review' ||
-        a.health.status === 'expired'
-    ).length;
-    const proses = unitDocs.filter((a) => a.health.status === 'dalam_proses').length;
-    return [unit, String(aktif), String(perhatian), String(proses), String(unitDocs.length)];
-  });
+  const reportUnits = Array.from(
+    new Set<string>([
+      ...HOSPITAL_UNITS,
+      ...documents.map((d) => d.unit).filter(Boolean),
+    ])
+  );
+  const unitRows = reportUnits
+    .map((unit) => {
+      const unitDocs = analyzed.filter((a) => a.doc.unit === unit && a.doc.stage !== 'archived');
+      const aktif = unitDocs.filter((a) => a.health.status === 'berlaku').length;
+      const perhatian = unitDocs.filter(
+        (a) =>
+          a.health.status === 'mendekati_expired' ||
+          a.health.status === 'perlu_review' ||
+          a.health.status === 'expired'
+      ).length;
+      const proses = unitDocs.filter((a) => a.health.status === 'dalam_proses').length;
+      return { row: [unit, String(aktif), String(perhatian), String(proses), String(unitDocs.length)], total: unitDocs.length };
+    })
+    .filter((entry) => entry.total > 0)
+    .map((entry) => entry.row);
 
   autoTable(pdf, {
     startY: y + 4,
@@ -531,14 +541,14 @@ export function exportDashboardSummaryPdf(params: {
     pdf.setFontSize(7.5);
     pdf.setTextColor(100, 116, 139);
     pdf.text(
-      `QR Portal Mayapada Hospital Kuningan (MHKN) · Laporan Tinjauan Manajemen (${dateIso})`,
+      `SiKENDI – Sistem Kendali Dokumen Terintegrasi · Mayapada Hospital Kuningan (${dateIso})`,
       14,
       287
     );
     pdf.text(`Halaman ${p} dari ${pages}`, 196, 287, { align: 'right' });
   }
 
-  const fileName = `Laporan_Ringkasan_Mutu_QR_MHKN_${dateIso}.pdf`;
+  const fileName = `Laporan_Ringkasan_SiKENDI_MHKN_${dateIso}.pdf`;
   pdf.save(fileName);
   return fileName;
 }
@@ -638,7 +648,8 @@ export function buildMonthlyReportJson(params: {
   ).length;
   const waitingApproval = documents.filter(
     (d) =>
-      d.stage === 'approver_review' ||
+      d.stage === 'kadep_review' ||
+      d.stage === 'kadiv_review' ||
       d.stage === 'qr_review' ||
       d.stage === 'ready_to_print' ||
       d.stage === 'pending_verification'
@@ -667,7 +678,13 @@ export function buildMonthlyReportJson(params: {
     attention: 0,
   });
 
-  const unitBreakdown = HOSPITAL_UNITS.map((unit) => {
+  const allReportUnits = Array.from(
+    new Set<string>([
+      ...HOSPITAL_UNITS,
+      ...documents.map((d) => d.unit).filter(Boolean),
+    ])
+  );
+  const unitBreakdown = allReportUnits.map((unit) => {
     const unitDocs = analyzed.filter((a) => a.doc.unit === unit && a.doc.stage !== 'archived');
     const aktif = unitDocs.filter((a) => a.health.status === 'berlaku').length;
     const perhatian = unitDocs.filter(
@@ -716,8 +733,8 @@ export function buildMonthlyReportJson(params: {
   });
 
   return {
-    reportTitle: 'Monthly Quality & Document Control Report',
-    hospitalName: 'Mayapada Hospital Kuningan (MHKN) · Departemen Quality & Risk (QR)',
+    reportTitle: 'Monthly Document Control Report (SiKENDI)',
+    hospitalName: 'Mayapada Hospital Kuningan (MHKN) · SiKENDI – Sistem Kendali Dokumen Terintegrasi',
     periodLabel,
     generatedAt: formatWibDateTime(referenceDate.toISOString()),
     generatedBy,
@@ -1031,7 +1048,7 @@ export function exportMonthlyReportFromJsonPdf(
     pdf.setFontSize(7.5);
     pdf.setTextColor(100, 116, 139);
     pdf.text(
-      `QR Portal Mayapada Hospital Kuningan (MHKN) · Monthly Management Report (${report.periodLabel}) · Total Audit: ${report.metrics.totalAuditEvents}`,
+      `SiKENDI – Sistem Kendali Dokumen Terintegrasi (MHKN) · Monthly Report (${report.periodLabel}) · Total Audit: ${report.metrics.totalAuditEvents}`,
       14,
       287
     );
@@ -1039,7 +1056,7 @@ export function exportMonthlyReportFromJsonPdf(
   }
 
   const slugDate = report.generatedAt.slice(0, 10);
-  const fileName = `MHKN_QR_Monthly_Report_${slugDate}.pdf`;
+  const fileName = `MHKN_SiKENDI_Monthly_Report_${slugDate}.pdf`;
   pdf.save(fileName);
   return { fileName, payload: report };
 }

@@ -11,7 +11,7 @@ import {
   YAxis,
 } from 'recharts';
 import { useAppStore } from '../../context/AppStore';
-import { HOSPITAL_UNITS, type HospitalUnit } from '../../types/qr';
+import { type HospitalUnit } from '../../types/qr';
 import {
   analyzeDocumentHealth,
   buildDepartmentActivity12m,
@@ -19,7 +19,7 @@ import {
 } from '../../utils/documentLogic';
 
 export const DocumentAnalyticsTab: React.FC = () => {
-  const { visibleDocuments: documents, auditLogs } = useAppStore();
+  const { visibleDocuments: documents, auditLogs, allUnits } = useAppStore();
   const [trendUnit, setTrendUnit] = useState<HospitalUnit | 'ALL'>('ALL');
   const [deptMetric, setDeptMetric] = useState<'all' | 'views' | 'downloads' | 'approvals'>('all');
 
@@ -141,7 +141,7 @@ export const DocumentAnalyticsTab: React.FC = () => {
               className="rounded-full border border-slate-200/90 bg-white/85 px-3.5 py-1.5 text-xs font-medium text-slate-700 focus:border-[#0065A4] focus:outline-none"
             >
               <option value="ALL">Semua Unit</option>
-              {HOSPITAL_UNITS.map((u) => (
+              {allUnits.map((u) => (
                 <option key={u} value={u}>
                   Unit {u}
                 </option>

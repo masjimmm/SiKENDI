@@ -51,10 +51,10 @@ const MODULE_META: Record<
 
 const DOC_TAB_LABELS: Record<string, string> = {
   files: 'Files per Unit',
-  'smart-search': 'Smart Document Search',
+  'smart-search': 'Cari Dokumen',
   input: 'Input Dokumen',
   revisions: 'Perlu Revisi',
-  approvals: 'Alur Persetujuan',
+  approvals: 'Proses Persetujuan',
   analytics: 'Analitik & Tren',
 };
 
@@ -69,13 +69,21 @@ const ROLE_BADGE_META: Record<UserRole, { label: string; classes: string }> = {
     label: 'Admin QR',
     classes: 'bg-[#0065A4]/12 text-[#004E82] border-[#0065A4]/25',
   },
-  approver: {
-    label: 'Approver',
+  kanit: {
+    label: 'Kanit',
+    classes: 'bg-sky-500/12 text-sky-800 border-sky-500/25',
+  },
+  kadep: {
+    label: 'Kadep',
     classes: 'bg-[#00A63E]/12 text-[#008532] border-[#00A63E]/25',
   },
-  user_unit: {
-    label: 'User',
-    classes: 'bg-sky-500/12 text-sky-800 border-sky-500/25',
+  kadiv: {
+    label: 'Kadiv',
+    classes: 'bg-indigo-500/12 text-indigo-800 border-indigo-500/25',
+  },
+  direktur: {
+    label: 'Direktur',
+    classes: 'bg-amber-500/12 text-amber-800 border-amber-500/25',
   },
 };
 
@@ -139,11 +147,11 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
     return activeNotifications.filter((n) => !readSet.has(n.id)).length;
   }, [activeNotifications, readNotificationIds]);
 
-  // Sync browser tab title with live notification count, e.g. "(3) QR Portal — Mayapada Hospital Kuningan"
+  // Sync browser tab title with live notification count
   useEffect(() => {
-    const baseTitle = 'QR Portal — Mayapada Hospital Kuningan | Experience Better Care';
+    const baseTitle = 'SiKENDI — Sistem Kendali Dokumen Terintegrasi | MHKN';
     if (currentUser && unreadNotificationCount > 0) {
-      document.title = `(${unreadNotificationCount}) QR Portal — Mayapada Hospital Kuningan`;
+      document.title = `(${unreadNotificationCount}) SiKENDI — Mayapada Hospital Kuningan`;
     } else {
       document.title = baseTitle;
     }
@@ -175,12 +183,16 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
   const pendingWorkflowCount = visibleDocuments.filter(
     (d) =>
-      d.stage === 'approver_review' ||
+      d.stage === 'kadep_review' ||
+      d.stage === 'kadiv_review' ||
       d.stage === 'qr_review' ||
       d.stage === 'ready_to_print' ||
       d.stage === 'pending_verification' ||
       (d.stage === 'draft' &&
-        (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr'))
+        (d.workflowSubStatus === 'perlu_revisi' ||
+          d.workflowSubStatus === 'revisi_kadep' ||
+          d.workflowSubStatus === 'revisi_kadiv' ||
+          d.workflowSubStatus === 'revisi_qr'))
   ).length;
 
   const breadcrumbTail =
@@ -226,7 +238,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
 
         <nav aria-label="Menu Utama" className="flex-1 px-3 py-4 space-y-1.5 overflow-y-auto no-scrollbar">
           <p className="px-3.5 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
-            Portal Quality &amp; Risk
+            SiKENDI · Kendali Dokumen
           </p>
           {navItems.map((mod) => {
             const meta = MODULE_META[mod];
@@ -290,10 +302,14 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
                 <ShieldCheck className="w-3 h-3 shrink-0" />
                 <span>{roleBadge.label}</span>
               </span>
-              {currentUser.role === 'approver' && currentUser.managedUnits && (
-                <span className="text-slate-500 truncate">
-                  {currentUser.managedUnits.length} unit binaan
-                </span>
+              {(currentUser.role === 'kadep' || currentUser.role === 'kadiv') &&
+                currentUser.managedUnits && (
+                  <span className="text-slate-500 truncate">
+                    {currentUser.managedUnits.length} unit binaan
+                  </span>
+                )}
+              {currentUser.role === 'direktur' && (
+                <span className="text-slate-500 truncate">Monitoring Seluruh Unit</span>
               )}
             </div>
 
@@ -332,7 +348,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
               <span className="w-7 h-7 rounded-[11px] bg-white/95 border border-white flex items-center justify-center shadow-xs">
                 <MayapadaWingMark className="w-5 h-4" />
               </span>
-              <span>QR MHKN</span>
+              <span>SiKENDI</span>
             </span>
             <ChevronRight className="lg:hidden w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
 
@@ -341,7 +357,7 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({ children }) => {
                 <span className="w-7 h-7 rounded-[10px] bg-[#0065A4]/10 flex items-center justify-center">
                   <ActiveModuleIcon className="w-3.5 h-3.5 text-[#0065A4] shrink-0" />
                 </span>
-                <span className="font-medium">MHKN QR</span>
+                <span className="font-medium">SiKENDI MHKN</span>
               </span>
               <ChevronRight className="hidden lg:inline w-3.5 h-3.5 text-slate-300 shrink-0" aria-hidden="true" />
               <span className="font-bold text-slate-900 truncate">

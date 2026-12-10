@@ -134,10 +134,10 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.18 }}
-      className="fixed inset-0 z-50 flex justify-end bg-[#003254]/25 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex justify-end bg-slate-900/35 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
-      aria-label="Pusat Notifikasi QR Portal MHKN"
+      aria-label="Pusat Notifikasi SiKENDI MHKN"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -146,13 +146,13 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
         initial={{ x: '100%' }}
         animate={{ x: 0 }}
         transition={{ type: 'spring', stiffness: 340, damping: 32 }}
-        className="relative w-full max-w-md bg-white/84 backdrop-blur-3xl h-full border-l border-white/90 rounded-l-[32px] shadow-2xl shadow-[#004E82]/20 flex flex-col overflow-hidden"
+        className="relative w-full max-w-md bg-white h-full border-l border-slate-200 rounded-l-[28px] shadow-2xl shadow-slate-900/25 flex flex-col overflow-hidden"
       >
         {/* Drawer Header */}
-        <div className="px-6 py-4 border-b border-white/80 flex items-start justify-between gap-3 bg-white/60">
+        <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-3 bg-slate-50">
           <div className="min-w-0">
             <h2 className="text-base font-extrabold text-slate-900">Pusat Notifikasi</h2>
-            <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+            <p className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
               {activeNotifications.length} peringatan aktif · {unreadVisibleCount} belum dibaca
             </p>
           </div>
@@ -168,8 +168,8 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
               title={soundEnabled ? 'Suara notifikasi aktif' : 'Suara notifikasi senyap'}
               className={`rounded-full p-1.5 border transition-colors ${
                 soundEnabled
-                  ? 'bg-white/80 border-white text-[#0065A4] hover:bg-white'
-                  : 'bg-rose-50 border-rose-200 text-rose-600 hover:bg-rose-100'
+                  ? 'bg-white border-slate-200 text-[#0065A4] hover:bg-sky-50'
+                  : 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'
               }`}
             >
               {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
@@ -178,7 +178,7 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
               type="button"
               onClick={onClose}
               aria-label="Tutup Pusat Notifikasi"
-              className="rounded-full p-1.5 bg-white/80 border border-white text-slate-500 hover:bg-white hover:text-[#0065A4] transition-colors"
+              className="rounded-full p-1.5 bg-white border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-[#0065A4] transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -186,8 +186,8 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
         </div>
 
         {/* Filter Segmented Bar + Bulk Actions */}
-        <div className="px-5 py-3 border-b border-white/80 bg-white/40 space-y-2.5">
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-white/65 border border-white/90">
+        <div className="px-5 py-3 border-b border-slate-200 bg-slate-50/90 space-y-2.5">
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-full bg-slate-200/75 border border-slate-200">
             {[
               { id: 'all' as DrawerFilter, label: 'Semua', count: activeNotifications.length },
               { id: 'workflow' as DrawerFilter, label: 'Alur Kerja', count: workflowCount },
@@ -202,12 +202,16 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
                   onClick={() => setFilter(tab.id)}
                   className={`inline-flex items-center justify-center gap-1.5 rounded-full px-2 py-1.5 text-xs font-medium transition-all whitespace-nowrap ${
                     isActive
-                      ? 'bg-white text-[#0065A4] font-semibold shadow-sm'
-                      : 'text-slate-600 hover:text-[#0065A4]'
+                      ? 'bg-white text-[#0065A4] font-bold shadow-xs'
+                      : 'text-slate-700 hover:text-[#0065A4]'
                   }`}
                 >
                   <span>{tab.label}</span>
-                  <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      isActive ? 'text-[#0065A4]' : 'text-slate-500'
+                    }`}
+                  >
                     {tab.count}
                   </span>
                 </button>
@@ -239,17 +243,17 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
         </div>
 
         {/* Scrollable Alerts List */}
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-200/50">
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-200 bg-white">
           {visibleNotifications.length === 0 ? (
-            <div className="py-16 px-6 text-center space-y-3">
-              <div className="w-12 h-12 rounded-2xl bg-white/80 border border-white text-slate-400 flex items-center justify-center mx-auto shadow-xs">
+            <div className="py-16 px-6 text-center space-y-3 bg-white">
+              <div className="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 text-slate-500 flex items-center justify-center mx-auto">
                 <BellOff className="w-5 h-5" />
               </div>
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-slate-900">
                   Tidak ada peringatan pada kategori ini
                 </p>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-600">
                   {clearedCount > 0
                     ? `${clearedCount} peringatan sebelumnya telah dibersihkan dari tampilan.`
                     : 'Semua dokumen dan antrean persetujuan dalam kondisi terkendali.'}
@@ -259,7 +263,7 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
                 <button
                   type="button"
                   onClick={restoreNotifications}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/90 bg-white px-4 py-1.5 text-xs font-semibold text-[#0065A4] hover:shadow-sm transition-all"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-1.5 text-xs font-semibold text-[#0065A4] hover:bg-sky-50 transition-all"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>Pulihkan {clearedCount} Peringatan</span>
@@ -273,16 +277,16 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
               const isWarning = notif.severity === 'warning';
 
               const iconTone = isCritical
-                ? 'bg-rose-500/12 text-rose-600 border-rose-500/25'
+                ? 'bg-rose-100 text-rose-700 border-rose-200'
                 : isWarning
-                ? 'bg-amber-500/12 text-amber-700 border-amber-500/25'
-                : 'bg-[#0065A4]/12 text-[#0065A4] border-[#0065A4]/25';
+                ? 'bg-amber-100 text-amber-800 border-amber-200'
+                : 'bg-sky-100 text-[#0065A4] border-sky-200';
 
               const labelTone = isCritical
                 ? 'text-rose-700'
                 : isWarning
-                ? 'text-amber-700'
-                : 'text-[#0065A4]';
+                ? 'text-amber-800'
+                : 'text-[#004E82]';
 
               const SeverityIcon =
                 notif.category === 'approval'
@@ -294,13 +298,13 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
               return (
                 <div
                   key={notif.id}
-                  className={`px-5 py-4 transition-colors border-l-[3px] ${
+                  className={`px-5 py-4 transition-colors border-l-4 ${
                     isRead
-                      ? 'bg-transparent border-l-transparent'
+                      ? 'bg-white border-l-transparent hover:bg-slate-50'
                       : isCritical
-                      ? 'bg-rose-50/45 border-l-rose-500'
-                      : 'bg-[#0065A4]/[0.05] border-l-[#0065A4]'
-                  } hover:bg-white/75`}
+                      ? 'bg-rose-50 border-l-rose-600 hover:bg-rose-100/70'
+                      : 'bg-sky-50 border-l-[#0065A4] hover:bg-sky-100/70'
+                  }`}
                 >
                   <div className="flex items-start gap-3">
                     <span
@@ -311,10 +315,21 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
 
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className={`text-xs font-semibold ${labelTone}`}>
-                          {notif.badgeLabel}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {!isRead && (
+                            <span
+                              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white shrink-0 ${
+                                isCritical ? 'bg-rose-600' : 'bg-[#0065A4]'
+                              }`}
+                            >
+                              Baru
+                            </span>
+                          )}
+                          <span className={`text-xs font-bold truncate ${labelTone}`}>
+                            {notif.badgeLabel}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] font-medium text-slate-600 tabular-nums shrink-0">
                           {formatWibDateTime(notif.deadlineDate)}
                         </span>
                       </div>
@@ -326,17 +341,17 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
                       >
                         <p
                           className={`text-sm leading-snug group-hover:text-[#0065A4] transition-colors ${
-                            isRead ? 'font-medium text-slate-800' : 'font-semibold text-slate-950'
+                            isRead ? 'font-semibold text-slate-800' : 'font-bold text-slate-950'
                           }`}
                         >
                           {notif.title}
                         </p>
-                        <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                        <p className="text-xs text-slate-700 mt-1 leading-relaxed">
                           {notif.description}
                         </p>
                       </button>
 
-                      <p className="font-mono text-[11px] text-slate-500 truncate">
+                      <p className="font-mono text-[11px] font-medium text-slate-600 truncate">
                         {notif.docNumber} · Unit {notif.unit}
                       </p>
 
@@ -383,7 +398,7 @@ export const NotificationCenterDrawer: React.FC<NotificationCenterDrawerProps> =
         </div>
 
         {/* Drawer Footer */}
-        <div className="px-5 py-3.5 border-t border-white/80 bg-white/60 flex items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
           {clearedCount > 0 ? (
             <button
               type="button"

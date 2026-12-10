@@ -1,4 +1,7 @@
-export type UserRole = 'admin_qr' | 'approver' | 'user_unit';
+export type UserRole = 'admin_qr' | 'kanit' | 'kadep' | 'kadiv' | 'direktur';
+
+/** Backward-compatible union for hydrating legacy localStorage sessions */
+export type LegacyUserRole = UserRole | 'approver' | 'user_unit';
 
 export type UserPositionLevel =
   | 'admin_qr'
@@ -8,25 +11,59 @@ export type UserPositionLevel =
   | 'direktur'
   | 'staff';
 
-export type HospitalUnit =
-  | 'IGD'
-  | 'ICU'
-  | 'Farmasi'
-  | 'Keperawatan'
-  | 'FMS/GA'
-  | 'Rekam Medis'
-  | 'Laboratorium'
-  | 'QR';
+export type HospitalUnit = string;
+
+export interface UnitMasterEntry {
+  id: string;
+  code: string;
+  name: string;
+  divisionCode?: string;
+  division?: string;
+  isLegacy?: boolean;
+  active: boolean;
+}
 
 export const HOSPITAL_UNITS: HospitalUnit[] = [
-  'IGD',
-  'ICU',
-  'Farmasi',
-  'Keperawatan',
-  'FMS/GA',
-  'Rekam Medis',
+  'Accounting',
+  'Admission',
+  'Bank Darah',
+  'Customer Care',
+  'Clinical Research Unit',
+  'Finance',
+  'Facility Management Safety',
+  'General Affair',
+  'Human Capital',
+  'Haemodialysis',
+  'Tim HIV-AIDS (Prognas)',
+  'Housekeeping',
+  'Admission Corporate',
+  'Insurance Corporate Account',
+  'Information Technology',
+  'K3 (Kesehatan dan Keselamatan Kerja)',
+  'Komite Etik dan Hukum',
+  'Kesehatan Lingkungan',
+  'Komite Keperawatan',
+  'Komite Medis',
+  'Komite Pengendalian Resistensi Antimikroba',
+  'Kasir',
+  'Komite Tenaga Kesehatan lain',
   'Laboratorium',
-  'QR',
+  'Legal',
+  'Logistik',
+  'Medical Rehabilitation',
+  'Manager on Duty',
+  'Medical Record',
+  'Nutrition & Dietetics (Gizi)',
+  'Komite Pencegahan dan Pengendalian Infeksi',
+  'Patient Doctor Services',
+  'Farmasi',
+  'Patient Relation',
+  'Panitia Rekam Medis',
+  'Procurement/Purchasing',
+  'Quality and Risk Management',
+  'Radiologi',
+  'Registrasi',
+  'Tim TB DOTS (Prognas)',
 ];
 
 export type DocumentCategory =
@@ -58,18 +95,20 @@ export type CopyStampType = 'cc' | 'uncc';
 export type ManualSignerKey = 'kanit' | 'kadeptKadiv' | 'programPic' | 'direktur';
 
 /**
- * 6-Stage Regulation Approval Workflow + Obsolete Archive:
- * 1. draft                -> Tahap 1: Penyusunan oleh KANIT (Draft Unit / Perlu Revisi / Revisi QR)
- * 2. approver_review      -> Tahap 2: Persetujuan KADEPT / KADIV (Menunggu Persetujuan)
- * 3. qr_review            -> Tahap 3: Review oleh Departemen QR
- * 4. ready_to_print       -> Tahap 4: Disetujui QR – Siap Dicetak (Dikembalikan otomatis ke KANIT pemilik)
- * 5. pending_verification -> Tahap 5: Menunggu Verifikasi Dokumen Bertanda Tangan (Upload scan PDF TTD manual + Word final)
- * 6. evaluation           -> Tahap 6: Rilis & Berlaku Aktif (Evaluasi Berkala)
- * 7. archived             -> Arsip Obsolete / Usang
+ * Multi-Tier Regulation Approval Workflow + Obsolete Archive:
+ * 1. draft                -> Tahap 1: Penyusunan Draft / Revisi
+ * 2. kadep_review         -> Tahap 2A: Review & Persetujuan Kadep
+ * 3. kadiv_review         -> Tahap 2B: Review & Persetujuan Kadiv
+ * 4. qr_review            -> Tahap 3: Review & Penomoran Departemen QR
+ * 5. ready_to_print       -> Tahap 4: Disetujui QR – Siap Dicetak (TTD Manual)
+ * 6. pending_verification -> Tahap 5: Verifikasi Scan TTD Manual & Finalisasi QR
+ * 7. evaluation           -> Tahap 6: Rilis & Berlaku Aktif (Evaluasi Berkala)
+ * 8. archived             -> Arsip Obsolete / Usang
  */
 export type LifecycleStage =
   | 'draft'
-  | 'approver_review'
+  | 'kadep_review'
+  | 'kadiv_review'
   | 'qr_review'
   | 'ready_to_print'
   | 'pending_verification'
@@ -78,8 +117,14 @@ export type LifecycleStage =
 
 export type WorkflowSubStatus =
   | 'draft_unit'
+  | 'menunggu_kadep'
+  | 'menunggu_kadiv'
   | 'menunggu_persetujuan'
   | 'perlu_revisi'
+  | 'revisi_kadep'
+  | 'revisi_kadiv'
+  | 'disetujui_kadep'
+  | 'disetujui_kadiv'
   | 'disetujui_approver'
   | 'review_qr'
   | 'revisi_qr'
@@ -110,7 +155,7 @@ export interface ManualSignatureBundle {
 }
 
 export interface ReviewFeedback {
-  returnedBy: 'approver' | 'qr';
+  returnedBy: 'kadep' | 'kadiv' | 'approver' | 'qr';
   reviewerName: string;
   reviewerRole: string;
   date: string;
@@ -167,6 +212,7 @@ export interface SpoRevisionRow {
   docNumber: string;
   revisionNumber: string;
   changeSummary: string;
+  effectiveDate?: string;
 }
 
 export interface SpoDocumentData {
@@ -191,6 +237,56 @@ export interface SpoDocumentData {
   revisionHistory: SpoRevisionRow[];
 }
 
+export interface KebijakanDocumentData {
+  title: string;
+  docNumber: string;
+  unit: HospitalUnit;
+  level: SpoLevel;
+  kebijakanCategory: SpoCategoryType;
+  issueDate: string;
+  effectiveDate: string;
+  reviewCycle: string;
+  lastReviewDate: string;
+  replacesTitle: string;
+  replacesDate?: string;
+  replacesEffectiveDate?: string;
+  revisionNumber: string;
+  /** HANYA dapat diisi / diedit oleh Admin QR */
+  revisionHistory: SpoRevisionRow[];
+  policyStatement: string;
+  purpose: string;
+  scope: string;
+  definition: string;
+  responsibility?: string;
+  responsibilities?: string;
+  procedure: string;
+  includeUnitCodeTable?: boolean;
+  includeCodeReferenceTable?: boolean;
+  references: string;
+  attachments: string;
+  preparedBy: SpoApprovalPerson;
+  reviewedBy: SpoApprovalPerson;
+  approvedBy: SpoApprovalPerson;
+}
+
+export interface PokjaFileRecord {
+  id: string;
+  pokjaCode: string;
+  standardCode?: string;
+  title: string;
+  fileName: string;
+  mimeType?: string;
+  fileType?: string;
+  sizeBytes?: number;
+  fileSizeBytes?: number;
+  vaultKey?: string;
+  linkedDocId?: string;
+  uploadedBy: string;
+  uploadedByRole?: string;
+  uploadedAt: string;
+  notes?: string;
+}
+
 export type DocumentHealthStatus =
   | 'berlaku'
   | 'mendekati_expired'
@@ -212,7 +308,7 @@ export interface UserAccount {
   positionLevel: UserPositionLevel;
   title: string;
   unit: HospitalUnit;
-  /** For KADEPT / KADIV Approvers: list of units they are authorized to approve */
+  /** For Kadep / Kadiv: list of units they are authorized to review/approve */
   managedUnits?: HospitalUnit[];
   active: boolean;
   createdAt: string;
@@ -279,12 +375,14 @@ export interface HospitalDocument {
   lastReviewedAt: string;
   createdBy: string;
   createdByUserId?: string;
+  /** Role akun yang menginput dokumen (menentukan jalur awal & pengembalian 1 tingkat ke bawah) */
+  submittedByRole?: UserRole;
   /** Revisi Kelima 4: Editable PIC Penginput Dokumen (with academic/professional title) */
   picInputName?: string;
   /** Revisi Kelima 1: Ketua Program / PIC for Program Kerja & Laporan Evaluasi */
   programPicName?: string;
 
-  // 6-stage lifecycle state
+  // Multi-tier lifecycle state
   stage: LifecycleStage;
   workflowSubStatus: WorkflowSubStatus;
   assignedReviewer: string;
@@ -293,10 +391,14 @@ export interface HospitalDocument {
   // Three Manual Signatures (Wet-Ink on Printed Paper -> Scanned PDF)
   manualSignatures: ManualSignatureBundle;
 
-  // Approver (KADEPT/KADIV) Workflow Approval (Workflow only, NOT official signature)
+  // Kadep / Kadiv Workflow Approval (Workflow only, NOT official signature)
   approverWorkflowApproved?: boolean;
   approverWorkflowBy?: string;
   approverWorkflowAt?: string;
+  kadepApprovedBy?: string;
+  kadepApprovedAt?: string;
+  kadivApprovedBy?: string;
+  kadivApprovedAt?: string;
 
   // QR Review Result & Auto-Return Feedback
   qrReviewedBy?: string;
@@ -307,8 +409,9 @@ export interface HospitalDocument {
   approverEditedAt?: string;
   approverEditedBy?: string;
 
-  // Structured SPO Data (when created via Direct SPO Builder Form)
+  // Structured SPO & Kebijakan Data (when created via Direct Form Builder)
   spoData?: SpoDocumentData;
+  kebijakanData?: KebijakanDocumentData;
 
   // Release: QR Verification + Official CC/UNCC (Pre-CC & Post-CC) + Socialization (Portal UMAN)
   qrVerifiedAt?: string;
@@ -540,7 +643,11 @@ export type NotificationSeverity = 'critical' | 'warning' | 'info';
 
 export type WorkflowEventType =
   | 'submitted_to_approver'
+  | 'submitted_to_kadep'
+  | 'submitted_to_kadiv'
   | 'approver_decided'
+  | 'kadep_decided'
+  | 'kadiv_decided'
   | 'entered_qr_review'
   | 'qr_reviewed'
   | 'ready_to_print'

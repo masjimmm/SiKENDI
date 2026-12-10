@@ -101,7 +101,7 @@ export const ControlledDocumentQrCard: React.FC<ControlledDocumentQrCardProps> =
                 QR Code Tautan Dokumen Terkendali Resmi (MHKN)
               </p>
               <p className="text-[11px] text-slate-600">
-                Pindai untuk membuka langsung dokumen aktif versi terbaru di QR Portal Mayapada
+                Pindai untuk membuka langsung dokumen aktif versi terbaru di SiKENDI Mayapada
                 Hospital Kuningan.
               </p>
             </div>

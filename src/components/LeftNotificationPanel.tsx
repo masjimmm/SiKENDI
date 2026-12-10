@@ -179,7 +179,7 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
     } else {
       sendBrowserNotificationIfEnabled(
         `${newlyArrived.length} dokumen baru masuk`,
-        `Terdapat ${newlyArrived.length} dokumen baru yang perlu ditindaklanjuti di QR Portal MHKN.`
+        `Terdapat ${newlyArrived.length} dokumen baru yang perlu ditindaklanjuti di SiKENDI MHKN.`
       );
     }
 
@@ -280,11 +280,13 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
   const roleHeaderScopeLabel =
     currentUser.role === 'admin_qr'
       ? 'Seluruh Unit · Admin QR'
-      : currentUser.role === 'approver'
-      ? `${currentUser.positionLevel === 'kadiv' ? 'Kadiv' : 'Kadept'} · ${
-          currentUser.managedUnits?.length ?? 1
-        } Unit`
-      : `Unit ${currentUser.unit}`;
+      : currentUser.role === 'direktur'
+      ? 'Seluruh Unit · Direktur'
+      : currentUser.role === 'kadiv'
+      ? `Kadiv · ${currentUser.managedUnits?.length ?? 1} Unit`
+      : currentUser.role === 'kadep'
+      ? `Kadep · ${currentUser.managedUnits?.length ?? 1} Unit`
+      : `Kanit · Unit ${currentUser.unit}`;
 
   return (
     <>
@@ -300,7 +302,7 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
           {incomingToast && (
             <div
               role="status"
-              className="pointer-events-auto rounded-[20px] ios-glass border border-white/95 bg-white/95 shadow-[0_14px_34px_rgba(0,101,164,0.2)] p-3.5 space-y-2"
+              className="pointer-events-auto rounded-[20px] border border-slate-200 bg-white shadow-[0_20px_44px_rgba(15,23,42,0.18)] ring-1 ring-[#0065A4]/15 p-4 space-y-2.5"
             >
               {incomingToast.items.length === 1 ? (
                 (() => {
@@ -309,25 +311,30 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
                   return (
                     <>
                       <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-2.5 min-w-0">
                           <span
-                            className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
+                            className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
                               isUrgent
-                                ? 'bg-rose-500/15 text-rose-600'
-                                : 'bg-[#0065A4]/12 text-[#0065A4]'
+                                ? 'bg-rose-100 text-rose-700'
+                                : 'bg-sky-100 text-[#0065A4]'
                             }`}
                           >
                             {isUrgent ? (
-                              <AlertTriangle className="w-3.5 h-3.5" />
+                              <AlertTriangle className="w-4 h-4" />
                             ) : (
-                              <BellRing className="w-3.5 h-3.5" />
+                              <BellRing className="w-4 h-4" />
                             )}
                           </span>
                           <div className="min-w-0">
-                            <p className="text-[11px] font-bold text-[#0065A4] truncate">
-                              Dokumen Baru Masuk · {incomingToast.receivedAtLabel}
-                            </p>
-                            <p className="text-[10.5px] font-semibold text-slate-500 truncate">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="inline-flex items-center rounded-full bg-[#0065A4] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
+                                Baru
+                              </span>
+                              <p className="text-[11px] font-bold text-[#004E82] truncate">
+                                Dokumen Masuk · {incomingToast.receivedAtLabel}
+                              </p>
+                            </div>
+                            <p className="text-[11px] font-semibold text-slate-600 truncate mt-0.5">
                               {docItem.stageLabel}
                             </p>
                           </div>
@@ -422,31 +429,34 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
           {showLoginSummaryToast && activeNotifications.length > 0 && (
             <div
               role="status"
-              className="pointer-events-auto rounded-[20px] ios-glass border border-white/95 bg-white/95 shadow-[0_14px_34px_rgba(0,101,164,0.18)] p-3.5 space-y-2"
+              className="pointer-events-auto rounded-[20px] border border-slate-200 bg-white shadow-[0_20px_44px_rgba(15,23,42,0.18)] ring-1 ring-[#0065A4]/15 p-4 space-y-2.5"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2.5 min-w-0">
                   <span
-                    className={`mt-0.5 w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
+                    className={`mt-0.5 w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
                       loginSummary.soundType === 'penting'
-                        ? 'bg-rose-500/15 text-rose-600'
-                        : 'bg-[#0065A4]/12 text-[#0065A4]'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-sky-100 text-[#0065A4]'
                     }`}
                   >
                     {loginSummary.soundType === 'penting' ? (
-                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <AlertTriangle className="w-4 h-4" />
                     ) : (
-                      <Bell className="w-3.5 h-3.5" />
+                      <Bell className="w-4 h-4" />
                     )}
                   </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <p className="text-xs font-bold text-slate-900">{loginSummary.headline}</p>
-                      <span className="font-mono text-[10px] text-slate-400">
+                      <span className="inline-flex items-center rounded-full bg-sky-100 text-[#004E82] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide">
+                        Aktif
+                      </span>
+                      <p className="text-xs font-extrabold text-slate-900">{loginSummary.headline}</p>
+                      <span className="font-mono text-[10.5px] font-semibold text-slate-500">
                         {formatWibCompactClock(serverNow)}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-xs text-slate-600 leading-relaxed">
+                    <p className="mt-1 text-xs text-slate-700 leading-relaxed">
                       {loginSummary.message}
                     </p>
                   </div>
@@ -494,7 +504,7 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
             <button
               type="button"
               onClick={handleEnableBlockedAudio}
-              className="pointer-events-auto self-end inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50/95 backdrop-blur-md px-3.5 py-1.5 text-[11px] font-semibold text-amber-800 shadow-md hover:bg-amber-100 transition-colors"
+              className="pointer-events-auto self-end inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3.5 py-1.5 text-[11px] font-semibold text-amber-900 shadow-lg hover:bg-amber-100 transition-colors"
             >
               <Volume2 className="w-3.5 h-3.5 text-amber-700 shrink-0" />
               <span>Klik di sini untuk mengaktifkan suara notifikasi</span>
@@ -510,7 +520,7 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
             type="button"
             onClick={() => setPanelOpen(true)}
             aria-label={`Buka panel notifikasi dokumen (${activeNotifications.length})`}
-            className="fixed left-3 lg:left-[292px] bottom-16 lg:bottom-4 z-30 inline-flex items-center gap-2 rounded-full ios-glass border border-white/95 px-3.5 py-2 text-xs font-bold text-[#004E82] shadow-lg hover:bg-white transition-all"
+            className="fixed left-3 lg:left-[292px] bottom-16 lg:bottom-4 z-30 inline-flex items-center gap-2 rounded-full bg-white border border-slate-200 px-3.5 py-2 text-xs font-bold text-[#004E82] shadow-lg hover:bg-slate-50 transition-all"
           >
             <Bell
               className={`w-3.5 h-3.5 text-[#0065A4] ${localBellShaking ? 'animate-bell-ring' : ''}`}
@@ -523,7 +533,7 @@ export const LeftNotificationPanel: React.FC<LeftNotificationPanelProps> = ({
         ) : (
           <aside
             aria-label="Panel Notifikasi Dokumen"
-            className="fixed left-3 lg:left-[292px] bottom-16 lg:bottom-4 z-30 w-[calc(100vw-24px)] sm:w-[348px] max-h-[430px] flex flex-col rounded-[22px] ios-glass border border-white/95 shadow-[0_14px_38px_rgba(0,101,164,0.18)] overflow-hidden"
+            className="fixed left-3 lg:left-[292px] bottom-16 lg:bottom-4 z-30 w-[calc(100vw-24px)] sm:w-[348px] max-h-[430px] flex flex-col rounded-[22px] bg-white border border-slate-200 shadow-[0_18px_42px_rgba(15,23,42,0.18)] overflow-hidden"
           >
             {/* Compact Header + Speaker Toggle (B1) + Quick Settings Toggle (B5) + Close X */}
             <div className="px-3.5 py-2.5 bg-gradient-to-r from-[#0065A4] to-[#0284C7] text-white flex items-center justify-between gap-2 shrink-0">

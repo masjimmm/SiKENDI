@@ -28,6 +28,7 @@ import {
   buildTitleSyncedFileName,
   canApproveForUnit,
   canManageDocNumber,
+  getInitialSubmissionStage,
   getNextDocumentNumber,
 } from '../../utils/documentLogic';
 import {
@@ -68,12 +69,22 @@ export const SpoBuilderForm: React.FC<SpoBuilderFormProps> = ({ selectedUnit }) 
   const { currentUser, users, documents, createDocument, jumpToDocuments, addToast } = useAppStore();
 
   const isAdminQr = canManageDocNumber(currentUser);
-  const isApproverUser = currentUser?.role === 'approver';
+  const initialStage = currentUser ? getInitialSubmissionStage(currentUser) : 'kadep_review';
+  const submitTargetLabel =
+    initialStage === 'qr_review'
+      ? 'Ajukan Langsung ke Review QR'
+      : initialStage === 'kadiv_review'
+      ? 'Ajukan Persetujuan Kadiv'
+      : 'Ajukan Persetujuan Kadep';
   const unit: HospitalUnit = selectedUnit ?? currentUser?.unit ?? 'IGD';
   const today = getWibDateKey(getServerSyncedNow());
 
   const unitApprover = useMemo(
-    () => users.find((u) => u.role === 'approver' && u.active && canApproveForUnit(u, unit)),
+    () =>
+      users.find(
+        (u) =>
+          (u.role === 'kadep' || u.role === 'kadiv') && u.active && canApproveForUnit(u, unit)
+      ),
     [users, unit]
   );
 
@@ -661,7 +672,7 @@ export const SpoBuilderForm: React.FC<SpoBuilderFormProps> = ({ selectedUnit }) 
               type="text"
               value={tagsText}
               onChange={(e) => setTagsText(e.target.value)}
-              placeholder="alkes, bmhp, cito, cathlab, ot, keselamatan pasien"
+              placeholder="alkes, bmhp, cito, cathlab, ot, prosedur klinis"
               className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm focus:border-[#0065A4] focus:outline-none"
             />
           </div>
@@ -1378,11 +1389,7 @@ export const SpoBuilderForm: React.FC<SpoBuilderFormProps> = ({ selectedUnit }) 
                 ) : (
                   <Send className="w-4 h-4" />
                 )}
-                <span>
-                  {isApproverUser
-                    ? 'Ajukan Langsung ke Review QR'
-                    : 'Ajukan Persetujuan (KADEPT / KADIV)'}
-                </span>
+                <span>{submitTargetLabel}</span>
               </button>
             </div>
           </div>

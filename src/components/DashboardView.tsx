@@ -51,6 +51,9 @@ import {
 import { PageHeroBanner } from './PageHeroBanner';
 import { useServerWibClock } from '../hooks/useServerWibClock';
 import { formatWibDateOnly, getWibDateKey, getWibGreeting } from '../utils/wibTime';
+import { UnitComplianceChartSection } from './dashboard/UnitComplianceChartSection';
+import { ApprovalAgingSection } from './dashboard/ApprovalAgingSection';
+import { ExpiryTimelineSection } from './dashboard/ExpiryTimelineSection';
 
 const CATEGORY_ICON_STYLE: Record<
   DocumentCategory,
@@ -68,10 +71,13 @@ const CATEGORY_ICON_STYLE: Record<
 export const DashboardView: React.FC = () => {
   const {
     visibleDocuments: documents,
+    allUnits,
+    accreditation,
     umands,
     auditLogs,
     currentUser,
     jumpToDocuments,
+    jumpToProject,
     setActiveModule,
     setProjectSubTab,
     openDocumentById,
@@ -106,13 +112,23 @@ export const DashboardView: React.FC = () => {
     );
     const waitingApproval = documents.filter(
       (d) =>
-        d.stage === 'approver_review' ||
+        d.stage === 'kadep_review' ||
+        d.stage === 'kadiv_review' ||
         d.stage === 'qr_review' ||
         d.stage === 'ready_to_print' ||
         d.stage === 'pending_verification'
     );
 
-    const unitBreakdown = buildUnitBreakdownChartData(documents, refDate);
+    const chartUnits =
+      !currentUser || currentUser.role === 'admin_qr' || currentUser.role === 'direktur'
+        ? allUnits
+        : currentUser.role === 'kadep' || currentUser.role === 'kadiv'
+        ? currentUser.managedUnits && currentUser.managedUnits.length > 0
+          ? currentUser.managedUnits
+          : [currentUser.unit]
+        : [currentUser.unit];
+
+    const unitBreakdown = buildUnitBreakdownChartData(documents, refDate, chartUnits);
 
     const earlyWarnings = analyzed
       .filter(
@@ -138,10 +154,28 @@ export const DashboardView: React.FC = () => {
       earlyWarnings,
       compliancePct,
     };
-  }, [documents, wibDateKey]);
+  }, [documents, wibDateKey, allUnits, currentUser]);
 
   const canOpenTimesheets = currentUser ? canAccessModule(currentUser, 'timesheets') : false;
   const canCreateDoc = currentUser ? canCreateRegulation(currentUser) : false;
+  const canOpenProject = currentUser ? canAccessModule(currentUser, 'project') : false;
+
+  const monitoringRefDate = useMemo(
+    () => new Date(`${wibDateKey}T05:00:00.000Z`),
+    [wibDateKey]
+  );
+
+  const scopedUnits = useMemo<HospitalUnit[]>(() => {
+    if (!currentUser || currentUser.role === 'admin_qr' || currentUser.role === 'direktur') {
+      return allUnits;
+    }
+    if (currentUser.role === 'kadep' || currentUser.role === 'kadiv') {
+      return currentUser.managedUnits && currentUser.managedUnits.length > 0
+        ? currentUser.managedUnits
+        : [currentUser.unit];
+    }
+    return [currentUser.unit];
+  }, [currentUser, allUnits]);
 
   const handleDownloadMonthlyReport = () => {
     try {
@@ -171,11 +205,11 @@ export const DashboardView: React.FC = () => {
     <div className="space-y-6">
       {/* Bright Frosted Glass Mayapada Hero Banner */}
       <PageHeroBanner
-        eyebrow="QR Portal — Mayapada Hospital Kuningan (MHKN) · Experience Better Care"
+        eyebrow="SiKENDI — Sistem Kendali Dokumen Terintegrasi · Mayapada Hospital Kuningan (MHKN)"
         icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-200" />}
         greeting={dashboardGreeting}
-        title="Dashboard Mutu & Pengendalian Dokumen"
-        subtitle="Pantau kepatuhan dokumen terkendali, alur persetujuan 6 tahap &amp; verifikasi 3 tanda tangan manual, serta peringatan dini masa berlaku secara real-time."
+        title="Dashboard Pengendalian Dokumen Terintegrasi"
+        subtitle="Pantau kepatuhan dokumen terkendali, proses persetujuan berjenjang &amp; verifikasi tanda tangan manual, serta peringatan dini masa berlaku secara real-time."
         pills={[
           { label: 'Total Dokumen', value: documents.length },
           { label: 'Kepatuhan Aktif', value: `${stats.compliancePct}%` },
@@ -197,7 +231,7 @@ export const DashboardView: React.FC = () => {
               className="inline-flex items-center gap-2 rounded-full bg-white/14 backdrop-blur-md border border-white/30 px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-white/24 transition-all whitespace-nowrap shrink-0"
             >
               <Search className="w-4 h-4 text-sky-100" />
-              <span>Cari Insiden</span>
+              <span>Cari Dokumen</span>
             </button>
             {canCreateDoc && (
               <button
@@ -412,403 +446,14 @@ export const DashboardView: React.FC = () => {
         </div>
       </section>
 
-      {/* Main Analytics Split: Liquid Glass Bar Chart + Early Warnings Panel */}
+      {/* Main Analytics Split: Early Warnings Panel (Left) + Breakdown Dokumen per Unit (Rightmost, Scrollable) */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-        {/* Horizontal Stacked Bar Chart: Breakdown Jumlah Dokumen per Unit */}
+        {/* Left Column: Early Warning & Synced Timesheets Panel */}
         <motion.div
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.38, delay: 0.16 }}
-          className="lg:col-span-7 ios-glass p-5 sm:p-6 flex flex-col"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200/60">
-            <div>
-              <h2 className="text-base font-bold text-slate-900">
-                Breakdown Jumlah Dokumen per Unit
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Diurutkan dari dokumen terbanyak · klik batang atau nama unit untuk membuka daftar dokumen unit
-              </p>
-            </div>
-            <div className="flex items-center gap-3.5 text-xs font-medium text-slate-600">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#00A63E] ring-1 ring-black/10" />
-                Aktif
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#DC2626] ring-1 ring-black/10" />
-                Perhatian
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#0065A4] ring-1 ring-black/10" />
-                Proses
-              </span>
-            </div>
-          </div>
-
-          <div
-            className="mt-4 w-full min-w-0"
-            style={{ height: `${Math.max(312, stats.unitBreakdown.length * 40)}px` }}
-          >
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                layout="vertical"
-                data={stats.unitBreakdown}
-                margin={{ top: 6, right: 38, left: 4, bottom: 6 }}
-                barCategoryGap="24%"
-                onClick={(state) => {
-                  const activePayload = (
-                    state as { activePayload?: Array<{ payload?: UnitBreakdownChartRow }> }
-                  )?.activePayload;
-                  const clickedUnit = activePayload?.[0]?.payload?.unit;
-                  if (clickedUnit) {
-                    jumpToDocuments('files', {
-                      unit: clickedUnit,
-                      category: 'ALL',
-                      statusFilter: 'ALL',
-                    });
-                  }
-                }}
-              >
-                <CartesianGrid
-                  strokeDasharray="3 3"
-                  stroke="rgba(148,163,184,0.22)"
-                  horizontal={false}
-                />
-                <XAxis
-                  type="number"
-                  allowDecimals={false}
-                  tick={{ fontSize: 11, fill: '#64748b' }}
-                  axisLine={{ stroke: 'rgba(148,163,184,0.35)', strokeWidth: 1 }}
-                  tickLine={false}
-                  domain={[0, (dataMax: number) => Math.max(dataMax + 1, 2)]}
-                />
-                <YAxis
-                  type="category"
-                  dataKey="unit"
-                  width={102}
-                  interval={0}
-                  axisLine={{ stroke: 'rgba(148,163,184,0.35)', strokeWidth: 1 }}
-                  tickLine={false}
-                  tick={(props) => {
-                    const x = Number(props.x ?? 0);
-                    const y = Number(props.y ?? 0);
-                    const unitName = String(props.payload?.value ?? '') as HospitalUnit;
-                    const rowMeta = stats.unitBreakdown.find((r) => r.unit === unitName);
-                    return (
-                      <g
-                        transform={`translate(${x},${y})`}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`Buka dokumen Unit ${unitName}`}
-                        style={{ cursor: 'pointer' }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          jumpToDocuments('files', {
-                            unit: unitName,
-                            category: 'ALL',
-                            statusFilter: 'ALL',
-                          });
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            jumpToDocuments('files', {
-                              unit: unitName,
-                              category: 'ALL',
-                              statusFilter: 'ALL',
-                            });
-                          }
-                        }}
-                      >
-                        <text
-                          x={-8}
-                          y={0}
-                          dy={4}
-                          textAnchor="end"
-                          fill="#334155"
-                          fontSize={12}
-                          fontWeight={600}
-                          className="hover:fill-[#0065A4] transition-colors"
-                        >
-                          {unitName}
-                        </text>
-                        {rowMeta && rowMeta.total === 0 && (
-                          <text
-                            x={8}
-                            y={0}
-                            dy={4}
-                            textAnchor="start"
-                            fill="#94a3b8"
-                            fontSize={12}
-                            fontWeight={700}
-                            style={{ fontVariantNumeric: 'tabular-nums' }}
-                          >
-                            0
-                          </text>
-                        )}
-                      </g>
-                    );
-                  }}
-                />
-                <Tooltip
-                  cursor={{ fill: 'rgba(0, 101, 164, 0.06)', radius: 8 }}
-                  content={({ active, payload }) => {
-                    if (!active || !payload || payload.length === 0) return null;
-                    const row = payload[0]?.payload as UnitBreakdownChartRow | undefined;
-                    if (!row) return null;
-                    return (
-                      <div className="rounded-[18px] border border-white/95 bg-white/96 backdrop-blur-xl px-3.5 py-2.5 shadow-[0_14px_32px_rgba(0,101,164,0.16)] text-xs space-y-1.5 min-w-[210px]">
-                        <p className="font-bold text-slate-900">
-                          {row.unit}: {row.total} dokumen
-                        </p>
-                        <p className="text-[11px] text-slate-500">
-                          (Aktif {row.Aktif}, Perhatian {row.Perhatian}, Proses {row.Proses})
-                        </p>
-                        <div className="pt-1 border-t border-slate-100 space-y-1">
-                          <div className="flex items-center justify-between gap-4">
-                            <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
-                              <span className="w-2 h-2 rounded-full bg-[#00A63E]" />
-                              Aktif
-                            </span>
-                            <span className="font-mono font-bold text-slate-900 tabular-nums">
-                              {row.Aktif}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between gap-4">
-                            <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
-                              <span className="w-2 h-2 rounded-full bg-[#DC2626]" />
-                              Perhatian
-                            </span>
-                            <span className="font-mono font-bold text-[#DC2626] tabular-nums">
-                              {row.Perhatian}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between gap-4">
-                            <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
-                              <span className="w-2 h-2 rounded-full bg-[#0065A4]" />
-                              Proses
-                            </span>
-                            <span className="font-mono font-bold text-[#0065A4] tabular-nums">
-                              {row.Proses}
-                            </span>
-                          </div>
-                        </div>
-                        <p className="pt-1 text-[10.5px] font-semibold text-[#0065A4]">
-                          Klik untuk buka Files Unit {row.unit} →
-                        </p>
-                      </div>
-                    );
-                  }}
-                />
-                <Bar
-                  dataKey="Aktif"
-                  stackId="a"
-                  fill="#00A63E"
-                  stroke="#ffffff"
-                  strokeWidth={1.5}
-                  barSize={24}
-                  cursor="pointer"
-                  onClick={(barData) => {
-                    const clickedUnit = (barData as { unit?: HospitalUnit })?.unit;
-                    if (clickedUnit) {
-                      jumpToDocuments('files', {
-                        unit: clickedUnit,
-                        category: 'ALL',
-                        statusFilter: 'ALL',
-                      });
-                    }
-                  }}
-                >
-                  <LabelList
-                    dataKey="Aktif"
-                    content={(props) => {
-                      const val = Number(props.value ?? 0);
-                      const w = Number(props.width ?? 0);
-                      const x = Number(props.x ?? 0);
-                      const y = Number(props.y ?? 0);
-                      const h = Number(props.height ?? 0);
-                      const idx = typeof props.index === 'number' ? props.index : -1;
-                      const row = idx >= 0 ? stats.unitBreakdown[idx] : undefined;
-                      const isRightmost = Boolean(
-                        row && row.Aktif > 0 && row.Perhatian === 0 && row.Proses === 0
-                      );
-                      if (val <= 0) return null;
-                      return (
-                        <g pointerEvents="none">
-                          {w >= 22 && (
-                            <text
-                              x={x + w / 2}
-                              y={y + h / 2}
-                              dy={4}
-                              textAnchor="middle"
-                              fill="#ffffff"
-                              fontSize={11}
-                              fontWeight={700}
-                            >
-                              {val}
-                            </text>
-                          )}
-                          {isRightmost && row && (
-                            <text
-                              x={x + Math.max(0, w) + 8}
-                              y={y + h / 2}
-                              dy={4}
-                              textAnchor="start"
-                              fill="#0f172a"
-                              fontSize={12}
-                              fontWeight={800}
-                              style={{ fontVariantNumeric: 'tabular-nums' }}
-                            >
-                              {row.total}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    }}
-                  />
-                </Bar>
-                <Bar
-                  dataKey="Perhatian"
-                  stackId="a"
-                  fill="#DC2626"
-                  stroke="#ffffff"
-                  strokeWidth={1.5}
-                  barSize={24}
-                  cursor="pointer"
-                  onClick={(barData) => {
-                    const clickedUnit = (barData as { unit?: HospitalUnit })?.unit;
-                    if (clickedUnit) {
-                      jumpToDocuments('files', {
-                        unit: clickedUnit,
-                        category: 'ALL',
-                        statusFilter: 'ALL',
-                      });
-                    }
-                  }}
-                >
-                  <LabelList
-                    dataKey="Perhatian"
-                    content={(props) => {
-                      const val = Number(props.value ?? 0);
-                      const w = Number(props.width ?? 0);
-                      const x = Number(props.x ?? 0);
-                      const y = Number(props.y ?? 0);
-                      const h = Number(props.height ?? 0);
-                      const idx = typeof props.index === 'number' ? props.index : -1;
-                      const row = idx >= 0 ? stats.unitBreakdown[idx] : undefined;
-                      const isRightmost = Boolean(row && row.Perhatian > 0 && row.Proses === 0);
-                      if (val <= 0) return null;
-                      return (
-                        <g pointerEvents="none">
-                          {w >= 22 && (
-                            <text
-                              x={x + w / 2}
-                              y={y + h / 2}
-                              dy={4}
-                              textAnchor="middle"
-                              fill="#ffffff"
-                              fontSize={11}
-                              fontWeight={700}
-                            >
-                              {val}
-                            </text>
-                          )}
-                          {isRightmost && row && (
-                            <text
-                              x={x + Math.max(0, w) + 8}
-                              y={y + h / 2}
-                              dy={4}
-                              textAnchor="start"
-                              fill="#0f172a"
-                              fontSize={12}
-                              fontWeight={800}
-                              style={{ fontVariantNumeric: 'tabular-nums' }}
-                            >
-                              {row.total}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    }}
-                  />
-                </Bar>
-                <Bar
-                  dataKey="Proses"
-                  stackId="a"
-                  fill="#0065A4"
-                  stroke="#ffffff"
-                  strokeWidth={1.5}
-                  radius={[0, 6, 6, 0]}
-                  barSize={24}
-                  cursor="pointer"
-                  onClick={(barData) => {
-                    const clickedUnit = (barData as { unit?: HospitalUnit })?.unit;
-                    if (clickedUnit) {
-                      jumpToDocuments('files', {
-                        unit: clickedUnit,
-                        category: 'ALL',
-                        statusFilter: 'ALL',
-                      });
-                    }
-                  }}
-                >
-                  <LabelList
-                    dataKey="Proses"
-                    content={(props) => {
-                      const val = Number(props.value ?? 0);
-                      const w = Number(props.width ?? 0);
-                      const x = Number(props.x ?? 0);
-                      const y = Number(props.y ?? 0);
-                      const h = Number(props.height ?? 0);
-                      const idx = typeof props.index === 'number' ? props.index : -1;
-                      const row = idx >= 0 ? stats.unitBreakdown[idx] : undefined;
-                      if (val <= 0) return null;
-                      return (
-                        <g pointerEvents="none">
-                          {w >= 22 && (
-                            <text
-                              x={x + w / 2}
-                              y={y + h / 2}
-                              dy={4}
-                              textAnchor="middle"
-                              fill="#ffffff"
-                              fontSize={11}
-                              fontWeight={700}
-                            >
-                              {val}
-                            </text>
-                          )}
-                          {row && (
-                            <text
-                              x={x + Math.max(0, w) + 8}
-                              y={y + h / 2}
-                              dy={4}
-                              textAnchor="start"
-                              fill="#0f172a"
-                              fontSize={12}
-                              fontWeight={800}
-                              style={{ fontVariantNumeric: 'tabular-nums' }}
-                            >
-                              {row.total}
-                            </text>
-                          )}
-                        </g>
-                      );
-                    }}
-                  />
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </motion.div>
-
-        {/* Early Warning & Synced Timesheets Panel */}
-        <motion.div
-          initial={{ opacity: 0, y: 16 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.38, delay: 0.22 }}
-          className="lg:col-span-5 ios-glass p-5 sm:p-6 flex flex-col"
+          className="lg:col-span-5 ios-glass p-5 sm:p-6 flex flex-col transition-shadow duration-200 hover:shadow-[0_14px_38px_rgba(0,101,164,0.12)]"
         >
           <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200/60">
             <div className="flex items-center gap-2.5">
@@ -830,7 +475,7 @@ export const DashboardView: React.FC = () => {
             )}
           </div>
 
-          <div className="mt-3 space-y-2.5 flex-1 overflow-y-auto max-h-72 no-scrollbar pr-0.5">
+          <div className="mt-3 space-y-2.5 flex-1 overflow-y-auto max-h-[380px] no-scrollbar pr-0.5">
             {stats.earlyWarnings.length === 0 ? (
               <div className="py-10 text-center text-sm text-slate-500">
                 Seluruh dokumen aktif berada dalam masa berlaku aman.
@@ -899,7 +544,447 @@ export const DashboardView: React.FC = () => {
             </button>
           </div>
         </motion.div>
+
+        {/* Rightmost Column: Horizontal Stacked Bar Chart — Breakdown Jumlah Dokumen per Unit (Scrollable for 31+ Units) */}
+        <motion.div
+          initial={{ opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.38, delay: 0.22 }}
+          className="lg:col-span-7 ios-glass p-5 sm:p-6 flex flex-col transition-shadow duration-200 hover:shadow-[0_14px_38px_rgba(0,101,164,0.12)]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-200/60">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Breakdown Jumlah Dokumen per Unit ({stats.unitBreakdown.length} Unit)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Diurutkan dari dokumen terbanyak · gulir untuk melihat seluruh unit · klik batang atau nama unit
+              </p>
+            </div>
+            <div className="flex items-center gap-3.5 text-xs font-medium text-slate-600">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#00A63E] ring-1 ring-black/10" />
+                Aktif
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#DC2626] ring-1 ring-black/10" />
+                Perhatian
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#0065A4] ring-1 ring-black/10" />
+                Proses
+              </span>
+            </div>
+          </div>
+
+          <div className="mt-4 w-full min-w-0 max-h-[460px] overflow-y-auto overflow-x-auto pr-1">
+            <div
+              className="w-full min-w-[440px]"
+              style={{ height: `${Math.max(320, stats.unitBreakdown.length * 36)}px` }}
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  layout="vertical"
+                  data={stats.unitBreakdown}
+                  margin={{ top: 6, right: 38, left: 4, bottom: 6 }}
+                  barCategoryGap="22%"
+                  onClick={(state) => {
+                    const activePayload = (
+                      state as { activePayload?: Array<{ payload?: UnitBreakdownChartRow }> }
+                    )?.activePayload;
+                    const clickedUnit = activePayload?.[0]?.payload?.unit;
+                    if (clickedUnit) {
+                      jumpToDocuments('files', {
+                        unit: clickedUnit,
+                        category: 'ALL',
+                        statusFilter: 'ALL',
+                      });
+                    }
+                  }}
+                >
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    stroke="rgba(148,163,184,0.22)"
+                    horizontal={false}
+                  />
+                  <XAxis
+                    type="number"
+                    allowDecimals={false}
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    axisLine={{ stroke: 'rgba(148,163,184,0.35)', strokeWidth: 1 }}
+                    tickLine={false}
+                    domain={[0, (dataMax: number) => Math.max(dataMax + 1, 2)]}
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="unit"
+                    width={148}
+                    interval={0}
+                    axisLine={{ stroke: 'rgba(148,163,184,0.35)', strokeWidth: 1 }}
+                    tickLine={false}
+                    tick={(props) => {
+                      const x = Number(props.x ?? 0);
+                      const y = Number(props.y ?? 0);
+                      const unitName = String(props.payload?.value ?? '') as HospitalUnit;
+                      const displayLabel =
+                        unitName.length > 20 ? `${unitName.slice(0, 19)}…` : unitName;
+                      const rowMeta = stats.unitBreakdown.find((r) => r.unit === unitName);
+                      return (
+                        <g
+                          transform={`translate(${x},${y})`}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`Buka dokumen Unit ${unitName}`}
+                          style={{ cursor: 'pointer' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            jumpToDocuments('files', {
+                              unit: unitName,
+                              category: 'ALL',
+                              statusFilter: 'ALL',
+                            });
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              jumpToDocuments('files', {
+                                unit: unitName,
+                                category: 'ALL',
+                                statusFilter: 'ALL',
+                              });
+                            }
+                          }}
+                        >
+                          <title>{unitName}</title>
+                          <text
+                            x={-8}
+                            y={0}
+                            dy={4}
+                            textAnchor="end"
+                            fill="#334155"
+                            fontSize={11}
+                            fontWeight={600}
+                            className="hover:fill-[#0065A4] transition-colors"
+                          >
+                            {displayLabel}
+                          </text>
+                          {rowMeta && rowMeta.total === 0 && (
+                            <text
+                              x={8}
+                              y={0}
+                              dy={4}
+                              textAnchor="start"
+                              fill="#94a3b8"
+                              fontSize={11}
+                              fontWeight={700}
+                              style={{ fontVariantNumeric: 'tabular-nums' }}
+                            >
+                              0
+                            </text>
+                          )}
+                        </g>
+                      );
+                    }}
+                  />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(0, 101, 164, 0.06)', radius: 8 }}
+                    content={({ active, payload }) => {
+                      if (!active || !payload || payload.length === 0) return null;
+                      const row = payload[0]?.payload as UnitBreakdownChartRow | undefined;
+                      if (!row) return null;
+                      return (
+                        <div className="rounded-[18px] border border-white/95 bg-white/96 backdrop-blur-xl px-3.5 py-2.5 shadow-[0_14px_32px_rgba(0,101,164,0.16)] text-xs space-y-1.5 min-w-[210px]">
+                          <p className="font-bold text-slate-900">
+                            {row.unit}: {row.total} dokumen
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            (Aktif {row.Aktif}, Perhatian {row.Perhatian}, Proses {row.Proses})
+                          </p>
+                          <div className="pt-1 border-t border-slate-100 space-y-1">
+                            <div className="flex items-center justify-between gap-4">
+                              <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                <span className="w-2 h-2 rounded-full bg-[#00A63E]" />
+                                Aktif
+                              </span>
+                              <span className="font-mono font-bold text-slate-900 tabular-nums">
+                                {row.Aktif}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-4">
+                              <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                <span className="w-2 h-2 rounded-full bg-[#DC2626]" />
+                                Perhatian
+                              </span>
+                              <span className="font-mono font-bold text-[#DC2626] tabular-nums">
+                                {row.Perhatian}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-4">
+                              <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                                <span className="w-2 h-2 rounded-full bg-[#0065A4]" />
+                                Proses
+                              </span>
+                              <span className="font-mono font-bold text-[#0065A4] tabular-nums">
+                                {row.Proses}
+                              </span>
+                            </div>
+                          </div>
+                          <p className="pt-1 text-[10.5px] font-semibold text-[#0065A4]">
+                            Klik untuk buka Files Unit {row.unit} →
+                          </p>
+                        </div>
+                      );
+                    }}
+                  />
+                  <Bar
+                    dataKey="Aktif"
+                    stackId="a"
+                    fill="#00A63E"
+                    stroke="#ffffff"
+                    strokeWidth={1.5}
+                    barSize={20}
+                    cursor="pointer"
+                    isAnimationActive
+                    animationDuration={650}
+                    animationEasing="ease-out"
+                    onClick={(barData) => {
+                      const clickedUnit = (barData as { unit?: HospitalUnit })?.unit;
+                      if (clickedUnit) {
+                        jumpToDocuments('files', {
+                          unit: clickedUnit,
+                          category: 'ALL',
+                          statusFilter: 'ALL',
+                        });
+                      }
+                    }}
+                  >
+                    <LabelList
+                      dataKey="Aktif"
+                      content={(props) => {
+                        const val = Number(props.value ?? 0);
+                        const w = Number(props.width ?? 0);
+                        const x = Number(props.x ?? 0);
+                        const y = Number(props.y ?? 0);
+                        const h = Number(props.height ?? 0);
+                        const idx = typeof props.index === 'number' ? props.index : -1;
+                        const row = idx >= 0 ? stats.unitBreakdown[idx] : undefined;
+                        const isRightmost = Boolean(
+                          row && row.Aktif > 0 && row.Perhatian === 0 && row.Proses === 0
+                        );
+                        if (val <= 0) return null;
+                        return (
+                          <g pointerEvents="none">
+                            {w >= 22 && (
+                              <text
+                                x={x + w / 2}
+                                y={y + h / 2}
+                                dy={4}
+                                textAnchor="middle"
+                                fill="#ffffff"
+                                fontSize={11}
+                                fontWeight={700}
+                              >
+                                {val}
+                              </text>
+                            )}
+                            {isRightmost && row && (
+                              <text
+                                x={x + Math.max(0, w) + 8}
+                                y={y + h / 2}
+                                dy={4}
+                                textAnchor="start"
+                                fill="#0f172a"
+                                fontSize={11}
+                                fontWeight={800}
+                                style={{ fontVariantNumeric: 'tabular-nums' }}
+                              >
+                                {row.total}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      }}
+                    />
+                  </Bar>
+                  <Bar
+                    dataKey="Perhatian"
+                    stackId="a"
+                    fill="#DC2626"
+                    stroke="#ffffff"
+                    strokeWidth={1.5}
+                    barSize={20}
+                    cursor="pointer"
+                    isAnimationActive
+                    animationDuration={650}
+                    animationEasing="ease-out"
+                    onClick={(barData) => {
+                      const clickedUnit = (barData as { unit?: HospitalUnit })?.unit;
+                      if (clickedUnit) {
+                        jumpToDocuments('files', {
+                          unit: clickedUnit,
+                          category: 'ALL',
+                          statusFilter: 'ALL',
+                        });
+                      }
+                    }}
+                  >
+                    <LabelList
+                      dataKey="Perhatian"
+                      content={(props) => {
+                        const val = Number(props.value ?? 0);
+                        const w = Number(props.width ?? 0);
+                        const x = Number(props.x ?? 0);
+                        const y = Number(props.y ?? 0);
+                        const h = Number(props.height ?? 0);
+                        const idx = typeof props.index === 'number' ? props.index : -1;
+                        const row = idx >= 0 ? stats.unitBreakdown[idx] : undefined;
+                        const isRightmost = Boolean(row && row.Perhatian > 0 && row.Proses === 0);
+                        if (val <= 0) return null;
+                        return (
+                          <g pointerEvents="none">
+                            {w >= 22 && (
+                              <text
+                                x={x + w / 2}
+                                y={y + h / 2}
+                                dy={4}
+                                textAnchor="middle"
+                                fill="#ffffff"
+                                fontSize={11}
+                                fontWeight={700}
+                              >
+                                {val}
+                              </text>
+                            )}
+                            {isRightmost && row && (
+                              <text
+                                x={x + Math.max(0, w) + 8}
+                                y={y + h / 2}
+                                dy={4}
+                                textAnchor="start"
+                                fill="#0f172a"
+                                fontSize={11}
+                                fontWeight={800}
+                                style={{ fontVariantNumeric: 'tabular-nums' }}
+                              >
+                                {row.total}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      }}
+                    />
+                  </Bar>
+                  <Bar
+                    dataKey="Proses"
+                    stackId="a"
+                    fill="#0065A4"
+                    stroke="#ffffff"
+                    strokeWidth={1.5}
+                    radius={[0, 6, 6, 0]}
+                    barSize={20}
+                    cursor="pointer"
+                    isAnimationActive
+                    animationDuration={650}
+                    animationEasing="ease-out"
+                    onClick={(barData) => {
+                      const clickedUnit = (barData as { unit?: HospitalUnit })?.unit;
+                      if (clickedUnit) {
+                        jumpToDocuments('files', {
+                          unit: clickedUnit,
+                          category: 'ALL',
+                          statusFilter: 'ALL',
+                        });
+                      }
+                    }}
+                  >
+                    <LabelList
+                      dataKey="Proses"
+                      content={(props) => {
+                        const val = Number(props.value ?? 0);
+                        const w = Number(props.width ?? 0);
+                        const x = Number(props.x ?? 0);
+                        const y = Number(props.y ?? 0);
+                        const h = Number(props.height ?? 0);
+                        const idx = typeof props.index === 'number' ? props.index : -1;
+                        const row = idx >= 0 ? stats.unitBreakdown[idx] : undefined;
+                        if (val <= 0) return null;
+                        return (
+                          <g pointerEvents="none">
+                            {w >= 22 && (
+                              <text
+                                x={x + w / 2}
+                                y={y + h / 2}
+                                dy={4}
+                                textAnchor="middle"
+                                fill="#ffffff"
+                                fontSize={11}
+                                fontWeight={700}
+                              >
+                                {val}
+                              </text>
+                            )}
+                            {row && (
+                              <text
+                                x={x + Math.max(0, w) + 8}
+                                y={y + h / 2}
+                                dy={4}
+                                textAnchor="start"
+                                fill="#0f172a"
+                                fontSize={11}
+                                fontWeight={800}
+                                style={{ fontVariantNumeric: 'tabular-nums' }}
+                              >
+                                {row.total}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      }}
+                    />
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </motion.div>
       </section>
+
+      {/* Fitur Monitoring Baru 1: Grafik Kepatuhan Dokumen per Unit */}
+      <UnitComplianceChartSection
+        accreditation={accreditation}
+        documents={documents}
+        refDate={monitoringRefDate}
+        scopedUnits={scopedUnits}
+        onOpenUnitFiles={(unit) =>
+          jumpToDocuments('files', {
+            unit,
+            category: 'ALL',
+            statusFilter: 'ALL',
+          })
+        }
+        onOpenDocument={openDocumentById}
+        onOpenAccreditation={canOpenProject ? () => jumpToProject('akreditasi') : undefined}
+      />
+
+      {/* Fitur Monitoring Baru 2: Monitoring Approval & Aging */}
+      <ApprovalAgingSection
+        documents={documents}
+        refDate={monitoringRefDate}
+        scopedUnits={scopedUnits}
+        onOpenApprovalItem={(item) =>
+          jumpToDocuments(item.targetSubTab, undefined, item.docId)
+        }
+        onOpenApprovalQueue={() => jumpToDocuments('approvals')}
+      />
+
+      {/* Fitur Monitoring Baru 3: Timeline Masa Berlaku Dokumen */}
+      <ExpiryTimelineSection
+        documents={documents}
+        refDate={monitoringRefDate}
+        scopedUnits={scopedUnits}
+        onOpenDocument={openDocumentById}
+        onOpenTimesheets={canOpenTimesheets ? () => setActiveModule('timesheets') : undefined}
+      />
     </div>
   );
 };

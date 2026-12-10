@@ -27,18 +27,27 @@ export const DocumentManagementView: React.FC = () => {
 
   const pendingCount = visibleDocuments.filter(
     (d) =>
-      d.stage === 'approver_review' ||
+      d.stage === 'kadep_review' ||
+      d.stage === 'kadiv_review' ||
       d.stage === 'qr_review' ||
       d.stage === 'ready_to_print' ||
       d.stage === 'pending_verification' ||
       (d.stage === 'draft' &&
-        (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr'))
+        (d.workflowSubStatus === 'perlu_revisi' ||
+          d.workflowSubStatus === 'revisi_kadep' ||
+          d.workflowSubStatus === 'revisi_kadiv' ||
+          d.workflowSubStatus === 'revisi_qr'))
   ).length;
 
   const revisionCount = visibleDocuments.filter(
     (d) =>
-      d.stage === 'draft' &&
-      (d.workflowSubStatus === 'perlu_revisi' || d.workflowSubStatus === 'revisi_qr')
+      (d.stage === 'draft' &&
+        (d.workflowSubStatus === 'perlu_revisi' ||
+          d.workflowSubStatus === 'revisi_kadep' ||
+          d.workflowSubStatus === 'revisi_kadiv' ||
+          d.workflowSubStatus === 'revisi_qr')) ||
+      (d.stage === 'kadep_review' && d.workflowSubStatus === 'revisi_kadiv') ||
+      (d.stage === 'kadiv_review' && d.workflowSubStatus === 'revisi_qr')
   ).length;
 
   const activeDocsCount = visibleDocuments.filter(
@@ -53,7 +62,7 @@ export const DocumentManagementView: React.FC = () => {
     tone?: 'amber';
   }> = [
     { id: 'files', label: 'Files (Per Unit)', icon: FolderOpen },
-    { id: 'smart-search', label: 'Smart Document Search', icon: Sparkles },
+    { id: 'smart-search', label: 'Cari Dokumen', icon: Sparkles },
     { id: 'input', label: 'Input Dokumen', icon: FilePlus2 },
     ...(canCreate
       ? [
@@ -66,21 +75,21 @@ export const DocumentManagementView: React.FC = () => {
           },
         ]
       : []),
-    { id: 'approvals', label: 'Alur Persetujuan', icon: CheckSquare, count: pendingCount },
+    { id: 'approvals', label: 'Proses Persetujuan', icon: CheckSquare, count: pendingCount },
     { id: 'analytics', label: 'Analitik & Tren', icon: BarChart3 },
   ];
 
   return (
     <div className="space-y-5 min-w-0 max-w-full">
       <PageHeroBanner
-        eyebrow="Sistem Pengendalian Dokumen · Mayapada Hospital Kuningan (MHKN)"
+        eyebrow="SiKENDI — Sistem Kendali Dokumen Terintegrasi · Mayapada Hospital Kuningan (MHKN)"
         icon={<FileStack className="w-3.5 h-3.5 text-sky-100" />}
         title="Document Management"
         subtitle="Kelola kebijakan, pedoman, panduan, SPO, SK, dan laporan kerja dalam satu sistem terkendali, dari penyusunan hingga persetujuan."
         pills={[
           { label: 'Dokumen Terlihat', value: visibleDocuments.length },
           { label: 'Berlaku Aktif', value: activeDocsCount },
-          { label: 'Dalam Alur', value: pendingCount },
+          { label: 'Dalam Proses', value: pendingCount },
         ]}
         actions={
           canCreate ? (

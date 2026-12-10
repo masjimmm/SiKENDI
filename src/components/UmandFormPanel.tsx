@@ -18,7 +18,6 @@ import {
   type UmandEvidenceUploadPayloadItem,
 } from '../context/AppStore';
 import {
-  HOSPITAL_UNITS,
   type HospitalDocument,
   type HospitalUnit,
   type QrTraining,
@@ -104,15 +103,16 @@ export const UmandFormPanel: React.FC<UmandFormPanelProps> = ({
   const {
     currentUser,
     visibleDocuments,
+    allUnits,
     createUmand,
     saveDocumentUmand,
     addToast,
   } = useAppStore();
 
   const allowedUnits = useMemo(() => {
-    const scoped = getAllowedInputUnits(currentUser);
-    return scoped.length > 0 ? scoped : HOSPITAL_UNITS;
-  }, [currentUser]);
+    const scoped = getAllowedInputUnits(currentUser, allUnits);
+    return scoped.length > 0 ? scoped : allUnits;
+  }, [currentUser, allUnits]);
 
   const [mode, setMode] = useState<'input' | 'upload'>('input');
   const [selectedDocId, setSelectedDocId] = useState<string>(lockedDoc?.id ?? '');

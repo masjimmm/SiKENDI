@@ -630,7 +630,7 @@ export async function generateCcStampedEditableDocxBytes(
   docBodyChildren.push(bodyTable);
 
   const wordDoc = new Document({
-    creator: 'QR Portal – Mayapada Hospital Kuningan (MHKN)',
+    creator: 'SiKENDI – Sistem Kendali Dokumen Terintegrasi (MHKN)',
     title: `${doc.title} (${categoryLabel})`,
     description: `Dokumen ${doc.docNumber} - Editable Word`,
     sections: [

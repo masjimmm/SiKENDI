@@ -32,7 +32,7 @@ import type {
 import {
   analyzeDocumentHealth,
   buildTitleSyncedFileName,
-  canEditUnit,
+  canEditDocumentContent,
   canViewControlCopyAnalytics,
   getDocumentCategoryLabel,
   getDocumentWorkflowPolicy,
@@ -45,6 +45,10 @@ import {
   triggerBlobDownload,
   triggerFileDownloadFromDataUrl,
 } from '../../utils/spoGenerator';
+import {
+  generateKebijakanDocxBlob,
+  generateKebijakanPdfDataUri,
+} from '../../utils/kebijakanGenerator';
 import {
   loadOfficialCcAsset,
   loadOfficialUcAsset,
@@ -61,16 +65,17 @@ interface DocumentDetailModalProps {
 }
 
 const LIFECYCLE_STEPS: Array<{ key: LifecycleStage; label: string }> = [
-  { key: 'draft', label: '1. KANIT' },
-  { key: 'approver_review', label: '2. KADEPT/KADIV' },
-  { key: 'qr_review', label: '3. Review QR' },
-  { key: 'ready_to_print', label: '4. Siap Dicetak' },
-  { key: 'pending_verification', label: '5. Verifikasi TTD' },
-  { key: 'evaluation', label: '6. Rilis Aktif' },
+  { key: 'draft', label: '1. Draft' },
+  { key: 'kadep_review', label: '2. KADEP' },
+  { key: 'kadiv_review', label: '3. KADIV' },
+  { key: 'qr_review', label: '4. Review QR' },
+  { key: 'ready_to_print', label: '5. Siap Dicetak' },
+  { key: 'pending_verification', label: '6. Verifikasi TTD' },
+  { key: 'evaluation', label: '7. Rilis Aktif' },
 ];
 
 function getStageIndex(stage: LifecycleStage): number {
-  if (stage === 'archived') return 5;
+  if (stage === 'archived') return 6;
   const idx = LIFECYCLE_STEPS.findIndex((s) => s.key === stage);
   return idx >= 0 ? idx : 0;
 }
@@ -147,15 +152,22 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
       setEditDesc(doc.description);
       setEditExpiry(doc.expiryDate);
       setQrDocNumber(doc.docNumber);
-      setQrRevisionNumber(doc.spoData?.revisionNumber ?? '00');
-      setQrRevisionRows(
+      const revNum = doc.spoData?.revisionNumber ?? doc.kebijakanData?.revisionNumber ?? '00';
+      const existingRows =
         doc.spoData?.revisionHistory?.length
-          ? doc.spoData.revisionHistory.map((r) => ({ ...r }))
+          ? doc.spoData.revisionHistory
+          : doc.kebijakanData?.revisionHistory?.length
+          ? doc.kebijakanData.revisionHistory
+          : null;
+      setQrRevisionNumber(revNum);
+      setQrRevisionRows(
+        existingRows
+          ? existingRows.map((r) => ({ ...r }))
           : [
               {
                 id: `rev-${Date.now()}`,
                 docNumber: doc.docNumber,
-                revisionNumber: doc.spoData?.revisionNumber ?? '00',
+                revisionNumber: revNum,
                 changeSummary: 'Dokumen Baru',
               },
             ]
@@ -177,7 +189,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
   const docRequiresCc = doc ? getDocumentWorkflowPolicy(doc.category).requiresControlCopy : false;
   const canSeeControlCopy =
     currentUser && docRequiresCc ? canViewControlCopyAnalytics(currentUser) : false;
-  const canEditThisDoc = currentUser && doc ? canEditUnit(currentUser, doc.unit) : false;
+  const canEditThisDoc = currentUser && doc ? canEditDocumentContent(currentUser, doc) : false;
 
   const analytics = useMemo(() => {
     if (!doc) return { uniqueViewers: 0, downloads: 0, viewersList: [] as string[] };
@@ -272,6 +284,9 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
     } else if (doc.spoData) {
       const blob = await generateSpoDocxBlob(doc.spoData);
       triggerBlobDownload(blob, fileName);
+    } else if (doc.kebijakanData) {
+      const blob = await generateKebijakanDocxBlob(doc.kebijakanData);
+      triggerBlobDownload(blob, fileName);
     } else {
       const { generateOfficialTemplateDocxBlob } = await import(
         '../../utils/officialTemplateDocxGenerator'
@@ -329,6 +344,17 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
       addToast({
         type: 'success',
         title: 'Berkas PDF SPO Diunduh',
+        description: `${fileName} dicatat pada Document Audit Log.`,
+      });
+      return;
+    }
+    if (doc.kebijakanData) {
+      recordDocumentAccess(doc.id, 'download');
+      const dataUri = await generateKebijakanPdfDataUri(doc.kebijakanData);
+      triggerFileDownloadFromDataUrl(dataUri, fileName);
+      addToast({
+        type: 'success',
+        title: 'Berkas PDF Kebijakan Diunduh',
         description: `${fileName} dicatat pada Document Audit Log.`,
       });
       return;
@@ -518,7 +544,7 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
         <div className="px-6 py-3 bg-white/45 border-b border-white/80 overflow-x-auto no-scrollbar shrink-0">
           <div className="flex items-center justify-between gap-2 min-w-[580px]">
             {LIFECYCLE_STEPS.map((step, idx) => {
-              const isCompleted = idx < currentIdx || (doc.stage === 'evaluation' && idx === 5);
+              const isCompleted = idx < currentIdx || (doc.stage === 'evaluation' && idx === 6);
               const isCurrent = idx === currentIdx && doc.stage !== 'archived';
               return (
                 <div key={step.key} className="flex-1 flex flex-col gap-1">
@@ -1005,9 +1031,11 @@ export const DocumentDetailModal: React.FC<DocumentDetailModalProps> = ({
                 <div className="rounded-2xl border border-amber-300 bg-amber-50/85 p-4 space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-200/80 border border-amber-300 px-2.5 py-0.5 text-[11px] font-bold text-amber-950">
-                      {doc.reviewFeedback.returnedBy === 'approver'
-                        ? 'PERLU REVISI – KADEPT/KADIV'
-                        : 'REVISI QR'}
+                      {doc.reviewFeedback.returnedBy === 'qr'
+                        ? 'REVISI QR'
+                        : doc.reviewFeedback.returnedBy === 'kadiv'
+                        ? 'PERLU REVISI – KADIV'
+                        : 'PERLU REVISI – KADEP'}
                     </span>
                     <span className="font-mono text-[11px] text-amber-900">
                       Waktu: {formatWibDateTime(doc.reviewFeedback.date)}

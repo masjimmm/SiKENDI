@@ -96,13 +96,13 @@ export const MayapadaLogo: React.FC<MayapadaLogoProps> = ({
       </div>
       <div className="min-w-0">
         <p className="text-[14px] font-extrabold tracking-tight text-[#0065A4] leading-tight truncate">
-          QR Portal
+          SiKENDI
         </p>
-        <p className="text-[10.5px] font-semibold text-slate-600 truncate leading-tight mt-0.5">
+        <p className="text-[10.5px] font-semibold text-slate-700 truncate leading-tight mt-0.5">
+          Sistem Kendali Dokumen
+        </p>
+        <p className="text-[9.5px] font-semibold text-[#00A63E] truncate leading-tight mt-0.5">
           Mayapada Hospital Kuningan
-        </p>
-        <p className="text-[9.5px] font-semibold italic text-[#00A63E] truncate leading-tight mt-0.5">
-          Experience Better Care
         </p>
       </div>
     </div>

@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import {
   ArrowRight,
+  Building2,
+  Crown,
   Eye,
   EyeOff,
   FileCheck2,
@@ -9,6 +11,7 @@ import {
   Mail,
   ShieldCheck,
   Sparkles,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
@@ -29,25 +32,41 @@ const ROLE_OPTIONS: RoleOption[] = [
     role: 'admin_qr',
     label: 'Admin QR',
     description:
-      'Review regulasi, verifikasi dokumen bertanda tangan manual, rilis Control Copy, Audit Log, & Sinkronisasi Database.',
+      'Review regulasi, penetapan nomor & riwayat perubahan resmi, verifikasi TTD manual, rilis Control Copy, Master Data Unit, & Audit Log.',
     placeholderEmail: 'admin.qr@mayapadahospital.com',
     icon: ShieldCheck,
   },
   {
-    role: 'approver',
-    label: 'Approver',
+    role: 'kanit',
+    label: 'Kanit',
     description:
-      'Khusus KADEPT / KADIV untuk menyetujui atau mengembalikan dokumen regulasi pada unit wewenang Anda.',
-    placeholderEmail: 'kadept.keperawatan@mayapadahospital.com',
-    icon: FileCheck2,
-  },
-  {
-    role: 'user_unit',
-    label: 'User',
-    description:
-      'Akses portal regulasi unit. Pembuatan & pengajuan dokumen regulasi khusus akun berjabatan Kepala Unit (KANIT).',
+      'Kepala Unit untuk menyusun, mengunggah, dan merevisi dokumen regulasi unit sebelum diajukan ke tahap persetujuan Kadep.',
     placeholderEmail: 'kanit.igd@mayapadahospital.com',
     icon: Users,
+  },
+  {
+    role: 'kadep',
+    label: 'Kadep',
+    description:
+      'Kepala Departemen untuk mereview dokumen dari Kanit, menyetujui ke Kadiv, mengembalikan revisi, atau menginput dokumen langsung ke Kadiv.',
+    placeholderEmail: 'kadept.keperawatan@mayapadahospital.com',
+    icon: UserCheck,
+  },
+  {
+    role: 'kadiv',
+    label: 'Kadiv',
+    description:
+      'Kepala Divisi untuk mereview dokumen dari Kadep, meneruskan ke Review QR, mengembalikan revisi 1 tingkat, atau input langsung ke QR.',
+    placeholderEmail: 'kadiv.penunjang@mayapadahospital.com',
+    icon: Building2,
+  },
+  {
+    role: 'direktur',
+    label: 'Direktur',
+    description:
+      'Monitoring menyeluruh seluruh dokumen aktif & dalam proses lintas unit (read-only), serta input dokumen langsung ke Review QR.',
+    placeholderEmail: 'direktur@mayapadahospital.com',
+    icon: Crown,
   },
 ];
 
@@ -58,21 +77,28 @@ export const LoginScreen: React.FC = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const activeRoleMeta =
     ROLE_OPTIONS.find((r) => r.role === selectedRole) ?? ROLE_OPTIONS[0];
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMsg('');
     if (!email.trim() || !password.trim()) {
       setErrorMsg('Mohon masukkan email karyawan dan kata sandi resmi Anda.');
       return;
     }
     void unlockNotifAudio(false);
-    const res = loginWithCredentials(email, password, selectedRole);
-    if (!res.ok && res.error) {
-      setErrorMsg(res.error);
+    setIsSubmitting(true);
+    try {
+      const res = await loginWithCredentials(email, password, selectedRole);
+      if (!res.ok && res.error) {
+        setErrorMsg(res.error);
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -116,41 +142,42 @@ export const LoginScreen: React.FC = () => {
 
             <div className="mt-7 inline-flex items-center gap-2 rounded-full bg-[#0065A4]/10 border border-[#0065A4]/20 px-3.5 py-1 text-xs font-semibold text-[#0065A4]">
               <Sparkles className="w-3.5 h-3.5 text-[#00A63E]" />
-              <span>QR Portal — Mayapada Hospital Kuningan (MHKN)</span>
+              <span>SiKENDI — Mayapada Hospital Kuningan (MHKN)</span>
             </div>
 
             <h1 className="mt-4 text-3xl sm:text-[36px] font-extrabold tracking-tight text-slate-900 leading-[1.15] text-balance">
-              Manajemen Dokumen Terkendali &amp;{' '}
+              SiKENDI —{' '}
               <span className="bg-gradient-to-r from-[#0065A4] to-[#00A63E] bg-clip-text text-transparent">
-                Keselamatan Pasien
+                Sistem Kendali Dokumen Terintegrasi
               </span>
             </h1>
 
             <p className="mt-4 text-sm sm:text-[15px] text-slate-600 leading-relaxed max-w-xl">
-              Pusat kendali regulasi resmi Mayapada Hospital Kuningan untuk penyusunan SPO
-              terstandar, alur persetujuan 6 tahap berbasis tanda tangan manual terverifikasi,
-              Portal UMAN, pratinjau PDF terkendali, serta kesiapan akreditasi STARKES.
+              Pusat kendali regulasi resmi Mayapada Hospital Kuningan untuk penyusunan SPO,
+              Kebijakan, Pedoman, Panduan, SK, Program Kerja, dan Laporan Evaluasi terstandar,
+              proses persetujuan berjenjang berbasis tanda tangan manual terverifikasi, Portal UMAN,
+              serta pratinjau PDF terkendali.
             </p>
 
             <dl className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div className="rounded-[22px] bg-white/65 border border-white/90 p-4 shadow-2xs">
                 <dt className="text-xs font-bold text-[#0065A4] flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-[#0065A4]" />
-                  Alur Persetujuan 6 Tahap
+                  Proses Persetujuan Berjenjang
                 </dt>
                 <dd className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-                  Penyusunan KANIT, Persetujuan KADEPT/KADIV, Review QR, Siap Dicetak &amp; TTD
-                  Manual (KANIT, KADEPT/KADIV, DIREKTUR), hingga Verifikasi &amp; Rilis.
+                  Penyusunan KANIT, Persetujuan KADEP, Persetujuan KADIV, Review QR, Siap Dicetak
+                  &amp; TTD Manual, hingga Verifikasi &amp; Rilis Control Copy.
                 </dd>
               </div>
               <div className="rounded-[22px] bg-white/65 border border-white/90 p-4 shadow-2xs">
                 <dt className="text-xs font-bold text-[#008532] flex items-center gap-2">
                   <span className="w-2 h-2 rounded-full bg-[#00A63E]" />
-                  Kontrol Akses &amp; Audit Trail
+                  Kontrol Akses 5 Peran &amp; Audit Trail
                 </dt>
                 <dd className="mt-1.5 text-xs text-slate-600 leading-relaxed">
-                  Autentikasi peran resmi tervalidasi (Admin QR, Approver, User), pasangan berkas
-                  Word &amp; PDF wajib, serta sinkronisasi database Google Sheets/Drive.
+                  Autentikasi 5 peran resmi tervalidasi (Admin QR, Kanit, Kadep, Kadiv, Direktur),
+                  pasangan berkas Word &amp; PDF wajib, serta sinkronisasi database terpusat.
                 </dd>
               </div>
             </dl>
@@ -162,12 +189,12 @@ export const LoginScreen: React.FC = () => {
               <span className="italic font-semibold text-[#00A63E]">Experience Better Care</span>
             </span>
             <span className="font-mono text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[#0065A4]/10 text-[#0065A4]">
-              SNARS / STARKES Ready
+              SiKENDI · Document Control
             </span>
           </div>
         </motion.div>
 
-        {/* Right Clean 3-Bar Role Authentication Panel (Zero Simulation / Zero Bypass) */}
+        {/* Right Clean 5-Role Authentication Panel */}
         <motion.div
           initial={{ opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}
@@ -177,18 +204,18 @@ export const LoginScreen: React.FC = () => {
           <div>
             <div>
               <h2 className="text-2xl font-extrabold text-slate-900 tracking-tight">
-                Masuk ke QR Portal
+                Masuk ke SiKENDI
               </h2>
               <p className="mt-1 text-xs sm:text-sm text-slate-500">
                 Pilih peran Anda dan masuk menggunakan email serta kata sandi akun resmi MHKN.
               </p>
             </div>
 
-            {/* 3 Clean Role Bars: Admin QR | Approver | User */}
+            {/* 5 Separate Role Tabs: Admin QR | Kanit | Kadep | Kadiv | Direktur */}
             <div
               role="tablist"
               aria-label="Pilih Peran Login"
-              className="mt-6 ios-segmented p-1.5 grid grid-cols-3 gap-1.5"
+              className="mt-6 ios-segmented p-1.5 grid grid-cols-2 sm:grid-cols-5 gap-1"
             >
               {ROLE_OPTIONS.map((item) => {
                 const Icon = item.icon;
@@ -203,13 +230,13 @@ export const LoginScreen: React.FC = () => {
                       setSelectedRole(item.role);
                       setErrorMsg('');
                     }}
-                    className={`inline-flex items-center justify-center gap-2 rounded-full py-2.5 px-3 text-xs sm:text-[13px] font-semibold transition-all whitespace-nowrap ${
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-full py-2.5 px-2.5 text-xs font-semibold transition-all whitespace-nowrap ${
                       isSelected
                         ? 'bg-gradient-to-r from-[#0065A4] to-[#0284C7] text-white shadow-[0_6px_16px_rgba(0,101,164,0.28)]'
                         : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                     }`}
                   >
-                    <Icon className="w-4 h-4 shrink-0" />
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
                     <span>{item.label}</span>
                   </button>
                 );
@@ -218,8 +245,9 @@ export const LoginScreen: React.FC = () => {
 
             {/* Selected Role Scope Info */}
             <div className="mt-4 rounded-2xl border border-[#0065A4]/15 bg-[#0065A4]/[0.04] px-4 py-3">
-              <p className="text-xs font-bold text-[#004E82]">
-                Peran Terpilih: {activeRoleMeta.label}
+              <p className="text-xs font-bold text-[#004E82] flex items-center gap-1.5">
+                <FileCheck2 className="w-3.5 h-3.5 text-[#0065A4] shrink-0" />
+                <span>Peran Terpilih: {activeRoleMeta.label}</span>
               </p>
               <p className="mt-1 text-xs text-slate-600 leading-relaxed">
                 {activeRoleMeta.description}
@@ -290,9 +318,14 @@ export const LoginScreen: React.FC = () => {
 
               <button
                 type="submit"
-                className="btn-shimmer w-full inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#0284C7] hover:from-[#004E82] hover:to-[#0065A4] px-5 py-3 text-sm font-semibold text-white shadow-[0_8px_22px_rgba(0,101,164,0.3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0065A4] focus-visible:ring-offset-2 transition-all whitespace-nowrap"
+                disabled={isSubmitting}
+                className="btn-shimmer w-full inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#0284C7] hover:from-[#004E82] hover:to-[#0065A4] disabled:opacity-60 disabled:cursor-not-allowed px-5 py-3 text-sm font-semibold text-white shadow-[0_8px_22px_rgba(0,101,164,0.3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0065A4] focus-visible:ring-offset-2 transition-all whitespace-nowrap"
               >
-                <span>Masuk sebagai {activeRoleMeta.label}</span>
+                <span>
+                  {isSubmitting
+                    ? 'Memverifikasi akun...'
+                    : `Masuk sebagai ${activeRoleMeta.label}`}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
@@ -305,8 +338,8 @@ export const LoginScreen: React.FC = () => {
             </p>
             <p className="text-[11px] text-slate-500 leading-relaxed">
               Hubungi <span className="font-semibold text-slate-700">Admin QR MHKN</span> apabila
-              membutuhkan pembuatan akun, pembaruan jabatan (KANIT / KADEPT / KADIV), atau reset kata
-              sandi.
+              membutuhkan pembuatan akun, pembaruan jabatan (KANIT / KADEP / KADIV / DIREKTUR),
+              atau reset kata sandi.
             </p>
           </div>
         </motion.div>

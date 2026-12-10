@@ -25,7 +25,6 @@ import { jsPDF } from 'jspdf';
 import { motion } from 'motion/react';
 import { useAppStore, type UmandEvidenceUploadMap } from '../context/AppStore';
 import {
-  HOSPITAL_UNITS,
   type HospitalUnit,
   type ProjectSubTab,
   type QrTraining,
@@ -47,6 +46,8 @@ import {
 } from '../utils/umanPdfMerger';
 import { PageHeroBanner } from './PageHeroBanner';
 import { UmandFormPanel } from './UmandFormPanel';
+import { AkreditasiPokjaSection } from './AkreditasiPokjaSection';
+import { OFFICIAL_POKJA_LIST } from '../data/masterData';
 import { formatWibDateOnly, formatWibDateTime } from '../utils/wibTime';
 
 function getSourceBadge(rec: UmandRecord): { label: string; className: string } {
@@ -73,6 +74,8 @@ export const ProjectView: React.FC = () => {
     projectSubTab,
     setProjectSubTab,
     accreditation,
+    pokjaFiles,
+    allUnits,
     visibleDocuments,
     umands,
     trainings,
@@ -1400,11 +1403,11 @@ export const ProjectView: React.FC = () => {
   return (
     <div className="space-y-6 min-w-0 max-w-full">
       <PageHeroBanner
-        eyebrow="Project Mutu, Akreditasi STARKES &amp; Portal UMAN"
+        eyebrow="Project Kendali Dokumen, Akreditasi 15 Pokja &amp; Portal UMAN"
         title="Project"
-        subtitle="Pemantauan kelengkapan dokumen wajib akreditasi, pelaporan kegiatan di Portal UMAN (Undangan, Materi, Absensi, Notulen PDF), serta jadwal pelatihan dari Departemen QR."
+        subtitle="Pengelolaan folder 15 Pokja Akreditasi resmi MHKN, pelaporan kegiatan di Portal UMAN (Undangan, Materi, Absensi, Notulen PDF), serta jadwal pelatihan Departemen QR."
         pills={[
-          { label: 'Kesiapan STARKES', value: `${accreditationStats.readinessPct}%` },
+          { label: 'Pokja Akreditasi', value: `${OFFICIAL_POKJA_LIST.length} Pokja (${pokjaFiles.length} file)` },
           { label: 'Portal UMAN', value: `${umands.length} kegiatan` },
           { label: 'Training QR', value: `${trainings.length} sesi` },
         ]}
@@ -1439,7 +1442,7 @@ export const ProjectView: React.FC = () => {
         })}
       </div>
 
-      {/* TAB 1: AKREDITASI */}
+      {/* TAB 1: AKREDITASI — 15 OFFICIAL POKJA FOLDERS */}
       {projectSubTab === 'akreditasi' && (
         <motion.div
           key="proj-akreditasi"
@@ -1448,111 +1451,7 @@ export const ProjectView: React.FC = () => {
           transition={{ duration: 0.24 }}
           className="space-y-5 min-w-0 max-w-full"
         >
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-            <div className="glass-panel p-4">
-              <span className="text-xs font-semibold text-slate-500">Kesiapan Dokumen STARKES</span>
-              <p className="mt-1 font-mono text-2xl font-bold text-[#0065A4] tabular-nums">
-                {accreditationStats.readinessPct}%
-              </p>
-            </div>
-            <div className="glass-panel p-4">
-              <span className="text-xs font-semibold text-slate-500">Lengkap &amp; Berlaku (Hijau)</span>
-              <p className="mt-1 font-mono text-2xl font-bold text-emerald-700 tabular-nums">
-                {accreditationStats.lengkapAktif}
-              </p>
-            </div>
-            <div className="glass-panel p-4">
-              <span className="text-xs font-semibold text-slate-500">Perlu Revisi / Review</span>
-              <p className="mt-1 font-mono text-2xl font-bold text-amber-700 tabular-nums">
-                {accreditationStats.perluPerhatian}
-              </p>
-            </div>
-            <div className="glass-panel p-4">
-              <span className="text-xs font-semibold text-slate-500">Belum Tersedia</span>
-              <p className="mt-1 font-mono text-2xl font-bold text-rose-700 tabular-nums">
-                {accreditationStats.belumTersedia}
-              </p>
-            </div>
-          </div>
-
-          <div className="glass-panel overflow-hidden max-w-full">
-            <div className="overflow-x-auto w-full">
-              <table className="w-full min-w-[680px] text-left border-collapse">
-                <thead className="bg-white/60 border-b border-slate-200/70 text-xs text-slate-500">
-                  <tr>
-                    <th className="py-3 px-4 font-semibold">Standar &amp; Pokja</th>
-                    <th className="py-3 px-3 font-semibold">Persyaratan Dokumen Wajib</th>
-                    <th className="py-3 px-3 font-semibold">Dokumen Terkait</th>
-                    <th className="py-3 px-4 font-semibold">Kelengkapan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-sm">
-                  {accreditationStats.rows.map(({ item, doc, health }) => {
-                    const badgeStyle = !doc
-                      ? 'bg-red-50 text-red-800 border-red-200'
-                      : health?.colorTone === 'green'
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : health?.colorTone === 'amber'
-                      ? 'bg-amber-50 text-amber-800 border-amber-200'
-                      : 'bg-red-50 text-red-800 border-red-200';
-
-                    const badgeText = !doc ? 'Belum Terpenuhi' : health?.statusLabel ?? 'Terhubung';
-
-                    return (
-                      <tr key={item.id} className="hover:bg-slate-50/70">
-                        <td className="py-3.5 px-4 align-top whitespace-nowrap">
-                          <span className="font-mono text-xs font-bold text-[#0065A4]">
-                            {item.standardCode}
-                          </span>
-                          <p className="text-xs text-slate-500 mt-0.5">{item.pokja}</p>
-                        </td>
-                        <td className="py-3.5 px-3 align-top max-w-sm">
-                          <p className="font-semibold text-slate-900 leading-snug">
-                            {item.requirementTitle}
-                          </p>
-                          <p className="mt-0.5 text-xs text-slate-500">
-                            Wajib: {item.requiredCategory} · Unit {item.ownerUnit}
-                          </p>
-                          {item.notes && (
-                            <p className="mt-1 text-xs text-slate-600">{item.notes}</p>
-                          )}
-                        </td>
-                        <td className="py-3.5 px-3 align-top min-w-[230px]">
-                          <select
-                            aria-label={`Tautkan dokumen untuk ${item.standardCode}`}
-                            value={item.linkedDocId ?? ''}
-                            onChange={(e) =>
-                              linkAccreditationDocument(
-                                item.id,
-                                e.target.value || undefined
-                              )
-                            }
-                            className="w-full rounded-xl border border-slate-200/90 bg-white/85 px-2.5 py-1.5 text-xs text-slate-800 focus:border-[#0065A4] focus:outline-none"
-                          >
-                            <option value="">-- Belum ditautkan --</option>
-                            {visibleDocuments
-                              .filter((d) => d.stage !== 'archived')
-                              .map((d) => (
-                                <option key={d.id} value={d.id}>
-                                  {d.docNumber} — {d.title.slice(0, 42)}
-                                </option>
-                              ))}
-                          </select>
-                        </td>
-                        <td className="py-3.5 px-4 align-top whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-semibold ${badgeStyle}`}
-                          >
-                            {badgeText}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <AkreditasiPokjaSection />
         </motion.div>
       )}
 
@@ -1913,8 +1812,8 @@ export const ProjectView: React.FC = () => {
 
               <div>
                 <p className="text-xs font-semibold text-slate-700 mb-1.5">Unit Sasaran</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {HOSPITAL_UNITS.map((u) => {
+                <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto p-1">
+                  {allUnits.map((u) => {
                     const active = trnUnits.includes(u);
                     return (
                       <button

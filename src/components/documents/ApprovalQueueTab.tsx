@@ -38,7 +38,6 @@ import {
 } from 'lucide-react';
 import { useAppStore, type DocBinarySlot } from '../../context/AppStore';
 import {
-  HOSPITAL_UNITS,
   type CopyStampType,
   type DocumentCategory,
   type HospitalDocument,
@@ -50,12 +49,14 @@ import {
   REGULATION_FOLDER_ORDER,
   areAllManualSignaturesVerified,
   buildTitleSyncedFileName,
-  canApproveForUnit,
+  canApproveKadep,
+  canApproveKadiv,
+  canEditDocumentContent,
   canFinalizeDocumentRelease,
-  canInputForUnit,
   canReviewQr,
   getDocumentCategoryLabel,
   getDocumentWorkflowPolicy,
+  getInitialSubmissionStage,
   getRegulationFolderLabel,
   getReleaseMilestones,
   MANUAL_SIGNATURE_STATUS_LABELS,
@@ -68,6 +69,10 @@ import {
   triggerBlobDownload,
   triggerFileDownloadFromDataUrl,
 } from '../../utils/spoGenerator';
+import {
+  generateKebijakanDocxBlob,
+  generateKebijakanPdfDataUri,
+} from '../../utils/kebijakanGenerator';
 import { UmandFormPanel } from '../UmandFormPanel';
 import { PdfPreviewModal } from './PdfPreviewModal';
 import { convertWordFileToPdf } from '../../utils/wordToPdfConverter';
@@ -94,7 +99,8 @@ const SIGNATURE_STATUS_STYLES: Record<ManualSignatureStatus, string> = {
 type StageFilterKey =
   | 'ALL'
   | 'draft'
-  | 'approver_review'
+  | 'kadep_review'
+  | 'kadiv_review'
   | 'qr_review'
   | 'ready_to_print'
   | 'pending_verification';
@@ -140,13 +146,15 @@ export const ApprovalQueueTab: React.FC = () => {
   const {
     currentUser,
     visibleDocuments,
+    allUnits,
     focusedDocId,
     clearFocusedDoc,
     umands,
     officialCcAsset,
     officialUcAsset,
     submitDraftToApprover,
-    submitApproverDecision,
+    submitKadepDecision,
+    submitKadivDecision,
     approverUpdateDocument,
     qrUpdateDocument,
     submitQrReview,
@@ -167,18 +175,19 @@ export const ApprovalQueueTab: React.FC = () => {
     addToast,
   } = useAppStore();
 
-  // Revisi 9: Clickable Stage Filter Tabs
+  // Clickable Stage Filter Tabs
   const [selectedStage, setSelectedStage] = useState<StageFilterKey>('ALL');
   // Uniform 1-row click-to-expand accordion state across Stages 1–4
   const [expandedWorkflowDocId, setExpandedWorkflowDocId] = useState<string | null>(null);
-  // Top-level 7 Regulation Folder selector so Alur Persetujuan is strictly separated per regulation
+  // Top-level 7 Regulation Folder selector so Proses Persetujuan is strictly separated per regulation
   const [selectedRegulation, setSelectedRegulation] = useState<DocumentCategory>(() => {
     const firstActive = REGULATION_FOLDER_ORDER.find((cat) =>
       visibleDocuments.some(
         (d) =>
           d.category === cat &&
           (d.stage === 'draft' ||
-            d.stage === 'approver_review' ||
+            d.stage === 'kadep_review' ||
+            d.stage === 'kadiv_review' ||
             d.stage === 'qr_review' ||
             d.stage === 'ready_to_print' ||
             d.stage === 'pending_verification')
@@ -260,7 +269,8 @@ export const ApprovalQueueTab: React.FC = () => {
     for (const d of visibleDocuments) {
       if (
         d.stage === 'draft' ||
-        d.stage === 'approver_review' ||
+        d.stage === 'kadep_review' ||
+        d.stage === 'kadiv_review' ||
         d.stage === 'qr_review' ||
         d.stage === 'ready_to_print' ||
         d.stage === 'pending_verification'
@@ -273,7 +283,7 @@ export const ApprovalQueueTab: React.FC = () => {
     return counts;
   }, [visibleDocuments]);
 
-  // Scope ALL 6 approval stages strictly to the selected regulation category (zero mixing)
+  // Scope ALL approval stages strictly to the selected regulation category (zero mixing)
   const regulationScopedDocuments = useMemo(
     () => visibleDocuments.filter((d) => d.category === selectedRegulation),
     [visibleDocuments, selectedRegulation]
@@ -282,7 +292,8 @@ export const ApprovalQueueTab: React.FC = () => {
   const queues = useMemo(() => {
     return {
       draft: regulationScopedDocuments.filter((d) => d.stage === 'draft'),
-      approverReview: regulationScopedDocuments.filter((d) => d.stage === 'approver_review'),
+      kadepReview: regulationScopedDocuments.filter((d) => d.stage === 'kadep_review'),
+      kadivReview: regulationScopedDocuments.filter((d) => d.stage === 'kadiv_review'),
       qrReview: regulationScopedDocuments.filter((d) => d.stage === 'qr_review'),
       readyToPrint: regulationScopedDocuments.filter((d) => d.stage === 'ready_to_print'),
       pendingVerification: regulationScopedDocuments.filter(
@@ -299,7 +310,8 @@ export const ApprovalQueueTab: React.FC = () => {
     setSelectedRegulation(target.category);
     if (
       target.stage === 'draft' ||
-      target.stage === 'approver_review' ||
+      target.stage === 'kadep_review' ||
+      target.stage === 'kadiv_review' ||
       target.stage === 'qr_review' ||
       target.stage === 'ready_to_print'
     ) {
@@ -451,19 +463,26 @@ export const ApprovalQueueTab: React.FC = () => {
   };
 
   const openQrMetaEditor = (doc: HospitalDocument) => {
+    const revNum = doc.spoData?.revisionNumber ?? doc.kebijakanData?.revisionNumber ?? '00';
+    const existingRows =
+      doc.spoData?.revisionHistory?.length
+        ? doc.spoData.revisionHistory
+        : doc.kebijakanData?.revisionHistory?.length
+        ? doc.kebijakanData.revisionHistory
+        : null;
     setQrMetaDocId(doc.id);
     setQrMetaDraft({
       title: doc.title,
       description: doc.description,
       docNumber: doc.docNumber,
-      revisionNumber: doc.spoData?.revisionNumber ?? '00',
-      revisionHistory: doc.spoData?.revisionHistory?.length
-        ? doc.spoData.revisionHistory.map((r) => ({ ...r }))
+      revisionNumber: revNum,
+      revisionHistory: existingRows
+        ? existingRows.map((r) => ({ ...r }))
         : [
             {
               id: `rev-${Date.now()}`,
               docNumber: doc.docNumber,
-              revisionNumber: doc.spoData?.revisionNumber ?? '00',
+              revisionNumber: revNum,
               changeSummary: 'Dokumen Baru',
             },
           ],
@@ -539,7 +558,7 @@ export const ApprovalQueueTab: React.FC = () => {
         description: qrMetaDraft.description.trim() || doc.description,
         docNumber: qrMetaDraft.docNumber.trim(),
         revisionNumber: qrMetaDraft.revisionNumber.trim() || '00',
-        revisionHistory: doc.spoData ? qrMetaDraft.revisionHistory : undefined,
+        revisionHistory: doc.spoData || doc.kebijakanData ? qrMetaDraft.revisionHistory : undefined,
         spoPatch: doc.spoData
           ? {
               title: qrMetaDraft.title.trim() || doc.title,
@@ -615,6 +634,11 @@ export const ApprovalQueueTab: React.FC = () => {
       triggerBlobDownload(blob, fileName);
       return;
     }
+    if (doc.kebijakanData) {
+      const blob = await generateKebijakanDocxBlob(doc.kebijakanData);
+      triggerBlobDownload(blob, fileName);
+      return;
+    }
     const { generateOfficialTemplateDocxBlob } = await import(
       '../../utils/officialTemplateDocxGenerator'
     );
@@ -656,6 +680,12 @@ export const ApprovalQueueTab: React.FC = () => {
     if (doc.spoData) {
       recordDocumentAccess(doc.id, 'download');
       const dataUri = await generateSpoPdfDataUri(doc.spoData);
+      triggerFileDownloadFromDataUrl(dataUri, fileName);
+      return;
+    }
+    if (doc.kebijakanData) {
+      recordDocumentAccess(doc.id, 'download');
+      const dataUri = await generateKebijakanPdfDataUri(doc.kebijakanData);
       triggerFileDownloadFromDataUrl(dataUri, fileName);
       return;
     }
@@ -856,7 +886,8 @@ export const ApprovalQueueTab: React.FC = () => {
 
   const totalQueueCount =
     queues.draft.length +
-    queues.approverReview.length +
+    queues.kadepReview.length +
+    queues.kadivReview.length +
     queues.qrReview.length +
     queues.readyToPrint.length +
     queues.pendingVerification.length;
@@ -876,11 +907,18 @@ export const ApprovalQueueTab: React.FC = () => {
       tone: 'text-amber-700 bg-amber-50/80 border-amber-200/80',
     },
     {
-      key: 'approver_review',
-      step: 'Tahap 2',
-      label: 'Persetujuan KADEPT/KADIV',
-      count: queues.approverReview.length,
+      key: 'kadep_review',
+      step: 'Tahap 2A',
+      label: 'Persetujuan KADEP',
+      count: queues.kadepReview.length,
       tone: 'text-[#004E82] bg-[#0065A4]/8 border-[#0065A4]/20',
+    },
+    {
+      key: 'kadiv_review',
+      step: 'Tahap 2B',
+      label: 'Persetujuan KADIV',
+      count: queues.kadivReview.length,
+      tone: 'text-cyan-800 bg-cyan-50/85 border-cyan-200/80',
     },
     {
       key: 'qr_review',
@@ -910,8 +948,10 @@ export const ApprovalQueueTab: React.FC = () => {
   const showDraftSection =
     !showRegulationEmptyState &&
     (selectedStage === 'draft' || (selectedStage === 'ALL' && queues.draft.length > 0));
-  const showApproverSection =
-    !showRegulationEmptyState && (selectedStage === 'ALL' || selectedStage === 'approver_review');
+  const showKadepSection =
+    !showRegulationEmptyState && (selectedStage === 'ALL' || selectedStage === 'kadep_review');
+  const showKadivSection =
+    !showRegulationEmptyState && (selectedStage === 'ALL' || selectedStage === 'kadiv_review');
   const showQrSection =
     !showRegulationEmptyState && (selectedStage === 'ALL' || selectedStage === 'qr_review');
   const showReadySection =
@@ -924,19 +964,19 @@ export const ApprovalQueueTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Top-level 7 Regulation Folders Selector (Alur Persetujuan Strictly Per Regulation) */}
+      {/* Top-level 7 Regulation Folders Selector (Proses Persetujuan Strictly Per Regulation) */}
       <div className="glass-panel p-4 sm:p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-bold text-slate-900">
-              Alur Persetujuan per Jenis Regulasi
+              Proses Persetujuan per Jenis Regulasi
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Pilih kategori regulasi untuk memantau 6 tahapan persetujuan tanpa bercampur antar regulasi.
+              Pilih kategori regulasi untuk memantau tahapan persetujuan berjenjang (KANIT → KADEP → KADIV → QR → Rilis) tanpa bercampur antar regulasi.
             </p>
           </div>
           <span className="rounded-full border border-[#0065A4]/20 bg-[#0065A4]/8 px-3 py-1 text-xs font-semibold text-[#004E82]">
-            Aktif: {selectedRegulationLabel} ({totalQueueCount} dalam alur)
+            Aktif: {selectedRegulationLabel} ({totalQueueCount} dalam proses)
           </span>
         </div>
 
@@ -1022,7 +1062,7 @@ export const ApprovalQueueTab: React.FC = () => {
           </button>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-center">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-center">
           {stageCards.map((item) => {
             const isActive = selectedStage === item.key;
             return (
@@ -1051,10 +1091,10 @@ export const ApprovalQueueTab: React.FC = () => {
         <div className="glass-panel px-6 py-12 text-center space-y-2.5">
           <FolderOpen className="w-9 h-9 text-slate-300 mx-auto" />
           <h3 className="text-sm font-bold text-slate-800">
-            Belum Ada Dokumen {selectedRegulationLabel} di Alur Persetujuan
+            Belum Ada Dokumen {selectedRegulationLabel} di Proses Persetujuan
           </h3>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Saat ini belum ada dokumen kategori <strong>{selectedRegulationLabel}</strong> pada Tahap 1 hingga Tahap 6.
+            Saat ini belum ada dokumen kategori <strong>{selectedRegulationLabel}</strong> pada proses persetujuan.
             Pilih kategori regulasi lain di atas atau ajukan dokumen baru melalui tab Input Dokumen.
           </p>
         </div>
@@ -1092,14 +1132,17 @@ export const ApprovalQueueTab: React.FC = () => {
               </div>
               <div className="divide-y divide-slate-100">
                 {queues.draft.map((doc) => {
-                  const canSubmitThisDraft = canInputForUnit(currentUser, doc.unit);
+                  const canSubmitThisDraft = canEditDocumentContent(currentUser, doc);
                   const reup = draftReuploadByDoc[doc.id];
                   const isRowOpen = expandedWorkflowDocId === doc.id;
                   const stage1Badge =
                     doc.workflowSubStatus === 'revisi_qr'
                       ? 'Revisi QR'
-                      : doc.workflowSubStatus === 'perlu_revisi'
-                      ? 'PERLU REVISI'
+                      : doc.workflowSubStatus === 'revisi_kadiv'
+                      ? 'Revisi KADIV'
+                      : doc.workflowSubStatus === 'revisi_kadep' ||
+                        doc.workflowSubStatus === 'perlu_revisi'
+                      ? 'Revisi KADEP'
                       : 'Draft Unit';
                   return (
                     <div key={doc.id} className="bg-white/60">
@@ -1179,20 +1222,29 @@ export const ApprovalQueueTab: React.FC = () => {
                             <span className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-bold text-amber-800">
                               {doc.workflowSubStatus === 'revisi_qr'
                                 ? 'Revisi QR'
-                                : doc.workflowSubStatus === 'perlu_revisi'
-                                ? 'PERLU REVISI – KADEPT/KADIV'
+                                : doc.workflowSubStatus === 'revisi_kadiv'
+                                ? 'PERLU REVISI – KADIV'
+                                : doc.workflowSubStatus === 'revisi_kadep' ||
+                                  doc.workflowSubStatus === 'perlu_revisi'
+                                ? 'PERLU REVISI – KADEP'
                                 : 'Draft Unit'}
                             </span>
                           </div>
 
-                          {/* Revision Feedback Card from Approver or QR */}
+                          {/* Revision Feedback Card from Kadep, Kadiv, or QR */}
                           {doc.reviewFeedback && (
                             <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-3.5 text-xs space-y-1">
                               <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-amber-900">
                                 <span className="inline-flex items-center gap-1.5">
                                   <AlertTriangle className="w-4 h-4 text-amber-600" />
                                   <span>
-                                    Catatan Koreksi ({doc.reviewFeedback.returnedBy === 'qr' ? 'Departemen QR' : 'Approver KADEPT/KADIV'})
+                                    Catatan Koreksi (
+                                    {doc.reviewFeedback.returnedBy === 'qr'
+                                      ? 'Departemen QR'
+                                      : doc.reviewFeedback.returnedBy === 'kadiv'
+                                      ? 'Kepala Divisi (KADIV)'
+                                      : 'Kepala Departemen (KADEP)'}
+                                    )
                                   </span>
                                 </span>
                                 <span className="font-mono text-[11px] font-normal text-amber-800">
@@ -1235,6 +1287,8 @@ export const ApprovalQueueTab: React.FC = () => {
 
                               <div className="flex flex-wrap items-center gap-2">
                                 {(doc.workflowSubStatus === 'perlu_revisi' ||
+                                  doc.workflowSubStatus === 'revisi_kadep' ||
+                                  doc.workflowSubStatus === 'revisi_kadiv' ||
                                   doc.workflowSubStatus === 'revisi_qr') && (
                                   <button
                                     type="button"
@@ -1245,26 +1299,39 @@ export const ApprovalQueueTab: React.FC = () => {
                                     <span>Edit Lengkap di Perlu Revisi</span>
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    submitDraftToApprover(doc.id, {
-                                      ...reup,
-                                      note:
-                                        currentUser?.role === 'approver'
-                                          ? 'Berkas telah diperbarui dan diajukan langsung ke Review Departemen QR oleh Approver.'
-                                          : 'Berkas telah diperbarui dan diajukan ke Approver (KADEPT/KADIV).',
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95"
-                                >
-                                  <Send className="w-3.5 h-3.5" />
-                                  <span>
-                                    {currentUser?.role === 'approver'
+                                {(() => {
+                                  const nextTarget =
+                                    doc.workflowSubStatus === 'revisi_qr'
+                                      ? 'qr_review'
+                                      : getInitialSubmissionStage(currentUser?.role ?? 'kanit');
+                                  const btnLabel =
+                                    nextTarget === 'qr_review'
                                       ? 'Ajukan Langsung ke Review QR'
-                                      : 'Ajukan ke KADEPT / KADIV'}
-                                  </span>
-                                </button>
+                                      : nextTarget === 'kadiv_review'
+                                      ? 'Ajukan Langsung ke KADIV'
+                                      : 'Ajukan ke KADEP';
+                                  const defaultNote =
+                                    nextTarget === 'qr_review'
+                                      ? 'Berkas telah diperbarui dan diajukan langsung ke Review Departemen QR.'
+                                      : nextTarget === 'kadiv_review'
+                                      ? 'Berkas telah diperbarui dan diajukan langsung ke Persetujuan KADIV.'
+                                      : 'Berkas telah diperbarui dan diajukan ke Persetujuan KADEP.';
+                                  return (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        submitDraftToApprover(doc.id, {
+                                          ...reup,
+                                          note: defaultNote,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-95"
+                                    >
+                                      <Send className="w-3.5 h-3.5" />
+                                      <span>{btnLabel}</span>
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             </div>
                           )}
@@ -1279,27 +1346,27 @@ export const ApprovalQueueTab: React.FC = () => {
         </section>
       )}
 
-      {/* TAHAP 2: PERSETUJUAN KADEPT / KADIV (APPROVER) */}
-      {showApproverSection && (
+      {/* TAHAP 2A: PERSETUJUAN KEPALA DEPARTEMEN (KADEP) */}
+      {showKadepSection && (
       <section className="glass-panel overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200/70 flex flex-wrap items-center justify-between gap-2 bg-white/60">
           <div>
             <h2 className="text-sm font-bold text-slate-900">
-              Tahap 2 · Menunggu Persetujuan KADEPT / KADIV (Approver Unit)
+              Tahap 2A · Menunggu Persetujuan Kepala Departemen (KADEP)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Approver dapat meninjau, mengedit langsung konten/berkas, memberi catatan revisi, lalu
-              menyetujui alur kerja menuju Review Departemen QR atau mengembalikan ke KANIT.
+              KADEP meninjau dan mengedit dokumen dari KANIT, menyetujui untuk diteruskan ke{' '}
+              <strong>KADIV</strong>, atau mengembalikan 1 tingkat ke <strong>KANIT</strong> dengan catatan wajib.
             </p>
           </div>
           <span className="font-mono text-xs font-semibold text-[#0065A4] tabular-nums">
-            {queues.approverReview.length} dokumen
+            {queues.kadepReview.length} dokumen
           </span>
         </div>
 
-        {queues.approverReview.length === 0 ? (
+        {queues.kadepReview.length === 0 ? (
           <p className="px-5 py-7 text-center text-sm text-slate-500">
-            Tidak ada dokumen yang menunggu persetujuan KADEPT / KADIV saat ini.
+            Tidak ada dokumen {selectedRegulationLabel} yang menunggu persetujuan KADEP saat ini.
           </p>
         ) : (
           <div>
@@ -1312,10 +1379,11 @@ export const ApprovalQueueTab: React.FC = () => {
               <div className="col-span-2 text-right">Aksi</div>
             </div>
             <div className="divide-y divide-slate-100">
-              {queues.approverReview.map((doc) => {
-                const canApproveThis = currentUser ? canApproveForUnit(currentUser, doc.unit) : false;
+              {queues.kadepReview.map((doc) => {
+                const canApproveThis = currentUser ? canApproveKadep(currentUser, doc.unit) : false;
                 const isEditingThis = approverEditDocId === doc.id && approverDraft !== null;
                 const isRowOpen = expandedWorkflowDocId === doc.id;
+                const isReturnedFromKadiv = doc.workflowSubStatus === 'revisi_kadiv';
                 return (
                   <div key={doc.id} className="bg-white/60">
                     <div
@@ -1335,8 +1403,14 @@ export const ApprovalQueueTab: React.FC = () => {
                     >
                       <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 lg:gap-3 items-center text-xs">
                         <div className="lg:col-span-2 flex items-center justify-between lg:justify-start gap-2">
-                          <span className="rounded-full border border-[#0065A4]/25 bg-[#0065A4]/10 px-2.5 py-0.5 text-[10px] font-bold text-[#004E82] whitespace-nowrap">
-                            Menunggu Approver
+                          <span
+                            className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${
+                              isReturnedFromKadiv
+                                ? 'border-amber-300 bg-amber-50 text-amber-800'
+                                : 'border-[#0065A4]/25 bg-[#0065A4]/10 text-[#004E82]'
+                            }`}
+                          >
+                            {isReturnedFromKadiv ? 'Revisi dari KADIV' : 'Menunggu KADEP'}
                           </span>
                           <span className="lg:hidden text-slate-400">
                             {isRowOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
@@ -1366,7 +1440,7 @@ export const ApprovalQueueTab: React.FC = () => {
                             }}
                             className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm hover:opacity-95 transition-all whitespace-nowrap"
                           >
-                            <span>{isRowOpen ? 'Tutup Detail' : canApproveThis ? 'Review & Setujui' : 'Lihat Detail'}</span>
+                            <span>{isRowOpen ? 'Tutup Detail' : canApproveThis ? 'Review KADEP' : 'Lihat Detail'}</span>
                             {isRowOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                           </button>
                         </div>
@@ -1389,8 +1463,8 @@ export const ApprovalQueueTab: React.FC = () => {
                             <h3 className="mt-1 text-base font-bold text-slate-900">{doc.title}</h3>
                             <p className="mt-1 text-xs text-slate-600">{doc.description}</p>
                             <p className="mt-1 text-xs text-slate-500">
-                              Disusun oleh KANIT: <strong className="text-slate-700">{doc.createdBy}</strong> ·
-                              Approver Tujuan: <strong className="text-slate-700">{doc.assignedApproverUnit}</strong>
+                              Disusun oleh: <strong className="text-slate-700">{doc.createdBy}</strong> ·
+                              Approver Unit: <strong className="text-slate-700">{doc.assignedApproverUnit}</strong>
                             </p>
                           </div>
                           {canApproveThis && !isEditingThis && (
@@ -1405,17 +1479,26 @@ export const ApprovalQueueTab: React.FC = () => {
                           )}
                         </div>
 
+                        {isReturnedFromKadiv && doc.reviewFeedback && (
+                          <div className="rounded-2xl border border-amber-200 bg-amber-50/80 p-3 text-xs space-y-1">
+                            <p className="font-bold text-amber-900 flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                              <span>Dikembalikan 1 Tingkat oleh KADIV ({doc.reviewFeedback.reviewerName})</span>
+                            </p>
+                            <p className="text-slate-800">{doc.reviewFeedback.note}</p>
+                          </div>
+                        )}
+
                         {renderDualFileBar(doc)}
                         {renderReviewComments(doc)}
 
-                        {/* Revisi 5: Approver Inline Review & Edit Panel */}
                         {canApproveThis && isEditingThis && approverDraft && (
                           <form
                             onSubmit={(e) => void handleSaveApproverEdit(doc, e)}
                             className="rounded-2xl border border-[#0065A4]/25 bg-[#0065A4]/[0.04] p-4 space-y-3"
                           >
                             <p className="text-xs font-bold text-[#004E82]">
-                              Edit Konten &amp; Catatan Review Approver (KADEPT / KADIV — Unit {doc.unit})
+                              Edit Konten &amp; Catatan Review KADEP (Unit {doc.unit})
                             </p>
                             <div className="grid grid-cols-1 gap-2.5">
                               <div>
@@ -1508,7 +1591,7 @@ export const ApprovalQueueTab: React.FC = () => {
 
                             <div>
                               <label className="block text-[11px] font-semibold text-slate-700">
-                                Catatan / Alasan Revisi Approver (Tersimpan Permanen di Riwayat) *
+                                Catatan / Alasan Revisi (Tersimpan Permanen di Riwayat) *
                               </label>
                               <input
                                 type="text"
@@ -1537,7 +1620,7 @@ export const ApprovalQueueTab: React.FC = () => {
                                 className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#004E82] disabled:opacity-50"
                               >
                                 {savingApproverEdit ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                                <span>Simpan Revisi Approver</span>
+                                <span>Simpan Revisi</span>
                               </button>
                             </div>
                           </form>
@@ -1564,31 +1647,330 @@ export const ApprovalQueueTab: React.FC = () => {
                                       type: 'warning',
                                       title: 'Komentar Revisi Wajib Diisi',
                                       description:
-                                        'Tuliskan komentar perbaikan pada kolom catatan sebelum mengembalikan dokumen ke KANIT.',
+                                        'Tuliskan catatan perbaikan sebelum mengembalikan dokumen 1 tingkat ke KANIT.',
                                     });
                                     return;
                                   }
-                                  submitApproverDecision(doc.id, false, comment);
+                                  submitKadepDecision(doc.id, false, comment);
                                 }}
                                 className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-white px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 whitespace-nowrap"
                               >
                                 <XCircle className="w-3.5 h-3.5" />
-                                <span>Kembalikan (Perlu Revisi)</span>
+                                <span>Kembalikan ke KANIT</span>
                               </button>
                               <button
                                 type="button"
-                                onClick={() => submitApproverDecision(doc.id, true, notesByDoc[doc.id] ?? '')}
+                                onClick={() => submitKadepDecision(doc.id, true, notesByDoc[doc.id] ?? '')}
                                 className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#004E82] shadow-sm whitespace-nowrap"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Setujui Alur Kerja → Review QR</span>
+                                <span>Setujui KADEP → KADIV</span>
                               </button>
                             </div>
                           </div>
                         ) : (
                           <p className="text-xs text-slate-500 italic">
-                            Menunggu persetujuan alur kerja dari Approver KADEPT / KADIV wewenang Unit{' '}
-                            {doc.unit}.
+                            Menunggu persetujuan Kepala Departemen (KADEP) wewenang Unit {doc.unit}.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
+      )}
+
+      {/* TAHAP 2B: PERSETUJUAN KEPALA DIVISI (KADIV) */}
+      {showKadivSection && (
+      <section className="glass-panel overflow-hidden">
+        <div className="px-5 py-4 border-b border-cyan-200/70 flex flex-wrap items-center justify-between gap-2 bg-cyan-50/40">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">
+              Tahap 2B · Menunggu Persetujuan Kepala Divisi (KADIV)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              KADIV meninjau dokumen yang disetujui KADEP (atau diinput langsung oleh KADEP), meneruskan ke{' '}
+              <strong>Review Departemen QR</strong>, atau mengembalikan 1 tingkat dengan catatan wajib.
+            </p>
+          </div>
+          <span className="font-mono text-xs font-semibold text-cyan-800 tabular-nums">
+            {queues.kadivReview.length} dokumen
+          </span>
+        </div>
+
+        {queues.kadivReview.length === 0 ? (
+          <p className="px-5 py-7 text-center text-sm text-slate-500">
+            Tidak ada dokumen {selectedRegulationLabel} yang menunggu persetujuan KADIV saat ini.
+          </p>
+        ) : (
+          <div>
+            <div className="hidden lg:grid lg:grid-cols-12 gap-3 px-4 py-2.5 border-b border-slate-200/80 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+              <div className="col-span-2">Status</div>
+              <div className="col-span-4">Judul Dokumen</div>
+              <div className="col-span-2">Kode Dokumen</div>
+              <div className="col-span-1">Jenis</div>
+              <div className="col-span-1">Unit</div>
+              <div className="col-span-2 text-right">Aksi</div>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {queues.kadivReview.map((doc) => {
+                const canApproveThis = currentUser ? canApproveKadiv(currentUser, doc.unit) : false;
+                const isEditingThis = approverEditDocId === doc.id && approverDraft !== null;
+                const isRowOpen = expandedWorkflowDocId === doc.id;
+                const isReturnedFromQr = doc.workflowSubStatus === 'revisi_qr';
+                const returnLabel =
+                  doc.submittedByRole === 'kadep' ? 'Kembalikan ke Draft KADEP' : 'Kembalikan ke KADEP';
+                return (
+                  <div key={doc.id} className="bg-white/60">
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={isRowOpen}
+                      onClick={() => toggleWorkflowRow(doc.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleWorkflowRow(doc.id);
+                        }
+                      }}
+                      className={`px-4 py-3 cursor-pointer transition-colors hover:bg-cyan-50/50 ${
+                        isRowOpen ? 'bg-cyan-50/45' : ''
+                      }`}
+                    >
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-2 lg:gap-3 items-center text-xs">
+                        <div className="lg:col-span-2 flex items-center justify-between lg:justify-start gap-2">
+                          <span
+                            className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${
+                              isReturnedFromQr
+                                ? 'border-rose-300 bg-rose-50 text-rose-800'
+                                : 'border-cyan-300 bg-cyan-50 text-cyan-800'
+                            }`}
+                          >
+                            {isReturnedFromQr ? 'Revisi dari QR' : 'Menunggu KADIV'}
+                          </span>
+                          <span className="lg:hidden text-slate-400">
+                            {isRowOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                          </span>
+                        </div>
+                        <div className="lg:col-span-4 min-w-0">
+                          <p className="font-bold text-slate-900 line-clamp-1">{doc.title}</p>
+                          <p className="text-[11px] text-slate-500 lg:hidden font-mono mt-0.5 truncate">
+                            {doc.docNumber} · {getRegulationFolderLabel(doc.category)} · Unit {doc.unit}
+                          </p>
+                        </div>
+                        <div className="hidden lg:block lg:col-span-2 font-mono font-semibold text-[#0065A4] truncate">
+                          {doc.docNumber}
+                        </div>
+                        <div className="hidden lg:block lg:col-span-1 text-slate-700 font-medium truncate">
+                          {getRegulationFolderLabel(doc.category)}
+                        </div>
+                        <div className="hidden lg:block lg:col-span-1 text-slate-700 font-medium whitespace-nowrap">
+                          {doc.unit}
+                        </div>
+                        <div className="lg:col-span-2 flex items-center justify-end">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleWorkflowRow(doc.id);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm hover:opacity-95 transition-all whitespace-nowrap"
+                          >
+                            <span>{isRowOpen ? 'Tutup Detail' : canApproveThis ? 'Review KADIV' : 'Lihat Detail'}</span>
+                            {isRowOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {isRowOpen && (
+                      <div className="px-5 pb-5 pt-3 border-t border-cyan-200/70 bg-white/95 space-y-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                              <span className="font-mono font-bold text-slate-800">{doc.docNumber}</span>
+                              <span>·</span>
+                              <span>{doc.category}</span>
+                              <span>·</span>
+                              <span>Unit {doc.unit}</span>
+                              <span>·</span>
+                              <span className="font-mono">{doc.version}</span>
+                            </div>
+                            <h3 className="mt-1 text-base font-bold text-slate-900">{doc.title}</h3>
+                            <p className="mt-1 text-xs text-slate-600">{doc.description}</p>
+                            <p className="mt-1 text-xs text-emerald-700 font-medium">
+                              {doc.kadepApprovedBy
+                                ? `Disetujui KADEP: ${doc.kadepApprovedBy} (${formatWibDateTime(doc.kadepApprovedAt)})`
+                                : `Diinput oleh ${doc.createdBy} · Menunggu Persetujuan KADIV`}
+                            </p>
+                          </div>
+                          {canApproveThis && !isEditingThis && (
+                            <button
+                              type="button"
+                              onClick={() => openApproverEditor(doc)}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[#0065A4]/30 bg-[#0065A4]/10 px-3.5 py-1.5 text-xs font-semibold text-[#004E82] hover:bg-[#0065A4] hover:text-white transition-colors shrink-0"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Review &amp; Edit Konten</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {isReturnedFromQr && doc.reviewFeedback && (
+                          <div className="rounded-2xl border border-rose-200 bg-rose-50/80 p-3 text-xs space-y-1">
+                            <p className="font-bold text-rose-900 flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+                              <span>Dikembalikan 1 Tingkat oleh Departemen QR ({doc.reviewFeedback.reviewerName})</span>
+                            </p>
+                            <p className="text-slate-800">{doc.reviewFeedback.note}</p>
+                          </div>
+                        )}
+
+                        {renderDualFileBar(doc)}
+                        {renderReviewComments(doc)}
+
+                        {canApproveThis && isEditingThis && approverDraft && (
+                          <form
+                            onSubmit={(e) => void handleSaveApproverEdit(doc, e)}
+                            className="rounded-2xl border border-[#0065A4]/25 bg-[#0065A4]/[0.04] p-4 space-y-3"
+                          >
+                            <p className="text-xs font-bold text-[#004E82]">
+                              Edit Konten &amp; Catatan Review KADIV (Unit {doc.unit})
+                            </p>
+                            <div className="grid grid-cols-1 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700">Judul Dokumen</label>
+                                <input
+                                  type="text"
+                                  required
+                                  value={approverDraft.title}
+                                  onChange={(e) => setApproverDraft({ ...approverDraft, title: e.target.value })}
+                                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700">
+                                  Ringkasan / Ruang Lingkup
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  required
+                                  value={approverDraft.description}
+                                  onChange={(e) => setApproverDraft({ ...approverDraft, description: e.target.value })}
+                                  className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <label className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-[#0065A4] cursor-pointer">
+                                <FileUp className="w-3.5 h-3.5 text-[#0065A4]" />
+                                <span>{approverDraft.wordFileName || 'Unggah Revisi Word (.docx)'}</span>
+                                <input
+                                  type="file"
+                                  accept=".docx,.doc"
+                                  onChange={(e) => handleApproverFilePick('word', e)}
+                                  className="sr-only"
+                                />
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:border-[#00A63E] cursor-pointer">
+                                <FileUp className="w-3.5 h-3.5 text-[#00A63E]" />
+                                <span>{approverDraft.pdfFileName || 'Unggah Revisi PDF (.pdf)'}</span>
+                                <input
+                                  type="file"
+                                  accept=".pdf"
+                                  onChange={(e) => handleApproverFilePick('pdf', e)}
+                                  className="sr-only"
+                                />
+                              </label>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700">
+                                Catatan / Alasan Revisi (Tersimpan Permanen di Riwayat) *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={approverDraft.comment}
+                                onChange={(e) => setApproverDraft({ ...approverDraft, comment: e.target.value })}
+                                placeholder="Jelaskan koreksi atau penyesuaian yang dilakukan..."
+                                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                              />
+                            </div>
+
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setApproverEditDocId(null);
+                                  setApproverDraft(null);
+                                }}
+                                className="rounded-full border border-slate-200 bg-white px-4 py-1.5 text-xs font-semibold text-slate-700"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={savingApproverEdit}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#004E82] disabled:opacity-50"
+                              >
+                                {savingApproverEdit ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                                <span>Simpan Revisi</span>
+                              </button>
+                            </div>
+                          </form>
+                        )}
+
+                        {canApproveThis ? (
+                          <div className="pt-2 flex flex-col sm:flex-row sm:items-center gap-2.5 border-t border-slate-100">
+                            <input
+                              type="text"
+                              value={notesByDoc[doc.id] ?? ''}
+                              onChange={(e) =>
+                                setNotesByDoc((prev) => ({ ...prev, [doc.id]: e.target.value }))
+                              }
+                              placeholder="Catatan persetujuan / komentar revisi wajib bila mengembalikan 1 tingkat..."
+                              className="flex-1 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const comment = (notesByDoc[doc.id] ?? '').trim();
+                                  if (!comment) {
+                                    addToast({
+                                      type: 'warning',
+                                      title: 'Komentar Revisi Wajib Diisi',
+                                      description:
+                                        'Tuliskan catatan perbaikan sebelum mengembalikan dokumen 1 tingkat ke KADEP.',
+                                    });
+                                    return;
+                                  }
+                                  submitKadivDecision(doc.id, false, comment);
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-white px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 whitespace-nowrap"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                                <span>{returnLabel}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => submitKadivDecision(doc.id, true, notesByDoc[doc.id] ?? '')}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-[#0065A4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#004E82] shadow-sm whitespace-nowrap"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Setujui KADIV → Review QR</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-500 italic">
+                            Menunggu persetujuan Kepala Divisi (KADIV) wewenang Unit {doc.unit}.
                           </p>
                         )}
                       </div>
@@ -1727,8 +2109,11 @@ export const ApprovalQueueTab: React.FC = () => {
                                   <h3 className="mt-1 text-base font-bold text-slate-900">{doc.title}</h3>
                                   <p className="mt-1 text-xs text-slate-600">{doc.description}</p>
                                   <p className="mt-1 text-xs text-emerald-700 font-medium">
-                                    Disetujui Approver: {doc.approverWorkflowBy || doc.assignedApproverUnit} (
-                                    {formatWibDateTime(doc.approverWorkflowAt)})
+                                    {doc.kadivApprovedBy
+                                      ? `Disetujui KADIV: ${doc.kadivApprovedBy} (${formatWibDateTime(doc.kadivApprovedAt)})`
+                                      : doc.approverWorkflowBy
+                                      ? `Disetujui: ${doc.approverWorkflowBy} (${formatWibDateTime(doc.approverWorkflowAt)})`
+                                      : `Diinput oleh: ${doc.createdBy}`}
                                   </p>
                                 </div>
                                 {isAdminQr && !isEditingQrMeta && (
@@ -1909,12 +2294,12 @@ export const ApprovalQueueTab: React.FC = () => {
                                     </div>
                                   )}
 
-                                  {/* D. RIWAYAT PERUBAHAN (SPO only — Admin QR exclusive) */}
-                                  {doc.spoData && (
+                                  {/* D. RIWAYAT PERUBAHAN (SPO & Kebijakan — Admin QR exclusive) */}
+                                  {(doc.spoData || doc.kebijakanData) && (
                                     <div className="space-y-1.5 pt-2 border-t border-indigo-200/70">
                                       <div className="flex items-center justify-between gap-2">
                                         <span className="text-[11px] font-bold text-slate-700">
-                                          D. RIWAYAT PERUBAHAN (Otomatis Sinkron ke Preview, Word &amp; PDF · Khusus Admin QR)
+                                          RIWAYAT PERUBAHAN (Otomatis Sinkron ke Preview, Word &amp; PDF · Khusus Admin QR)
                                         </span>
                                         <button
                                           type="button"
@@ -2083,17 +2468,29 @@ export const ApprovalQueueTab: React.FC = () => {
                                     onChange={(e) =>
                                       setNotesByDoc((prev) => ({ ...prev, [doc.id]: e.target.value }))
                                     }
-                                    placeholder="Catatan koreksi / hasil review QR..."
+                                    placeholder="Catatan koreksi / hasil review QR (wajib diisi jika dikembalikan)..."
                                     className="flex-1 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs text-slate-900 focus:border-[#0065A4] focus:outline-none"
                                   />
                                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                                     <button
                                       type="button"
-                                      onClick={() => submitQrReview(doc.id, false, notesByDoc[doc.id] ?? '')}
+                                      onClick={() => {
+                                        const note = (notesByDoc[doc.id] ?? '').trim();
+                                        if (!note) {
+                                          addToast({
+                                            type: 'warning',
+                                            title: 'Catatan Revisi Wajib Diisi',
+                                            description:
+                                              'Mohon isi catatan koreksi sebelum mengembalikan dokumen 1 tingkat ke bawah.',
+                                          });
+                                          return;
+                                        }
+                                        submitQrReview(doc.id, false, note);
+                                      }}
                                       className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-white px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 whitespace-nowrap"
                                     >
                                       <XCircle className="w-3.5 h-3.5" />
-                                      <span>Kembalikan (Revisi QR)</span>
+                                      <span>Kembalikan 1 Tingkat (Revisi QR)</span>
                                     </button>
                                     <button
                                       type="button"
@@ -2163,7 +2560,7 @@ export const ApprovalQueueTab: React.FC = () => {
             <div className="divide-y divide-slate-100">
               {queues.readyToPrint.map((doc) => {
                 const policy = getDocumentWorkflowPolicy(doc.category);
-                const canUploadSigned = canInputForUnit(currentUser, doc.unit);
+                const canUploadSigned = canEditDocumentContent(currentUser, doc);
                 const isRowOpen = expandedWorkflowDocId === doc.id;
                 const uploadDraft = signedUploadByDoc[doc.id] ?? {
                   signedPdfFileName: '',
@@ -2612,7 +3009,7 @@ export const ApprovalQueueTab: React.FC = () => {
           (() => {
             const doc = activeStage5Doc;
             const policy = getDocumentWorkflowPolicy(doc.category);
-            const canManageUmand = isAdminQr || canInputForUnit(currentUser, doc.unit);
+            const canManageUmand = isAdminQr || canEditDocumentContent(currentUser, doc);
             const allRequiredSigsVerified = areAllManualSignaturesVerified(
               doc.manualSignatures,
               doc.category
@@ -3053,7 +3450,7 @@ export const ApprovalQueueTab: React.FC = () => {
                                 Unit Penerima Distribusi Salinan
                               </p>
                               <div className="flex flex-wrap gap-1.5">
-                                {HOSPITAL_UNITS.map((u) => {
+                                {allUnits.map((u) => {
                                   const active = ccList.includes(u);
                                   return (
                                     <button

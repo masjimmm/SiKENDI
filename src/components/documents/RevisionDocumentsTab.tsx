@@ -22,9 +22,12 @@ import { useAppStore } from '../../context/AppStore';
 import type { HospitalDocument, SpoCategoryType, SpoLevel } from '../../types/qr';
 import {
   buildTitleSyncedFileName,
-  canInputForUnit,
+  canApproveKadep,
+  canApproveKadiv,
+  canEditDocumentContent,
   getDocumentCategoryLabel,
   getDocumentWorkflowPolicy,
+  getInitialSubmissionStage,
   getRegulationFolderLabel,
 } from '../../utils/documentLogic';
 import {
@@ -33,6 +36,10 @@ import {
   triggerBlobDownload,
   triggerFileDownloadFromDataUrl,
 } from '../../utils/spoGenerator';
+import {
+  generateKebijakanDocxBlob,
+  generateKebijakanPdfDataUri,
+} from '../../utils/kebijakanGenerator';
 import { DocumentDetailModal } from './DocumentDetailModal';
 import { PdfPreviewModal } from './PdfPreviewModal';
 import { formatWibDateTime } from '../../utils/wibTime';
@@ -93,8 +100,13 @@ export const RevisionDocumentsTab: React.FC = () => {
   const revisionDocs = useMemo(() => {
     return visibleDocuments.filter(
       (doc) =>
-        doc.stage === 'draft' &&
-        (doc.workflowSubStatus === 'perlu_revisi' || doc.workflowSubStatus === 'revisi_qr')
+        (doc.stage === 'draft' &&
+          (doc.workflowSubStatus === 'perlu_revisi' ||
+            doc.workflowSubStatus === 'revisi_kadep' ||
+            doc.workflowSubStatus === 'revisi_kadiv' ||
+            doc.workflowSubStatus === 'revisi_qr')) ||
+        (doc.stage === 'kadep_review' && doc.workflowSubStatus === 'revisi_kadiv') ||
+        (doc.stage === 'kadiv_review' && doc.workflowSubStatus === 'revisi_qr')
     );
   }, [visibleDocuments]);
 
@@ -247,6 +259,11 @@ export const RevisionDocumentsTab: React.FC = () => {
       triggerBlobDownload(blob, fileName);
       return;
     }
+    if (doc.kebijakanData) {
+      const blob = await generateKebijakanDocxBlob(doc.kebijakanData);
+      triggerBlobDownload(blob, fileName);
+      return;
+    }
     addToast({
       type: 'warning',
       title: 'Berkas Word Belum Tersedia',
@@ -267,6 +284,11 @@ export const RevisionDocumentsTab: React.FC = () => {
     }
     if (doc.spoData) {
       const dataUri = await generateSpoPdfDataUri(doc.spoData);
+      triggerFileDownloadFromDataUrl(dataUri, fileName);
+      return;
+    }
+    if (doc.kebijakanData) {
+      const dataUri = await generateKebijakanPdfDataUri(doc.kebijakanData);
       triggerFileDownloadFromDataUrl(dataUri, fileName);
       return;
     }
@@ -415,11 +437,38 @@ export const RevisionDocumentsTab: React.FC = () => {
 
           <div className="divide-y divide-slate-100">
             {revisionDocs.map((doc) => {
-              const canRevise = canInputForUnit(currentUser, doc.unit);
+              const canRevise =
+                doc.stage === 'kadep_review'
+                  ? canApproveKadep(currentUser, doc.unit)
+                  : doc.stage === 'kadiv_review'
+                  ? canApproveKadiv(currentUser, doc.unit)
+                  : canEditDocumentContent(currentUser, doc);
               const isRowOpen = openRowDocId === doc.id;
               const isExpanded = expandedDocId === doc.id && formState !== null;
               const returnedByQr =
                 doc.workflowSubStatus === 'revisi_qr' || doc.reviewFeedback?.returnedBy === 'qr';
+              const returnedByKadiv =
+                doc.workflowSubStatus === 'revisi_kadiv' || doc.reviewFeedback?.returnedBy === 'kadiv';
+              const shortStatusLabel = returnedByQr
+                ? 'Revisi QR'
+                : returnedByKadiv
+                ? 'Revisi KADIV'
+                : 'Revisi KADEP';
+              const fullStatusLabel = returnedByQr
+                ? 'Revisi dari Departemen QR'
+                : returnedByKadiv
+                ? 'PERLU REVISI – KADIV'
+                : 'PERLU REVISI – KADEP';
+              const resubmitDestLabel =
+                doc.stage === 'kadiv_review' || returnedByQr
+                  ? 'Review Departemen QR'
+                  : doc.stage === 'kadep_review' || returnedByKadiv
+                  ? 'Persetujuan KADIV'
+                  : getInitialSubmissionStage(currentUser?.role ?? 'kanit') === 'qr_review'
+                  ? 'Review Departemen QR'
+                  : getInitialSubmissionStage(currentUser?.role ?? 'kanit') === 'kadiv_review'
+                  ? 'Persetujuan KADIV'
+                  : 'Persetujuan KADEP';
               const policy = getDocumentWorkflowPolicy(doc.category);
 
               return (
@@ -450,7 +499,7 @@ export const RevisionDocumentsTab: React.FC = () => {
                           }`}
                         >
                           <RotateCcw className="w-3 h-3 shrink-0" />
-                          <span>{returnedByQr ? 'Revisi QR' : 'Perlu Revisi'}</span>
+                          <span>{shortStatusLabel}</span>
                         </span>
                         <span className="lg:hidden text-slate-400">
                           {isRowOpen ? (
@@ -520,11 +569,7 @@ export const RevisionDocumentsTab: React.FC = () => {
                               }`}
                             >
                               <RotateCcw className="w-3 h-3" />
-                              <span>
-                                {returnedByQr
-                                  ? 'Revisi dari Departemen QR'
-                                  : 'PERLU REVISI – KADEPT/KADIV'}
-                              </span>
+                              <span>{fullStatusLabel}</span>
                             </span>
                             <span className="font-mono text-xs font-bold text-[#0065A4]">
                               {doc.docNumber}
@@ -613,8 +658,7 @@ export const RevisionDocumentsTab: React.FC = () => {
                       <span className="font-bold flex items-center gap-1.5 text-xs">
                         <MessageSquare className="w-4 h-4 shrink-0" />
                         <span>
-                          Catatan Pengembalian —{' '}
-                          {returnedByQr ? 'REVISI QR' : 'PERLU REVISI – KADEPT/KADIV'}
+                          Catatan Pengembalian — {fullStatusLabel}
                         </span>
                       </span>
                       <span className="rounded-full bg-white/90 border border-black/10 px-2.5 py-0.5 font-mono text-[11px] font-semibold">
@@ -632,9 +676,7 @@ export const RevisionDocumentsTab: React.FC = () => {
                       </div>
                       <div>
                         <span className="opacity-75">Status Revisi: </span>
-                        <strong>
-                          {returnedByQr ? 'Revisi Departemen QR' : 'PERLU REVISI – KADEPT/KADIV'}
-                        </strong>
+                        <strong>{fullStatusLabel}</strong>
                       </div>
                     </div>
                     <div className="rounded-xl border border-black/10 bg-white/90 px-3.5 py-2.5 text-xs text-slate-900 leading-relaxed whitespace-pre-wrap">
@@ -660,7 +702,7 @@ export const RevisionDocumentsTab: React.FC = () => {
                         </p>
                       </div>
                       <span className="rounded-full bg-[#0065A4]/10 px-3 py-1 text-[11px] font-semibold text-[#004E82]">
-                        Tujuan Pengajuan Ulang: {returnedByQr ? 'Review Departemen QR' : 'Approver (KADEPT/KADIV)'}
+                        Tujuan Pengajuan Ulang: {resubmitDestLabel}
                       </span>
                     </div>
 
@@ -984,9 +1026,14 @@ export const RevisionDocumentsTab: React.FC = () => {
                         )}
                         <span>
                           Simpan &amp; Ajukan Kembali ke{' '}
-                          {returnedByQr || currentUser?.role === 'approver'
+                          {returnedByQr ||
+                          currentUser?.role === 'kadiv' ||
+                          currentUser?.role === 'direktur' ||
+                          currentUser?.role === 'admin_qr'
                             ? 'Review QR'
-                            : 'Approver'}
+                            : currentUser?.role === 'kadep'
+                            ? 'Review Kadiv'
+                            : 'Review Kadep'}
                         </span>
                       </button>
                     </div>

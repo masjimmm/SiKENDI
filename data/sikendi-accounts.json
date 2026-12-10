@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-09T09:56:08.360Z",
+  "users": [
+    {
+      "id": "usr-qr-1",
+      "name": "dr. Hendra Wijaya, MARS",
+      "email": "admin.qr@mayapadahospital.com",
+      "role": "admin_qr",
+      "positionLevel": "admin_qr",
+      "title": "Kepala Departemen QR",
+      "unit": "QR",
+      "active": true,
+      "createdAt": "2024-02-01",
+      "serverPasswordHash": "scrypt$775f9f1960ae3badd20eb98582308384$7813c91f2a05a8038b988a6ac98ed8fb20154dcd782865ee82ae14cd54fa3c178eb27e520ec994c08e812a11926ad3f44b70fc7cc69c70d9b6a9a51fa6caf5ba"
+    },
+    {
+      "id": "usr-dir-1",
+      "name": "dr. Deasy Sugesty, MARS",
+      "email": "direktur@mayapadahospital.com",
+      "role": "direktur",
+      "positionLevel": "direktur",
+      "title": "Direktur Mayapada Hospital Kuningan",
+      "unit": "QR",
+      "active": true,
+      "createdAt": "2024-02-01",
+      "serverPasswordHash": "scrypt$6236e501b00e1b15c83223cbb6b43c3e$4a9a7fd28144775b029697c266496f8065f44139b5061f447cf87b345bb260a402770ecc16bd71f96a032be02f440d1c9110fd942c5590330b1a286c865c786b"
+    },
+    {
+      "id": "usr-app-kep",
+      "name": "Ns. Budi Santoso, M.Kep",
+      "email": "kadept.keperawatan@mayapadahospital.com",
+      "role": "kadep",
+      "positionLevel": "kadept",
+      "title": "Kadep Keperawatan & Layanan Kritis",
+      "unit": "Keperawatan",
+      "managedUnits": [
+        "Keperawatan",
+        "IGD",
+        "ICU"
+      ],
+      "active": true,
+      "createdAt": "2024-02-15",
+      "serverPasswordHash": "scrypt$ec386e91bef83981fa3b09e76b9c4b00$6ed404c965d828194125815d14d10c49adf0d3da8a11ef6853c4e2f232ff16e0b6a5ea662a94c743d123b678960403f5f90db2313b0acfe66a4ac537a8cfc6ec"
+    },
+    {
+      "id": "usr-app-ops",
+      "name": "Ir. Wahyu Prasetyo, MT",
+      "email": "kadept.operasional@mayapadahospital.com",
+      "role": "kadep",
+      "positionLevel": "kadept",
+      "title": "Kadep Operasional & Fasilitas",
+      "unit": "FMS/GA",
+      "managedUnits": [
+        "FMS/GA",
+        "FMS & GA",
+        "QR"
+      ],
+      "active": true,
+      "createdAt": "2024-03-05",
+      "serverPasswordHash": "scrypt$1476e02c79f638afc3b0630c1fd0e755$b4433993d2b440d426fbab204873984ceaac08d0dd174bda7c65f8288f39c4dbb868aae5c71b646f06c512d902a9e604c7df52e61ac9b88e90c260d9660326f3"
+    },
+    {
+      "id": "usr-app-far",
+      "name": "apt. Diah Permatasari, M.Farm",
+      "email": "kadiv.penunjang@mayapadahospital.com",
+      "role": "kadiv",
+      "positionLevel": "kadiv",
+      "title": "Kadiv Penunjang Medis & Layanan Klinis",
+      "unit": "Farmasi",
+      "managedUnits": [
+        "Farmasi",
+        "Laboratorium",
+        "Rekam Medis",
+        "Keperawatan",
+        "IGD",
+        "ICU",
+        "FMS/GA",
+        "FMS & GA"
+      ],
+      "active": true,
+      "createdAt": "2024-03-01",
+      "serverPasswordHash": "scrypt$6ae502379f559995d90b03b6bba9ea2a$8950dadc455b14941b2c1582f5925dc0bdf8276cc3aea0187536e348c1b2db8a04902ae3e007a5b2bfd991d91d9c5f52381d6e069bf9f01278887d28e3dcc762"
+    },
+    {
+      "id": "usr-igd-1",
+      "name": "Ns. Ratna Dewi, S.Kep",
+      "email": "kanit.igd@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit IGD",
+      "unit": "IGD",
+      "active": true,
+      "createdAt": "2024-03-10",
+      "serverPasswordHash": "scrypt$d3d931de17d6570542b17616a4a638c9$9472f3a4c6603798ec6e1beaa08221dbf62a03dbff7f5d4a4250cb7034e60f1f6dbd31ebc5ba77f7acac155863e30ceed9f01fd15983d19e73fe741dc68a22cc"
+    },
+    {
+      "id": "usr-icu-1",
+      "name": "dr. Bagus Prasetyo, Sp.An-TI",
+      "email": "kanit.icu@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit ICU",
+      "unit": "ICU",
+      "active": true,
+      "createdAt": "2024-03-12",
+      "serverPasswordHash": "scrypt$04cd7df4e3d9d6ae4ae690da495ac9d6$8426231b38303cc32d564f94e6714ae28b5a037eb4f3420f271ef03d2c5205281839772d90a4814c89f411803c66e5b6f67e5a23ba2ec8dcb21f2285939369b5"
+    },
+    {
+      "id": "usr-far-1",
+      "name": "apt. Rina Kartika, S.Farm",
+      "email": "kanit.farmasi@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit Farmasi",
+      "unit": "Farmasi",
+      "active": true,
+      "createdAt": "2024-04-02",
+      "serverPasswordHash": "scrypt$8b0779991a9afd510f41b64f6113441b$6f0e406c6b13c6db830900aee00ce52f5b55bf8e70f90964fd214f1d9298f5fa46ec9bba523e79ec83b0c44c10368d57cd6b3a1ef31870c955c849f36f3ed5db"
+    },
+    {
+      "id": "usr-kep-1",
+      "name": "Ns. Siti Rahma, S.Kep",
+      "email": "kanit.keperawatan@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit Keperawatan Rawat Inap",
+      "unit": "Keperawatan",
+      "active": true,
+      "createdAt": "2024-04-15",
+      "serverPasswordHash": "scrypt$ff077d1a254aff8d8f5cdeada1307a2a$182a6877783b11a884f09b311004ba54e5ce3635dd1b654b1546f1d432465bbd989c22ac6b659430b21bf9556be1cafc901580d4de1cd0d045c59582e5f88bcc"
+    },
+    {
+      "id": "usr-fms-1",
+      "name": "Ir. Andi Nugroho, MT",
+      "email": "kanit.fms@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit FMS/GA",
+      "unit": "FMS/GA",
+      "active": true,
+      "createdAt": "2024-05-01",
+      "serverPasswordHash": "scrypt$1f9f57ad601dd507018304babc4992f1$1f2e368a10832aeea3e3650a5003484494ae8409b045a86cf5e202bdcd87d7748fb5c0e603155e6aabe9a0145ff1d8492bbdb483574f4bedea262ee3fb703ea4"
+    },
+    {
+      "id": "usr-rm-1",
+      "name": "Rina Oktaviani, A.Md.RMIK",
+      "email": "kanit.rm@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit Rekam Medis",
+      "unit": "Rekam Medis",
+      "active": true,
+      "createdAt": "2024-05-10",
+      "serverPasswordHash": "scrypt$2e1e8ae15eb4f92e0c0001ac8f336510$9e1117eed6a253ab55fac3e67672bbb9a079643cb6f01c5a6487c7e55aa46f7ea30624fa982120cba90c6fe47b2bc4868b7f6bf1e41442bf3e274df7a762a357"
+    },
+    {
+      "id": "usr-lab-1",
+      "name": "dr. Yulia Hartono, Sp.PK",
+      "email": "kanit.lab@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "kanit",
+      "title": "Kanit Laboratorium",
+      "unit": "Laboratorium",
+      "active": true,
+      "createdAt": "2024-05-20",
+      "serverPasswordHash": "scrypt$1dacb769670b2f5e279b10c0ce75fbb7$d803cf55e1d43caeb753791ca4ff60c183fdc353986ed01e6aacd4bf817b7e401f0d330d45b2803f2fd39e9b179abe3820d68c5092e0e82ab7c4c39cb428e8bd"
+    },
+    {
+      "id": "usr-stf-igd",
+      "name": "Ns. Dimas Pratama, S.Kep",
+      "email": "staff.igd@mayapadahospital.com",
+      "role": "kanit",
+      "positionLevel": "staff",
+      "title": "Perawat Pelaksana IGD",
+      "unit": "IGD",
+      "active": true,
+      "createdAt": "2025-01-10",
+      "serverPasswordHash": "scrypt$11cc69ab7bc863d606c0de18a6a83047$0f448a5c55433f4465adfaa36a04377d9b02a1e31bbd3b1083878427f5da9447c0a5c143b353e18c673c068f6fdab65513e9e049a5bf18cfeb348bd0b6f78691"
+    }
+  ]
+}

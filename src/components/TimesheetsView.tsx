@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useAppStore } from '../context/AppStore';
-import { HOSPITAL_UNITS, type HospitalDocument, type HospitalUnit } from '../types/qr';
+import { type HospitalDocument, type HospitalUnit } from '../types/qr';
 import { analyzeDocumentHealth, incrementVersion } from '../utils/documentLogic';
 import { useServerWibClock } from '../hooks/useServerWibClock';
 import { formatWibDateOnly, formatWibDateTime, getWibDateKey } from '../utils/wibTime';
@@ -41,6 +41,7 @@ export const TimesheetsView: React.FC = () => {
     currentUser,
     documents,
     users,
+    allUnits,
     reminders,
     sendReminderEmail,
     runPeriodicEvaluation,
@@ -118,11 +119,11 @@ export const TimesheetsView: React.FC = () => {
   }, [monitored]);
 
   const unitExpiryGroups = useMemo(() => {
-    return HOSPITAL_UNITS.map((unit) => {
+    return allUnits.map((unit) => {
       const items = monitored.filter((m) => m.doc.unit === unit && m.bucket !== 'berlaku');
       return { unit, count: items.length };
     }).filter((g) => g.count > 0);
-  }, [monitored]);
+  }, [monitored, allUnits]);
 
   const filteredRows = useMemo(() => {
     return monitored.filter(({ doc, bucket }) => {
@@ -504,7 +505,7 @@ export const TimesheetsView: React.FC = () => {
               <div className="rounded-2xl border border-[#0065A4]/15 bg-[#F0F6FC]/70 p-4 text-xs text-slate-700 space-y-2 leading-relaxed">
                 <p>Yth. Kepala Unit {reminderModalDoc.doc.unit},</p>
                 <p>
-                  Melalui sistem QR Portal Mayapada Hospital Kuningan (MHKN), kami menginformasikan bahwa dokumen{' '}
+                  Melalui sistem SiKENDI Mayapada Hospital Kuningan (MHKN), kami menginformasikan bahwa dokumen{' '}
                   <strong>
                     {reminderModalDoc.doc.docNumber} — {reminderModalDoc.doc.title}
                   </strong>{' '}

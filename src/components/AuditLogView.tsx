@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../context/AppStore';
 import {
-  HOSPITAL_UNITS,
   type AuditActionType,
   type DocumentAuditEntry,
   type HospitalUnit,
@@ -85,7 +84,7 @@ interface GroupedDocumentAudit {
 }
 
 export const AuditLogView: React.FC = () => {
-  const { currentUser, documents, auditLogs, addToast } = useAppStore();
+  const { currentUser, documents, auditLogs, allUnits, addToast } = useAppStore();
   const [activeTab, setActiveTab] = useState<'visits' | 'activity'>('visits');
   const [visitQuery, setVisitQuery] = useState('');
   const [visitUnitFilter, setVisitUnitFilter] = useState<string>('ALL');
@@ -105,7 +104,7 @@ export const AuditLogView: React.FC = () => {
   );
 
   const availableVisitUnits = useMemo(() => {
-    const unitSet = new Set<string>(HOSPITAL_UNITS);
+    const unitSet = new Set<string>(allUnits);
     let hasUnknown = false;
     for (const row of allVisitedDocuments) {
       for (const u of row.accessingUnits) {
@@ -124,7 +123,7 @@ export const AuditLogView: React.FC = () => {
       list.push(UNKNOWN_VISIT_UNIT_LABEL);
     }
     return list;
-  }, [allVisitedDocuments]);
+  }, [allVisitedDocuments, allUnits]);
 
   const filteredVisits = useMemo(
     () =>
@@ -818,7 +817,7 @@ export const AuditLogView: React.FC = () => {
               className="rounded-full border border-white/90 bg-white/80 px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 focus:border-[#0065A4] focus:outline-none"
             >
               <option value="ALL">Semua Unit</option>
-              {HOSPITAL_UNITS.map((u) => (
+              {allUnits.map((u) => (
                 <option key={u} value={u}>
                   Unit {u}
                 </option>

@@ -34,7 +34,9 @@ import {
   getAllowedInputUnits,
   getDocumentCategoryLabel,
   getDocumentWorkflowPolicy,
+  getInitialSubmissionStage,
   getNextDocumentNumber,
+  getRoleDisplayLabel,
 } from '../../utils/documentLogic';
 import { downloadOfficialTemplateDocx } from '../../utils/officialTemplateDocxGenerator';
 import {
@@ -44,18 +46,24 @@ import {
   type WordToPdfVerification,
 } from '../../utils/wordToPdfConverter';
 import { SpoBuilderForm } from './SpoBuilderForm';
+import { KebijakanBuilderForm } from './KebijakanBuilderForm';
 import { SyncedPdfPreviewPane } from './SyncedPdfPreviewPane';
 import { getServerSyncedNow } from '../../hooks/useServerWibClock';
 import { getWibDateKey } from '../../utils/wibTime';
 
 export const DocumentInputTab: React.FC = () => {
-  const { currentUser, users, documents, createDocument, jumpToDocuments, addToast } = useAppStore();
+  const { currentUser, users, documents, allUnits, createDocument, jumpToDocuments, addToast } = useAppStore();
 
   const canCreate = canCreateRegulation(currentUser);
   const canEditExpiry = canManageExpiryDate(currentUser);
   const canEditDocNumber = canManageDocNumber(currentUser);
-  const isApproverUser = currentUser?.role === 'approver';
-  const allowedUnits = useMemo(() => getAllowedInputUnits(currentUser), [currentUser]);
+  const initialStage = currentUser ? getInitialSubmissionStage(currentUser) : 'kadep_review';
+  const isDirectToQr = initialStage === 'qr_review';
+  const isDirectToKadiv = initialStage === 'kadiv_review';
+  const allowedUnits = useMemo(
+    () => getAllowedInputUnits(currentUser, allUnits),
+    [currentUser, allUnits]
+  );
 
   const [selectedUnit, setSelectedUnit] = useState<HospitalUnit>(
     allowedUnits[0] ?? currentUser?.unit ?? 'IGD'
@@ -74,13 +82,17 @@ export const DocumentInputTab: React.FC = () => {
   const unitApprover = useMemo(
     () =>
       users.find(
-        (u) => u.role === 'approver' && u.active && canApproveForUnit(u, effectiveUnit)
+        (u) =>
+          (u.role === 'kadep' || u.role === 'kadiv') &&
+          u.active &&
+          canApproveForUnit(u, effectiveUnit)
       ),
     [users, effectiveUnit]
   );
 
   const [category, setCategory] = useState<DocumentCategory>('SPO');
   const [spoInputMode, setSpoInputMode] = useState<'builder' | 'migrasi'>('builder');
+  const [kebijakanInputMode, setKebijakanInputMode] = useState<'builder' | 'upload'>('builder');
   const [nonSpoInputType, setNonSpoInputType] = useState<'baru' | 'migrasi'>('baru');
   const [pedomanSubcategory, setPedomanSubcategory] =
     useState<PedomanSubcategory>('Pedoman Pelayanan');
@@ -213,8 +225,8 @@ export const DocumentInputTab: React.FC = () => {
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
               Sesuai tata kelola pengendalian dokumen Mayapada Hospital Kuningan (MHKN), penginputan
               dokumen regulasi dilakukan oleh{' '}
-              <strong className="text-slate-900">Admin QR, Approver (KADEPT/KADIV), atau Kepala Unit (KANIT)</strong>.
-              Akun staf non-KANIT hanya dapat melihat dan mencari dokumen regulasi yang telah dirilis.
+              <strong className="text-slate-900">Admin QR, Direktur, Kadiv, Kadep, atau Kepala Unit (Kanit)</strong>.
+              Akun staf non-Kanit hanya dapat melihat dan mencari dokumen regulasi yang telah dirilis.
             </p>
           </div>
         </div>
@@ -621,16 +633,11 @@ export const DocumentInputTab: React.FC = () => {
     );
   };
 
-  const roleBadgeLabel =
-    currentUser?.role === 'admin_qr'
-      ? 'Admin QR'
-      : currentUser?.role === 'approver'
-      ? 'Approver (KADEPT / KADIV)'
-      : 'Kepala Unit (KANIT)';
+  const roleBadgeLabel = currentUser ? getRoleDisplayLabel(currentUser.role) : 'Kepala Unit (Kanit)';
 
   return (
     <div className="w-full max-w-5xl min-w-0 space-y-6">
-      {/* Category Selector & Unit Ownership Bar (Identical across Admin QR, Approver, KANIT) */}
+      {/* Category Selector & Unit Ownership Bar */}
       <section className="glass-panel p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
           <div>
@@ -639,14 +646,14 @@ export const DocumentInputTab: React.FC = () => {
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Akun Aktif: <strong className="text-slate-700">{currentUser?.name}</strong> ({roleBadgeLabel}).
-              {currentUser?.role === 'approver' && (
+              {(currentUser?.role === 'kadep' || currentUser?.role === 'kadiv') && (
                 <>
                   {' '}
-                  Wewenang input unit bawahan:{' '}
+                  Wewenang input unit binaan:{' '}
                   <strong className="text-[#0065A4]">{allowedUnits.join(', ')}</strong>.
                 </>
               )}
-              {' '}Seluruh kategori dokumen tetap mengikuti alur review &amp; pengesahan resmi MHKN.
+              {' '}Seluruh kategori dokumen mengikuti proses persetujuan berjenjang resmi MHKN.
             </p>
           </div>
 
@@ -704,7 +711,7 @@ export const DocumentInputTab: React.FC = () => {
           })}
         </div>
 
-        {/* SPO-specific 2-mode switch: SPO Baru vs SPO Migrasi */}
+        {/* SPO & Kebijakan 2-mode switch: Form Builder vs Upload Migrasi */}
         {category === 'SPO' ? (
           <div className="pt-2 flex flex-wrap items-center gap-2">
             <button
@@ -738,6 +745,39 @@ export const DocumentInputTab: React.FC = () => {
               <span>SPO Migrasi (Upload Dokumen SPO Lama)</span>
             </button>
           </div>
+        ) : category === 'Kebijakan' ? (
+          <div className="pt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setKebijakanInputMode('builder');
+                setFormError('');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold border transition-all ${
+                kebijakanInputMode === 'builder'
+                  ? 'bg-[#00A63E]/12 text-[#007E2E] border-[#00A63E]/30'
+                  : 'bg-white/75 text-slate-600 border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Formulir Kebijakan Resmi (Otomatis Word &amp; PDF)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setKebijakanInputMode('upload');
+                setFormError('');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold border transition-all ${
+                kebijakanInputMode === 'upload'
+                  ? 'bg-[#0065A4]/12 text-[#004E82] border-[#0065A4]/30'
+                  : 'bg-white/75 text-slate-600 border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>Upload / Migrasi Kebijakan Lama</span>
+            </button>
+          </div>
         ) : (
           <div className="rounded-2xl border border-[#0065A4]/15 bg-[#F0F6FC]/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
             <div className="flex items-center gap-2">
@@ -753,9 +793,14 @@ export const DocumentInputTab: React.FC = () => {
         )}
       </section>
 
-      {/* MODE A: DIRECT SPO BUILDER (SPO BARU — Unchanged) */}
+      {/* MODE A: DIRECT SPO BUILDER (SPO BARU) */}
       {category === 'SPO' && spoInputMode === 'builder' && (
         <SpoBuilderForm selectedUnit={effectiveUnit} />
+      )}
+
+      {/* MODE A2: DIRECT KEBIJAKAN BUILDER (KEBIJAKAN BARU) */}
+      {category === 'Kebijakan' && kebijakanInputMode === 'builder' && (
+        <KebijakanBuilderForm selectedUnit={effectiveUnit} />
       )}
 
       {/* MODE B: SPO MIGRASI (Unchanged flow + Synced Word->PDF Preview) */}
@@ -996,13 +1041,14 @@ export const DocumentInputTab: React.FC = () => {
             {renderSyncedPdfPreviewPanel()}
           </div>
 
-          {isApproverUser && (
+          {(isDirectToQr || isDirectToKadiv) && (
             <div className="rounded-2xl border border-[#0065A4]/20 bg-[#F0F6FC]/80 px-4 py-2.5 flex items-center gap-2 text-xs text-[#004E82]">
               <Info className="w-4 h-4 shrink-0 text-[#0065A4]" />
               <span>
-                Anda menginput menggunakan akun <strong>Approver (KADEPT / KADIV)</strong>. Dokumen
-                akan langsung masuk ke tahap <strong>Review QR / Admin</strong> tanpa melewati
-                review KADEPT/KADIV ulang.
+                Anda menginput menggunakan akun <strong>{roleBadgeLabel}</strong>. Dokumen
+                akan langsung masuk ke tahap{' '}
+                <strong>{isDirectToQr ? 'Review QR / Admin' : 'Persetujuan Kadiv'}</strong> sesuai
+                hierarki proses persetujuan.
               </span>
             </div>
           )}
@@ -1031,14 +1077,20 @@ export const DocumentInputTab: React.FC = () => {
               className="btn-shimmer inline-flex items-center gap-2 rounded-full bg-gradient-to-r from-[#0065A4] to-[#00A63E] px-6 py-2.5 text-sm font-semibold text-white hover:opacity-95 shadow-[0_10px_24px_rgba(0,101,164,0.28)] transition-all whitespace-nowrap"
             >
               <Send className="w-4 h-4" />
-              <span>{isApproverUser ? 'Kirim SPO Langsung ke Review QR' : 'Ajukan SPO Migrasi'}</span>
+              <span>
+                {isDirectToQr
+                  ? 'Kirim SPO Langsung ke Review QR'
+                  : isDirectToKadiv
+                  ? 'Ajukan SPO ke Kadiv'
+                  : 'Ajukan SPO ke Kadep'}
+              </span>
             </button>
           </div>
         </section>
       )}
 
       {/* MODE C: NON-SPO FORM (Metadata Umum + Upload Word & Upload PDF side-by-side + Synced PDF Preview) */}
-      {category !== 'SPO' && (
+      {category !== 'SPO' && !(category === 'Kebijakan' && kebijakanInputMode === 'builder') && (
         <section className="glass-panel p-5 sm:p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
             <div>
@@ -1450,13 +1502,14 @@ export const DocumentInputTab: React.FC = () => {
             {renderSyncedPdfPreviewPanel()}
           </div>
 
-          {isApproverUser && (
+          {(isDirectToQr || isDirectToKadiv) && (
             <div className="rounded-2xl border border-[#0065A4]/20 bg-[#F0F6FC]/80 px-4 py-2.5 flex items-center gap-2 text-xs text-[#004E82]">
               <Info className="w-4 h-4 shrink-0 text-[#0065A4]" />
               <span>
-                Anda menginput menggunakan akun <strong>Approver (KADEPT / KADIV)</strong>. Dokumen
-                akan langsung masuk ke tahap <strong>Review QR / Admin</strong> tanpa melewati
-                review KADEPT/KADIV ulang.
+                Anda menginput menggunakan akun <strong>{roleBadgeLabel}</strong>. Dokumen
+                akan langsung masuk ke tahap{' '}
+                <strong>{isDirectToQr ? 'Review QR / Admin' : 'Persetujuan Kadiv'}</strong> sesuai
+                hierarki proses persetujuan.
               </span>
             </div>
           )}
@@ -1486,9 +1539,11 @@ export const DocumentInputTab: React.FC = () => {
             >
               <Send className="w-4 h-4" />
               <span>
-                {isApproverUser
+                {isDirectToQr
                   ? `Kirim ${categoryLabel} ke Review QR`
-                  : `Simpan & Ajukan ${categoryLabel}`}
+                  : isDirectToKadiv
+                  ? `Ajukan ${categoryLabel} ke Kadiv`
+                  : `Ajukan ${categoryLabel} ke Kadep`}
               </span>
             </button>
           </div>

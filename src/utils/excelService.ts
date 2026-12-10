@@ -9,8 +9,9 @@ import { analyzeDocumentHealth } from './documentLogic';
 import { formatWibDateOnly, formatWibDateTime, getWibParts } from './wibTime';
 
 const STAGE_LABELS: Record<LifecycleStage, string> = {
-  draft: 'Tahap 1 · Penyusunan / Revisi KANIT',
-  approver_review: 'Tahap 2 · Menunggu Persetujuan KADEPT/KADIV',
+  draft: 'Tahap 1 · Penyusunan / Revisi Unit',
+  kadep_review: 'Tahap 2A · Menunggu Persetujuan Kadep',
+  kadiv_review: 'Tahap 2B · Menunggu Persetujuan Kadiv',
   qr_review: 'Tahap 3 · Review Departemen QR',
   ready_to_print: 'Tahap 4 · Disetujui QR – Siap Dicetak',
   pending_verification: 'Tahap 5 · Menunggu Verifikasi Dokumen Bertanda Tangan',
@@ -177,7 +178,7 @@ export function buildDocumentsExcelWorkbook(
   workbook.Props = {
     Title: `Daftar Dokumen Terkendali MHKN (${scopeLabel})`,
     Subject: 'Laporan Manajemen Dokumen Quality & Risk',
-    Author: 'QR Portal — Mayapada Hospital Kuningan (MHKN)',
+    Author: 'SiKENDI — Sistem Kendali Dokumen Terintegrasi (MHKN)',
     CreatedDate: referenceDate,
   };
 
@@ -279,7 +280,7 @@ export function buildAuditLogsExcelWorkbook(
   workbook.Props = {
     Title: 'Document Audit Trail — Mayapada Hospital Kuningan (MHKN)',
     Subject: 'Jejak Audit Kepatuhan Dokumen Rumah Sakit',
-    Author: 'QR Portal — Mayapada Hospital Kuningan (MHKN)',
+    Author: 'SiKENDI — Sistem Kendali Dokumen Terintegrasi (MHKN)',
     CreatedDate: referenceDate,
   };
 

@@ -184,8 +184,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
         id: 'nav-proj-training',
         module: 'project',
         title: 'Project · Training dari QR',
-        subtitle: 'Jadwal pelatihan mutu dan keselamatan pasien',
-        keywords: 'project training pelatihan diklat qr',
+        subtitle: 'Jadwal pelatihan pengendalian dokumen dan sosialisasi regulasi',
+        keywords: 'project training pelatihan diklat pengendalian dokumen',
         icon: GraduationCap,
         onSelect: () => jumpToProject('training'),
       },
@@ -202,8 +202,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
         id: 'nav-accounts',
         module: 'accounts',
         title: 'Daftar Akun & Hak Akses RBAC',
-        subtitle: 'Kelola akun Admin QR, Approver (KADEPT/KADIV), dan User Unit',
-        keywords: 'akun user karyawan rbac role login',
+        subtitle: 'Kelola akun Admin QR, Kanit, Kadep, Kadiv, Direktur & Master Unit',
+        keywords: 'akun user karyawan rbac role login kanit kadep kadiv direktur',
         icon: Users,
         onSelect: () => setActiveModule('accounts'),
       },
@@ -409,7 +409,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({ open, 
       className="fixed inset-0 z-50 flex items-start justify-center bg-[#003254]/25 backdrop-blur-md px-4 pt-12 sm:pt-20 pb-6"
       role="dialog"
       aria-modal="true"
-      aria-label="Pencarian Cepat Global QR Portal MHKN"
+      aria-label="Pencarian Cepat Global SiKENDI MHKN"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

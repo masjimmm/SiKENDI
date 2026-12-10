@@ -25,7 +25,6 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../context/AppStore';
 import {
-  HOSPITAL_UNITS,
   type DocumentCategory,
   type HospitalDocument,
   type HospitalUnit,
@@ -47,6 +46,10 @@ import {
   triggerBlobDownload,
   triggerFileDownloadFromDataUrl,
 } from '../../utils/spoGenerator';
+import {
+  generateKebijakanDocxBlob,
+  generateKebijakanPdfDataUri,
+} from '../../utils/kebijakanGenerator';
 import { DocumentDetailModal } from './DocumentDetailModal';
 import { PdfPreviewModal } from './PdfPreviewModal';
 import { useServerWibClock } from '../../hooks/useServerWibClock';
@@ -70,6 +73,7 @@ type UnitViewMode = 'grid' | 'all_units' | HospitalUnit;
 export const DocumentFilesTab: React.FC = () => {
   const {
     visibleDocuments,
+    allUnits,
     currentUser,
     filesPreset,
     setFilesPreset,
@@ -150,7 +154,7 @@ export const DocumentFilesTab: React.FC = () => {
   // Per-unit overview metrics for the Unit Folder Grid
   const unitDirectoryCards = useMemo(() => {
     const refDate = new Date(`${wibDateKey}T05:00:00.000Z`);
-    return HOSPITAL_UNITS.map((unit) => {
+    return allUnits.map((unit) => {
       const unitDocs = visibleDocuments.filter((d) => d.unit === unit);
       let activeCount = 0;
       let warningCount = 0;
@@ -177,7 +181,7 @@ export const DocumentFilesTab: React.FC = () => {
         populatedCategoryCount: populatedCategories.size,
       };
     });
-  }, [visibleDocuments, wibDateKey]);
+  }, [allUnits, visibleDocuments, wibDateKey]);
 
   // Documents scoped to current unit (or all units when viewing combined list)
   const scopedUnitDocs = useMemo(() => {
@@ -278,6 +282,11 @@ export const DocumentFilesTab: React.FC = () => {
       triggerBlobDownload(blob, fileName);
       return;
     }
+    if (doc.kebijakanData) {
+      const blob = await generateKebijakanDocxBlob(doc.kebijakanData);
+      triggerBlobDownload(blob, fileName);
+      return;
+    }
     addToast({
       type: 'warning',
       title: 'File Word Belum Tersedia',
@@ -312,6 +321,12 @@ export const DocumentFilesTab: React.FC = () => {
     if (doc.spoData) {
       recordDocumentAccess(doc.id, 'download');
       const dataUri = await generateSpoPdfDataUri(doc.spoData);
+      triggerFileDownloadFromDataUrl(dataUri, fileName);
+      return;
+    }
+    if (doc.kebijakanData) {
+      recordDocumentAccess(doc.id, 'download');
+      const dataUri = await generateKebijakanPdfDataUri(doc.kebijakanData);
       triggerFileDownloadFromDataUrl(dataUri, fileName);
       return;
     }
@@ -417,9 +432,13 @@ export const DocumentFilesTab: React.FC = () => {
                     <strong className="text-[#0065A4]">
                       Input Dokumen, Review, Verifikasi &amp; Pemberian Copy (Semua Unit)
                     </strong>
-                  ) : currentUser.role === 'approver' ? (
+                  ) : currentUser.role === 'direktur' ? (
+                    <strong className="text-[#004E82]">
+                      Monitoring Seluruh Dokumen Semua Unit (Read-Only) &amp; Input Dokumen Langsung ke Review QR
+                    </strong>
+                  ) : currentUser.role === 'kadiv' || currentUser.role === 'kadep' ? (
                     <strong className="text-[#008532]">
-                      Input &amp; Approver Unit:{' '}
+                      Input &amp; Persetujuan {currentUser.role === 'kadiv' ? 'KADIV' : 'KADEP'} Unit:{' '}
                       {(currentUser.managedUnits ?? [currentUser.unit]).join(', ')}
                     </strong>
                   ) : canCreate ? (
@@ -605,7 +624,7 @@ export const DocumentFilesTab: React.FC = () => {
 
             {/* Quick Unit Switcher Pills */}
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 border-t border-slate-200/60">
-              {HOSPITAL_UNITS.map((u) => {
+              {allUnits.map((u) => {
                 const isCurrent = activeUnit === u;
                 const count = visibleDocuments.filter((d) => d.unit === u).length;
                 return (

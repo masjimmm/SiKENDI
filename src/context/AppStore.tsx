@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AccreditationItem,
   AuditActionType,
@@ -10,11 +10,13 @@ import type {
   EmailReminderLog,
   HospitalDocument,
   HospitalUnit,
+  KebijakanDocumentData,
   LifecycleStage,
   MainModule,
   ManualSignatureStatus,
   ManualSignerKey,
   NotificationSeverity,
+  PokjaFileRecord,
   ProjectSubTab,
   QrTraining,
   ReviewCommentEntry,
@@ -26,6 +28,7 @@ import type {
   UmandEvidenceCategory,
   UmandPdfAttachment,
   UmandRecord,
+  UnitMasterEntry,
   UserAccount,
   UserPositionLevel,
   UserRole,
@@ -33,6 +36,11 @@ import type {
   WorkflowEventType,
   WorkflowSubStatus,
 } from '../types/qr';
+import {
+  DEFAULT_MASTER_UNITS,
+  MASTER_UNITS_SCHEMA_VERSION,
+  getAllAvailableUnits,
+} from '../data/masterData';
 import {
   createSeedAccreditation,
   createSeedAuditLogs,
@@ -50,22 +58,30 @@ import {
   buildTitleSyncedFileName,
   canAccessModule,
   canApproveForUnit,
+  canApproveKadep,
+  canApproveKadiv,
   canCreateRegulation,
   canFinalizeDocumentRelease,
   canInputForUnit,
   canManageCopyStamps,
   canManageDocNumber,
   canManageExpiryDate,
+  canManageMasterUnits,
+  canManageRevisionHistory,
   canViewDocument,
   createDefaultManualSignatures,
   extractSequenceFromDocNumber,
   getDocumentCategoryLabel,
   getDocumentWorkflowPolicy,
+  getInitialSubmissionStage,
   getNextDocumentNumber,
+  getReturnTargetStage,
+  getRoleDisplayLabel,
   hasCompleteDraftFilePair,
   isDuplicateDocumentNumber,
   isValidNotulenPdfFileName,
   migrateLegacyStage,
+  normalizeUserRole,
   validateStageTransition,
 } from '../utils/documentLogic';
 import {
@@ -80,6 +96,7 @@ import {
 } from '../utils/ccStampService';
 import {
   buildDocFileVaultKey,
+  buildPokjaFileVaultKey,
   buildRevisionVaultKey,
   buildUmandEvidenceVaultKey,
   buildUmandNotulenVaultKey,
@@ -99,11 +116,23 @@ import {
   blobToBase64DataUrl,
   generateSpoDocxBlob,
   generateSpoPdfDataUri,
-  sanitizeFileSlug,
   triggerFileDownloadFromDataUrl,
 } from '../utils/spoGenerator';
+import {
+  generateKebijakanDocxBlob,
+  generateKebijakanPdfDataUri,
+} from '../utils/kebijakanGenerator';
 import { getServerSyncedNow } from '../hooks/useServerWibClock';
 import { getWibDateKey, nowUtcIso } from '../utils/wibTime';
+import {
+  ACCOUNTS_STORAGE_KEY,
+  mergeServerAccountsWithLocal,
+  normalizeCanonicalUserProfile,
+  propagateUserIdentityChange,
+  readDedicatedAccountsStorage,
+  upgradeMasterUnitsIfNeeded,
+  writeDedicatedAccountsStorage,
+} from '../utils/accountSync';
 
 const currentUtcTimestamp = (): string => nowUtcIso(getServerSyncedNow());
 const currentWibToday = (): string => getWibDateKey(getServerSyncedNow());
@@ -124,6 +153,9 @@ export type DocBinarySlot =
 interface PersistedState {
   users: UserAccount[];
   documents: HospitalDocument[];
+  masterUnits: UnitMasterEntry[];
+  masterUnitsVersion?: number;
+  pokjaFiles: PokjaFileRecord[];
   umands: UmandRecord[];
   accreditation: AccreditationItem[];
   trainings: QrTraining[];
@@ -167,6 +199,7 @@ export interface CreateDocumentInput {
   programPicName?: string;
   saveAsDraft?: boolean;
   spoData?: SpoDocumentData;
+  kebijakanData?: KebijakanDocumentData;
 }
 
 export interface UmandEvidenceUploadPayloadItem {
@@ -203,6 +236,9 @@ interface AppStoreValue {
   users: UserAccount[];
   documents: HospitalDocument[];
   visibleDocuments: HospitalDocument[];
+  masterUnits: UnitMasterEntry[];
+  allUnits: HospitalUnit[];
+  pokjaFiles: PokjaFileRecord[];
   umands: UmandRecord[];
   accreditation: AccreditationItem[];
   trainings: QrTraining[];
@@ -247,7 +283,7 @@ interface AppStoreValue {
     email: string,
     password: string,
     selectedRole: UserRole
-  ) => { ok: boolean; error?: string };
+  ) => Promise<{ ok: boolean; error?: string }>;
   logout: () => void;
 
   createDocument: (input: CreateDocumentInput) => { ok: boolean; doc?: HospitalDocument; error?: string };
@@ -298,6 +334,7 @@ interface AppStoreValue {
           | 'relatedDocuments'
         >
       >;
+      kebijakanPatch?: Partial<Omit<KebijakanDocumentData, 'docNumber' | 'revisionNumber' | 'revisionHistory'>>;
       wordFileName?: string;
       wordFileBase64?: string;
       pdfFileName?: string;
@@ -307,7 +344,7 @@ interface AppStoreValue {
     }
   ) => Promise<{ ok: boolean; error?: string }>;
 
-  /** Revisi Keempat 2A/2B/2C: Admin QR full edit, re-upload Word/PDF, numbering (all categories), and D. Riwayat Perubahan during Review QR */
+  /** Admin QR full edit, re-upload Word/PDF, numbering (all categories), and Riwayat Perubahan during Review QR */
   qrUpdateDocument: (
     docId: string,
     payload: {
@@ -337,6 +374,7 @@ interface AppStoreValue {
           | 'relatedDocuments'
         >
       >;
+      kebijakanPatch?: Partial<KebijakanDocumentData>;
       wordFileName?: string;
       wordFileBase64?: string;
       pdfFileName?: string;
@@ -345,7 +383,7 @@ interface AppStoreValue {
     }
   ) => Promise<{ ok: boolean; error?: string }>;
 
-  /** Revisi 5: Authorized Approver (KADEPT/KADIV) edits document content/files & adds review comment during approver_review */
+  /** Authorized Kadep / Kadiv / Admin QR edits document content/files & adds review comment */
   approverUpdateDocument: (
     docId: string,
     payload: {
@@ -357,6 +395,7 @@ interface AppStoreValue {
           'definition' | 'purpose' | 'policy' | 'procedure' | 'relatedUnits' | 'references' | 'relatedDocuments'
         >
       >;
+      kebijakanPatch?: Partial<Omit<KebijakanDocumentData, 'docNumber' | 'revisionNumber' | 'revisionHistory'>>;
       wordFileName?: string;
       wordFileBase64?: string;
       pdfFileName?: string;
@@ -365,7 +404,7 @@ interface AppStoreValue {
     }
   ) => Promise<{ ok: boolean; error?: string }>;
 
-  /** Stage 1 -> Stage 2: KANIT submits draft (or revised draft) to Approver (KADEPT/KADIV) */
+  /** Submit draft according to role hierarchy (Kanit->Kadep, Kadep->Kadiv, Kadiv/Direktur/Admin QR->QR) */
   submitDraftToApprover: (
     docId: string,
     updatedFiles?: {
@@ -377,10 +416,16 @@ interface AppStoreValue {
     }
   ) => void;
 
-  /** Stage 2 -> Stage 3 or back to Stage 1: Approver (KADEPT/KADIV) workflow approval */
+  /** Kadep approval: approve -> kadiv_review, return -> draft (mandatory note) */
+  submitKadepDecision: (docId: string, approved: boolean, note: string) => void;
+
+  /** Kadiv approval: approve -> qr_review, return -> 1 level down (kadep_review or draft, mandatory note) */
+  submitKadivDecision: (docId: string, approved: boolean, note: string) => void;
+
+  /** Delegates to submitKadepDecision or submitKadivDecision based on document stage */
   submitApproverDecision: (docId: string, approved: boolean, note: string) => void;
 
-  /** Stage 3 -> Stage 4 (ready_to_print) or back to Stage 1 (revisi_qr): Admin QR review */
+  /** Admin QR review: approve -> ready_to_print/pending_verification, return -> 1 level down (kadiv_review or draft, mandatory note) */
   submitQrReview: (docId: string, approved: boolean, note: string) => void;
 
   /** Stage 4 -> Stage 5: Owner-unit KANIT uploads wet-signed PDF scan (+ optional replacement Word) */
@@ -473,11 +518,31 @@ interface AppStoreValue {
   ) => { ok: boolean; error?: string };
 
   linkAccreditationDocument: (accId: string, docId: string | undefined, notes?: string) => void;
+  addPokjaFile: (input: {
+    pokjaCode: string;
+    standardCode?: string;
+    title: string;
+    fileName: string;
+    fileType: string;
+    fileSizeBytes?: number;
+    dataUrl?: string;
+    linkedDocId?: string;
+    notes?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  deletePokjaFile: (fileId: string) => Promise<{ ok: boolean; error?: string }>;
+  addMasterUnit: (input: { name: string; code: string; division?: string }) => { ok: boolean; error?: string };
+  updateMasterUnit: (
+    unitId: string,
+    patch: { name: string; code: string; division?: string }
+  ) => { ok: boolean; error?: string };
+  toggleMasterUnitActive: (unitId: string) => { ok: boolean; error?: string };
   createTraining: (input: Omit<QrTraining, 'id'>) => void;
   updateTraining: (trainingId: string, patch: Partial<Omit<QrTraining, 'id'>>) => void;
   toggleTrainingStatus: (trainingId: string) => void;
   deleteTraining: (trainingId: string) => void;
-  createUserAccount: (input: Omit<UserAccount, 'id' | 'createdAt' | 'active'>) => { ok: boolean; error?: string };
+  createUserAccount: (
+    input: Omit<UserAccount, 'id' | 'createdAt' | 'active'>
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateUserAccount: (
     userId: string,
     patch: {
@@ -489,10 +554,13 @@ interface AppStoreValue {
       unit: HospitalUnit;
       managedUnits?: HospitalUnit[];
     }
-  ) => { ok: boolean; error?: string };
-  resetUserPassword: (userId: string, newPassword: string) => { ok: boolean; error?: string };
-  deleteUserAccount: (userId: string) => { ok: boolean; error?: string };
-  toggleUserActive: (userId: string) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  resetUserPassword: (
+    userId: string,
+    newPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteUserAccount: (userId: string) => Promise<{ ok: boolean; error?: string }>;
+  toggleUserActive: (userId: string) => Promise<void>;
   sendReminderEmail: (input: {
     docId: string;
     recipientEmail: string;
@@ -561,8 +629,10 @@ function normalizeDocument(doc: HospitalDocument): HospitalDocument {
       ? 'disetujui_qr_siap_cetak'
       : stage === 'qr_review'
       ? 'review_qr'
-      : stage === 'approver_review'
-      ? 'menunggu_persetujuan'
+      : stage === 'kadiv_review'
+      ? 'menunggu_kadiv'
+      : stage === 'kadep_review'
+      ? 'menunggu_kadep'
       : 'draft_unit');
 
   const isReleased = stage === 'evaluation' || stage === 'archived';
@@ -588,15 +658,39 @@ function normalizeDocument(doc: HospitalDocument): HospitalDocument {
   };
 }
 
+function normalizePersistedUser(u: UserAccount): UserAccount {
+  const normalizedRole = normalizeUserRole(u.role, u.positionLevel);
+  const sealed = sealUserAccountCredentials({ ...u, role: normalizedRole });
+  return normalizeCanonicalUserProfile(sealed);
+}
+
 function loadInitialState(): PersistedState {
+  const dedicatedUsers = readDedicatedAccountsStorage();
   try {
     const rawCurrent = window.localStorage.getItem(STORAGE_KEY);
     if (rawCurrent) {
       const parsed = JSON.parse(rawCurrent) as Partial<PersistedState>;
       if (Array.isArray(parsed.users) && Array.isArray(parsed.documents)) {
+        const baseUsers =
+          dedicatedUsers && dedicatedUsers.length > 0 ? dedicatedUsers : parsed.users;
+        const migratedUsers = baseUsers.map(normalizePersistedUser);
+        // Ensure default Direktur account exists when migrating from legacy state (without touching existing users)
+        if (!migratedUsers.some((u) => u.role === 'direktur')) {
+          const seedDir = createSeedUsers().find((u) => u.role === 'direktur');
+          if (seedDir) {
+            migratedUsers.splice(1, 0, normalizePersistedUser(seedDir));
+          }
+        }
         return {
-          users: parsed.users.map((u) => sealUserAccountCredentials(u)),
+          users: migratedUsers,
           documents: parsed.documents.map(normalizeDocument),
+          masterUnits: upgradeMasterUnitsIfNeeded(
+            parsed.masterUnits,
+            parsed.masterUnitsVersion,
+            MASTER_UNITS_SCHEMA_VERSION
+          ),
+          masterUnitsVersion: MASTER_UNITS_SCHEMA_VERSION,
+          pokjaFiles: Array.isArray(parsed.pokjaFiles) ? parsed.pokjaFiles : [],
           umands: Array.isArray(parsed.umands) ? parsed.umands : createSeedUmands(),
           accreditation: Array.isArray(parsed.accreditation)
             ? parsed.accreditation
@@ -628,9 +722,17 @@ function loadInitialState(): PersistedState {
     // Fallback cleanly to fresh seed state
   }
 
+  const initialUsers =
+    dedicatedUsers && dedicatedUsers.length > 0
+      ? dedicatedUsers.map(normalizePersistedUser)
+      : createSeedUsers().map(normalizePersistedUser);
+
   return {
-    users: createSeedUsers().map((u) => sealUserAccountCredentials(u)),
+    users: initialUsers,
     documents: createSeedDocuments().map(normalizeDocument),
+    masterUnits: DEFAULT_MASTER_UNITS,
+    masterUnitsVersion: MASTER_UNITS_SCHEMA_VERSION,
+    pokjaFiles: [],
     umands: createSeedUmands(),
     accreditation: createSeedAccreditation(),
     trainings: createSeedTrainings(),
@@ -749,6 +851,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  const authTokenRef = useRef<string | null>(null);
+
   useEffect(() => {
     let active = true;
     void Promise.all([loadOfficialCcAsset(), loadOfficialUcAsset()]).then(([ccAsset, ucAsset]) => {
@@ -761,6 +865,89 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       active = false;
     };
   }, []);
+
+  // Reconcile authoritative account profiles from server database on mount
+  useEffect(() => {
+    let cancelled = false;
+    const syncAccountsFromServer = async () => {
+      try {
+        const res = await fetch('/api/accounts', { cache: 'no-store' });
+        if (!res.ok) return;
+        const payload = (await res.json()) as { ok?: boolean; users?: UserAccount[] };
+        if (cancelled || !payload.ok || !Array.isArray(payload.users) || payload.users.length === 0) {
+          return;
+        }
+        const serverUsers = payload.users;
+        setState((prev) => {
+          const prevById = new Map(prev.users.map((u) => [u.id, u]));
+          const mergedUsers = mergeServerAccountsWithLocal(serverUsers, prev.users);
+          let nextState: PersistedState = {
+            ...prev,
+            users: mergedUsers,
+          };
+          for (const srvUser of mergedUsers) {
+            const oldUser = prevById.get(srvUser.id);
+            if (
+              oldUser &&
+              (oldUser.name !== srvUser.name ||
+                oldUser.title !== srvUser.title ||
+                oldUser.unit !== srvUser.unit)
+            ) {
+              nextState = propagateUserIdentityChange(nextState, oldUser, srvUser);
+            }
+          }
+          writeDedicatedAccountsStorage(mergedUsers);
+          return nextState;
+        });
+      } catch {
+        // Keep local accounts mirror if offline
+      }
+    };
+    void syncAccountsFromServer();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Multi-tab real-time synchronization for edited/created accounts
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== ACCOUNTS_STORAGE_KEY || !e.newValue) return;
+      try {
+        const parsed = JSON.parse(e.newValue) as UserAccount[];
+        if (!Array.isArray(parsed) || parsed.length === 0) return;
+        const normalized = parsed.map(normalizePersistedUser);
+        setState((prev) => {
+          const prevById = new Map(prev.users.map((u) => [u.id, u]));
+          let nextState: PersistedState = {
+            ...prev,
+            users: normalized,
+          };
+          for (const nextUser of normalized) {
+            const oldUser = prevById.get(nextUser.id);
+            if (
+              oldUser &&
+              (oldUser.name !== nextUser.name ||
+                oldUser.title !== nextUser.title ||
+                oldUser.unit !== nextUser.unit)
+            ) {
+              nextState = propagateUserIdentityChange(nextState, oldUser, nextUser);
+            }
+          }
+          return nextState;
+        });
+      } catch {
+        // Ignore malformed cross-tab payload
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  // Dedicated lightweight persistence for accounts (immune to document binary quota overflow)
+  useEffect(() => {
+    writeDedicatedAccountsStorage(state.users);
+  }, [state.users]);
 
   useEffect(() => {
     try {
@@ -780,6 +967,11 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     if (!currentUser) return [];
     return state.documents.filter((doc) => canViewDocument(currentUser, doc));
   }, [state.documents, currentUser]);
+
+  const allUnits = useMemo(
+    () => getAllAvailableUnits(state.masterUnits, state.documents),
+    [state.masterUnits, state.documents]
+  );
 
   useEffect(() => {
     if (!currentUser || !pendingDeepLinkDocId) return;
@@ -903,52 +1095,138 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, []);
 
   const loginWithCredentials = useCallback(
-    (email: string, password: string, selectedRole: UserRole) => {
+    async (
+      email: string,
+      password: string,
+      selectedRole: UserRole
+    ): Promise<{ ok: boolean; error?: string }> => {
       const normalizedEmail = email.trim().toLowerCase();
-      const found = state.users.find((u) => u.email.toLowerCase() === normalizedEmail);
-      if (!found) {
-        return {
-          ok: false,
-          error: 'Akun email tidak terdaftar. Hubungi Admin QR untuk pembuatan akun resmi.',
+
+      // Primary authoritative authentication against persistent server database
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({
+            email: normalizedEmail,
+            password,
+            selectedRole,
+          }),
+        });
+        const payload = (await res.json()) as {
+          ok?: boolean;
+          token?: string;
+          user?: UserAccount;
+          users?: UserAccount[];
+          error?: string;
         };
+
+        if (!res.ok || !payload.ok || !payload.user) {
+          return {
+            ok: false,
+            error: payload.error ?? 'Gagal memverifikasi akun. Silakan periksa email dan kata sandi Anda.',
+          };
+        }
+
+        const loggedInUser = normalizeCanonicalUserProfile(payload.user);
+        authTokenRef.current = typeof payload.token === 'string' ? payload.token : null;
+
+        setState((prev) => {
+          const prevById = new Map(prev.users.map((u) => [u.id, u]));
+          const mergedUsers =
+            Array.isArray(payload.users) && payload.users.length > 0
+              ? mergeServerAccountsWithLocal(payload.users, prev.users)
+              : prev.users.some((u) => u.id === loggedInUser.id)
+              ? prev.users.map((u) =>
+                  u.id === loggedInUser.id
+                    ? { ...u, ...loggedInUser, password: '' }
+                    : u
+                )
+              : [loggedInUser, ...prev.users];
+
+          let nextState: PersistedState = {
+            ...prev,
+            users: mergedUsers,
+            activeUserId: loggedInUser.id,
+          };
+
+          for (const srvUser of mergedUsers) {
+            const oldUser = prevById.get(srvUser.id);
+            if (
+              oldUser &&
+              (oldUser.name !== srvUser.name ||
+                oldUser.title !== srvUser.title ||
+                oldUser.unit !== srvUser.unit)
+            ) {
+              nextState = propagateUserIdentityChange(nextState, oldUser, srvUser);
+            }
+          }
+
+          writeDedicatedAccountsStorage(mergedUsers);
+          return nextState;
+        });
+
+        setActiveModuleState('dashboard');
+        addToast({
+          type: 'success',
+          title: `Selamat datang, ${loggedInUser.name}`,
+          description: `Masuk sebagai ${loggedInUser.title} (Unit ${loggedInUser.unit})`,
+        });
+        return { ok: true };
+      } catch {
+        // Offline resilience fallback only when server is unreachable
+        const localSource = readDedicatedAccountsStorage() ?? state.users;
+        const found = localSource.find((u) => u.email.toLowerCase() === normalizedEmail);
+        if (!found) {
+          return {
+            ok: false,
+            error: 'Akun email tidak terdaftar. Hubungi Admin QR untuk pembuatan akun resmi.',
+          };
+        }
+        if (!found.active) {
+          return { ok: false, error: 'Akun Anda sedang dinonaktifkan oleh Admin QR.' };
+        }
+        if (!verifyUserPassword(password, found)) {
+          return { ok: false, error: 'Kata sandi salah. Silakan periksa kembali.' };
+        }
+        if (found.role !== selectedRole) {
+          const expectedLabel = getRoleDisplayLabel(selectedRole);
+          const actualLabel = getRoleDisplayLabel(found.role);
+          return {
+            ok: false,
+            error: `Akun ini terdaftar pada peran "${actualLabel}", bukan "${expectedLabel}". Silakan pilih tab peran yang sesuai.`,
+          };
+        }
+        const canonical = normalizeCanonicalUserProfile(found);
+        setState((prev) => ({
+          ...prev,
+          users: prev.users.map((u) => (u.id === canonical.id ? canonical : u)),
+          activeUserId: canonical.id,
+        }));
+        setActiveModuleState('dashboard');
+        addToast({
+          type: 'success',
+          title: `Selamat datang, ${canonical.name}`,
+          description: `Masuk sebagai ${canonical.title} (Unit ${canonical.unit})`,
+        });
+        return { ok: true };
       }
-      if (!found.active) {
-        return { ok: false, error: 'Akun Anda sedang dinonaktifkan oleh Admin QR.' };
-      }
-      if (!verifyUserPassword(password, found)) {
-        return { ok: false, error: 'Kata sandi salah. Silakan periksa kembali.' };
-      }
-      if (found.role !== selectedRole) {
-        const expectedLabel =
-          selectedRole === 'admin_qr'
-            ? 'Admin QR'
-            : selectedRole === 'approver'
-            ? 'Approver'
-            : 'User';
-        const actualLabel =
-          found.role === 'admin_qr'
-            ? 'Admin QR'
-            : found.role === 'approver'
-            ? 'Approver'
-            : 'User';
-        return {
-          ok: false,
-          error: `Akun ini terdaftar pada peran "${actualLabel}", bukan "${expectedLabel}". Silakan pilih tab peran yang sesuai.`,
-        };
-      }
-      setState((prev) => ({ ...prev, activeUserId: found.id }));
-      setActiveModuleState('dashboard');
-      addToast({
-        type: 'success',
-        title: `Selamat datang, ${found.name}`,
-        description: `Masuk sebagai ${found.title} (Unit ${found.unit})`,
-      });
-      return { ok: true };
     },
     [state.users, addToast]
   );
 
   const logout = useCallback(() => {
+    const token = authTokenRef.current;
+    authTokenRef.current = null;
+    if (token) {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {
+        // Ignore network errors during logout
+      });
+    }
     setState((prev) => ({ ...prev, activeUserId: null }));
     setActiveModuleState('dashboard');
     addToast({
@@ -1014,20 +1292,19 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           input.category,
           input.unit,
           year,
-          input.manualDocNumber
+          input.manualDocNumber,
+          state.masterUnits
         );
         docNumber = generated.docNumber;
         sequenceNumber = generated.sequenceNumber;
       }
 
-      // Revisi 2C: ONLY Admin QR may set expiryDate; non-Admin always starts empty
       const resolvedExpiryDate = canManageExpiryDate(currentUser)
         ? (input.expiryDate ?? '').trim()
         : '';
 
       const cleanTitle = input.title.trim();
 
-      // Poin 6: Sinkronkan nama file Word & PDF secara ketat dengan Judul Dokumen
       const syncedWordFileName = input.wordFileName?.trim()
         ? buildTitleSyncedFileName(cleanTitle, input.wordFileName, '.docx')
         : undefined;
@@ -1035,35 +1312,69 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ? buildTitleSyncedFileName(cleanTitle, input.pdfFileName, '.pdf')
         : undefined;
 
-      // Poin 1: Jika diinput oleh Approver (Kadept/Kadiv), langsung masuk ke tahap Review QR/Admin
+      // Hierarki Multi-Tier: Kanit->Kadep, Kadep->Kadiv, Kadiv/Direktur/Admin QR->Review QR
       const isDraft = Boolean(input.saveAsDraft);
-      const isApproverSubmit = !isDraft && currentUser.role === 'approver';
-      const initialStage: LifecycleStage = isDraft
-        ? 'draft'
-        : isApproverSubmit
-        ? 'qr_review'
-        : 'approver_review';
+      const targetActiveStage: LifecycleStage = getInitialSubmissionStage(currentUser);
+      const initialStage: LifecycleStage = isDraft ? 'draft' : targetActiveStage;
       const initialSubStatus: WorkflowSubStatus = isDraft
         ? 'draft_unit'
-        : isApproverSubmit
+        : targetActiveStage === 'qr_review'
         ? 'review_qr'
-        : 'menunggu_persetujuan';
+        : targetActiveStage === 'kadiv_review'
+        ? 'menunggu_kadiv'
+        : 'menunggu_kadep';
+
+      const isDirectToQr = !isDraft && targetActiveStage === 'qr_review';
+      const isDirectToKadiv = !isDraft && targetActiveStage === 'kadiv_review';
 
       const approverAccount = state.users.find(
-        (u) => u.role === 'approver' && u.active && canApproveForUnit(u, input.unit)
+        (u) => (u.role === 'kadep' || u.role === 'kadiv') && u.active && canApproveForUnit(u, input.unit)
       );
       const approverName =
-        (currentUser.role === 'approver' ? currentUser.name : undefined) ||
+        (currentUser.role === 'kadep' || currentUser.role === 'kadiv' ? currentUser.name : undefined) ||
         input.spoData?.approvedBy.name ||
+        input.kebijakanData?.reviewedBy.name ||
         input.assignedApproverUnit ||
         approverAccount?.name ||
-        `Kadept / Kadiv Pembina ${input.unit}`;
+        `Kadep / Kadiv Pembina ${input.unit}`;
 
       const cleanRevNum = input.revisionNumber?.trim();
       const versionLabel =
         cleanRevNum && /^\d+$/.test(cleanRevNum) && Number.parseInt(cleanRevNum, 10) > 0
           ? `v${Number.parseInt(cleanRevNum, 10) + 1}.0`
           : 'v1.0';
+
+      // Enforce Admin-QR-only Nomor Dokumen & Riwayat Perubahan for both SPO & Kebijakan
+      const sanitizedSpoData = input.spoData
+        ? {
+            ...input.spoData,
+            docNumber,
+            revisionHistory: canManageRevisionHistory(currentUser)
+              ? input.spoData.revisionHistory
+              : [],
+          }
+        : undefined;
+
+      const sanitizedKebijakanData = input.kebijakanData
+        ? {
+            ...input.kebijakanData,
+            docNumber,
+            revisionNumber: canManageDocNumber(currentUser)
+              ? input.kebijakanData.revisionNumber || '00'
+              : '00',
+            revisionHistory: canManageRevisionHistory(currentUser)
+              ? input.kebijakanData.revisionHistory
+              : [],
+          }
+        : undefined;
+
+      const stageDestinationLabel = isDraft
+        ? 'Draft Unit'
+        : isDirectToQr
+        ? 'Review QR / Admin'
+        : isDirectToKadiv
+        ? 'Proses Persetujuan Kadiv'
+        : 'Proses Persetujuan Kadep';
 
       const newDoc: HospitalDocument = {
         id: `doc-${Date.now()}`,
@@ -1092,20 +1403,22 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             version: versionLabel,
             stageLabel: isDraft
               ? 'Draft Unit'
-              : isApproverSubmit
-              ? 'Pengajuan Langsung Approver ke Review QR'
-              : 'Pengajuan ke Approver',
+              : isDirectToQr
+              ? `Pengajuan Langsung ${getRoleDisplayLabel(currentUser.role)} ke Review QR`
+              : isDirectToKadiv
+              ? 'Pengajuan Kadep ke Persetujuan Kadiv'
+              : 'Pengajuan Kanit ke Persetujuan Kadep',
             wordFileName: syncedWordFileName,
             pdfFileName: syncedPdfFileName,
             uploadedBy: currentUser.name,
             uploadedAt: nowLabel,
             note: isDraft
               ? `Draft awal tersimpan oleh ${currentUser.name} (${currentUser.title}).`
-              : isApproverSubmit
-              ? `Dokumen diinput langsung oleh Approver (${currentUser.name}) dan diteruskan otomatis ke tahap Review Departemen QR.`
-              : policy.requiresInitialPdfPair
-              ? `Pasangan file Word & PDF diajukan oleh ${currentUser.name} ke KADEPT/KADIV.`
-              : `Berkas ${[syncedWordFileName, syncedPdfFileName].filter(Boolean).join(' & ')} diajukan oleh ${currentUser.name} ke KADEPT/KADIV.`,
+              : isDirectToQr
+              ? `Dokumen diinput oleh ${getRoleDisplayLabel(currentUser.role)} (${currentUser.name}) dan langsung masuk ke tahap Review Departemen QR.`
+              : isDirectToKadiv
+              ? `Dokumen diinput oleh Kadep (${currentUser.name}) dan langsung diteruskan ke tahap Persetujuan Kadiv.`
+              : `Dokumen diajukan oleh ${currentUser.name} ke tahap Persetujuan Kadep.`,
           },
         ],
         createdAt: nowIso.slice(0, 10),
@@ -1115,24 +1428,30 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         lastReviewedAt: effectiveBase,
         createdBy: input.picInputName?.trim() || currentUser.name,
         createdByUserId: currentUser.id,
+        submittedByRole: currentUser.role,
         picInputName: input.picInputName?.trim() || currentUser.name,
         programPicName: input.programPicName?.trim() || undefined,
         stage: initialStage,
         workflowSubStatus: initialSubStatus,
-        approverWorkflowApproved: isApproverSubmit ? true : undefined,
-        approverWorkflowBy: isApproverSubmit ? currentUser.name : undefined,
-        approverWorkflowAt: isApproverSubmit ? nowLabel : undefined,
+        kadepApprovedBy: !isDraft && (currentUser.role === 'kadep' || currentUser.role === 'kadiv') ? currentUser.name : undefined,
+        kadepApprovedAt: !isDraft && (currentUser.role === 'kadep' || currentUser.role === 'kadiv') ? nowLabel : undefined,
+        kadivApprovedBy: isDirectToQr ? currentUser.name : undefined,
+        kadivApprovedAt: isDirectToQr ? nowLabel : undefined,
+        approverWorkflowApproved: isDirectToQr ? true : undefined,
+        approverWorkflowBy: isDirectToQr ? currentUser.name : undefined,
+        approverWorkflowAt: isDirectToQr ? nowLabel : undefined,
         assignedReviewer: 'dr. Hendra Wijaya, MARS',
         assignedApproverUnit: approverName,
         manualSignatures: createDefaultManualSignatures(
           input.unit,
-          input.spoData?.preparedBy.name || input.picInputName?.trim() || currentUser.name,
+          input.spoData?.preparedBy.name || input.kebijakanData?.preparedBy.name || input.picInputName?.trim() || currentUser.name,
           approverName,
-          input.spoData?.establishedBy.name || 'dr. Deasy Sugesty, MARS',
+          input.spoData?.establishedBy.name || input.kebijakanData?.approvedBy.name || 'dr. Deasy Sugesty, MARS',
           'belum_diproses',
           input.programPicName?.trim() || input.picInputName?.trim() || currentUser.name
         ),
-        spoData: input.spoData ? { ...input.spoData, docNumber } : undefined,
+        spoData: sanitizedSpoData,
+        kebijakanData: sanitizedKebijakanData,
         distributed: false,
         ccUnits: [input.unit, 'QR'],
         socialized: false,
@@ -1146,9 +1465,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             timestamp: nowLabel,
             note: isDraft
               ? `Draft ${categoryLabel} (${docNumber}) disimpan untuk Unit ${input.unit} oleh ${currentUser.name}.`
-              : isApproverSubmit
-              ? `${categoryLabel} diinput oleh Approver ${currentUser.name} (${currentUser.title}) untuk Unit ${input.unit} dan langsung masuk ke tahap Review Departemen QR.`
-              : `${categoryLabel} (${docNumber}) diajukan oleh ${currentUser.name} (${currentUser.title}) untuk Unit ${input.unit} ke Approver (${approverName}).`,
+              : `${categoryLabel} diinput oleh ${getRoleDisplayLabel(currentUser.role)} (${currentUser.name}) untuk Unit ${input.unit} dan diteruskan ke ${stageDestinationLabel}.`,
           },
         ],
       };
@@ -1159,21 +1476,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         action: 'create',
         timestamp: nowLabel,
         previousStatus: 'Baru',
-        newStatus: isDraft
-          ? 'Draft Unit'
-          : isApproverSubmit
-          ? 'Review QR'
-          : 'Menunggu Persetujuan',
+        newStatus: stageDestinationLabel,
         details: isDraft
           ? `Draft ${categoryLabel} (${docNumber}) disimpan pada Unit ${input.unit}.`
-          : isApproverSubmit
-          ? `${categoryLabel} diinput langsung oleh Approver (${currentUser.name}) untuk Unit ${input.unit} dan diteruskan otomatis ke Review QR/Admin.`
-          : `${categoryLabel} (${docNumber}) diajukan ke KADEPT/KADIV (${approverName}).${
+          : `${categoryLabel} diinput oleh ${getRoleDisplayLabel(currentUser.role)} (${currentUser.name}) untuk Unit ${input.unit} → ${stageDestinationLabel}.${
               resolvedExpiryDate ? ` Masa berlaku ditetapkan Admin QR: ${resolvedExpiryDate}.` : ''
             }`,
       });
 
-      // Persist binary files in IndexedDB vault so they survive page reload
       if (input.wordFileBase64 && syncedWordFileName) {
         void putVaultFile({
           key: buildDocFileVaultKey(newDoc.id, 'draft_word'),
@@ -1198,16 +1508,24 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const newNotif = !isDraft
         ? makeWorkflowEvent({
-            eventType: isApproverSubmit ? 'entered_qr_review' : 'submitted_to_approver',
+            eventType: isDirectToQr
+              ? 'entered_qr_review'
+              : isDirectToKadiv
+              ? 'submitted_to_kadiv'
+              : 'submitted_to_kadep',
             doc: newDoc,
             actorName: currentUser.name,
-            badgeLabel: isApproverSubmit ? 'Langsung ke Review QR' : 'Diajukan ke Approver',
-            title: isApproverSubmit
-              ? `Dokumen Approver Masuk Review QR: ${newDoc.title}`
-              : `Dokumen Diajukan ke Approver: ${newDoc.title}`,
-            description: isApproverSubmit
-              ? `${currentUser.name} (${currentUser.title}) menginput ${categoryLabel} Unit ${newDoc.unit} dan langsung diteruskan ke tahap Review Departemen QR.`
-              : `${currentUser.name} mengajukan ${categoryLabel} (${newDoc.docNumber}) Unit ${newDoc.unit} ke ${approverName}.`,
+            badgeLabel: isDirectToQr
+              ? 'Masuk Review QR'
+              : isDirectToKadiv
+              ? 'Menunggu Kadiv'
+              : 'Menunggu Kadep',
+            title: isDirectToQr
+              ? `Dokumen Masuk Review QR: ${newDoc.title}`
+              : isDirectToKadiv
+              ? `Dokumen Menunggu Persetujuan Kadiv: ${newDoc.title}`
+              : `Dokumen Menunggu Persetujuan Kadep: ${newDoc.title}`,
+            description: `${currentUser.name} (${getRoleDisplayLabel(currentUser.role)}) mengajukan ${categoryLabel} Unit ${newDoc.unit} ke ${stageDestinationLabel}.`,
             severity: 'info',
             targetAction: 'approval_queue',
             timestamp: nowLabel,
@@ -1227,15 +1545,17 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         type: 'success',
         title: isDraft
           ? 'Draft Dokumen Disimpan'
-          : isApproverSubmit
-          ? 'Langsung Masuk Tahap Review QR / Admin'
-          : 'Diajukan ke Approver (KADEPT/KADIV)',
+          : isDirectToQr
+          ? 'Masuk Tahap Review QR / Admin'
+          : isDirectToKadiv
+          ? 'Diajukan ke Proses Persetujuan Kadiv'
+          : 'Diajukan ke Proses Persetujuan Kadep',
         description: `${newDoc.title} — ${newDoc.docNumber}`,
       });
 
       return { ok: true, doc: newDoc };
     },
-    [state.documents, state.users, currentUser, addToast]
+    [state.documents, state.users, state.masterUnits, currentUser, addToast]
   );
 
   const updateDocument: AppStoreValue['updateDocument'] = useCallback(
@@ -1335,7 +1655,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         addToast({
           type: 'warning',
           title: 'Akses Ditolak',
-          description: 'Anda tidak memiliki kewenangan mengajukan draft dokumen ke Approver.',
+          description: 'Anda tidak memiliki kewenangan mengajukan draft dokumen.',
         });
         return;
       }
@@ -1360,12 +1680,15 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
-      // Poin 1: Approver (Kadept/Kadiv) langsung masuk tahap Review QR/Admin
-      const isApproverSubmit = currentUser.role === 'approver';
-      const targetStage: LifecycleStage = isApproverSubmit ? 'qr_review' : 'approver_review';
-      const targetSubStatus: WorkflowSubStatus = isApproverSubmit
-        ? 'review_qr'
-        : 'menunggu_persetujuan';
+      const targetStage: LifecycleStage = getInitialSubmissionStage(currentUser);
+      const targetSubStatus: WorkflowSubStatus =
+        targetStage === 'qr_review'
+          ? 'review_qr'
+          : targetStage === 'kadiv_review'
+          ? 'menunggu_kadiv'
+          : 'menunggu_kadep';
+      const isDirectToQr = targetStage === 'qr_review';
+      const isDirectToKadiv = targetStage === 'kadiv_review';
 
       const guard = validateStageTransition(candidate, targetStage, currentUser);
       if (!guard.ok) {
@@ -1396,6 +1719,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
       }
 
+      const destLabel = isDirectToQr
+        ? 'Review QR / Admin'
+        : isDirectToKadiv
+        ? 'Persetujuan Kadiv'
+        : 'Persetujuan Kadep';
+
       setState((prev) => {
         const doc = prev.documents.find((d) => d.id === docId);
         if (!doc) return prev;
@@ -1408,18 +1737,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 {
                   id: `frev-${Date.now()}`,
                   version: doc.version,
-                  stageLabel: isApproverSubmit
-                    ? 'Pengajuan Langsung Approver ke Review QR'
-                    : 'Revisi & Pengajuan Ulang KANIT',
+                  stageLabel: `Pengajuan ${getRoleDisplayLabel(currentUser.role)} → ${destLabel}`,
                   wordFileName: nextWord,
                   pdfFileName: nextPdf,
                   uploadedBy: currentUser.name,
                   uploadedAt: nowLabel,
-                  note:
-                    updatedFiles.note ||
-                    (isApproverSubmit
-                      ? 'Berkas diajukan langsung oleh Approver ke tahap Review QR/Admin.'
-                      : 'Berkas diperbarui dan diajukan ke Approver.'),
+                  note: updatedFiles.note || `Berkas diperbarui dan diajukan ke ${destLabel}.`,
                 },
               ]
             : doc.fileRevisions;
@@ -1430,25 +1753,23 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           action: 'status_change',
           timestamp: nowLabel,
           previousStatus: prevLabel,
-          newStatus: isApproverSubmit ? 'Review QR' : 'Menunggu Persetujuan',
+          newStatus: destLabel,
           details:
             updatedFiles?.note?.trim() ||
-            (isApproverSubmit
-              ? `Approver (${currentUser.name}) mengajukan dokumen ${doc.title} langsung ke tahap Review QR/Admin.`
-              : `KANIT ${doc.unit} mengajukan dokumen ${doc.docNumber} ke KADEPT/KADIV untuk persetujuan alur kerja.`),
+            `${currentUser.name} (${getRoleDisplayLabel(currentUser.role)}) mengajukan dokumen ${doc.title} ke tahap ${destLabel}.`,
         });
 
         const wfNotif = makeWorkflowEvent({
-          eventType: isApproverSubmit ? 'entered_qr_review' : 'submitted_to_approver',
+          eventType: isDirectToQr
+            ? 'entered_qr_review'
+            : isDirectToKadiv
+            ? 'submitted_to_kadiv'
+            : 'submitted_to_kadep',
           doc,
           actorName: currentUser.name,
-          badgeLabel: isApproverSubmit ? 'Langsung ke Review QR' : 'Diajukan ke Approver',
-          title: isApproverSubmit
-            ? `Dokumen Approver Masuk Review QR: ${doc.title}`
-            : `Dokumen Diajukan ke Approver: ${doc.title}`,
-          description: isApproverSubmit
-            ? `${currentUser.name} mengajukan dokumen Unit ${doc.unit} langsung ke tahap Review Departemen QR.`
-            : `KANIT Unit ${doc.unit} mengajukan dokumen ${doc.docNumber} ke ${doc.assignedApproverUnit}.`,
+          badgeLabel: isDirectToQr ? 'Masuk Review QR' : isDirectToKadiv ? 'Menunggu Kadiv' : 'Menunggu Kadep',
+          title: `Dokumen Diajukan ke ${destLabel}: ${doc.title}`,
+          description: `${currentUser.name} (Unit ${doc.unit}) mengajukan dokumen ke tahap ${destLabel}.`,
           severity: 'info',
           targetAction: 'approval_queue',
           timestamp: nowLabel,
@@ -1462,9 +1783,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   ...d,
                   stage: targetStage,
                   workflowSubStatus: targetSubStatus,
-                  approverWorkflowApproved: isApproverSubmit ? true : d.approverWorkflowApproved,
-                  approverWorkflowBy: isApproverSubmit ? currentUser.name : d.approverWorkflowBy,
-                  approverWorkflowAt: isApproverSubmit ? nowLabel : d.approverWorkflowAt,
+                  submittedByRole: d.submittedByRole ?? currentUser.role,
+                  kadepApprovedBy: isDirectToKadiv || isDirectToQr ? currentUser.name : d.kadepApprovedBy,
+                  kadepApprovedAt: isDirectToKadiv || isDirectToQr ? nowLabel : d.kadepApprovedAt,
+                  kadivApprovedBy: isDirectToQr ? currentUser.name : d.kadivApprovedBy,
+                  kadivApprovedAt: isDirectToQr ? nowLabel : d.kadivApprovedAt,
+                  approverWorkflowApproved: isDirectToQr ? true : d.approverWorkflowApproved,
+                  approverWorkflowBy: isDirectToQr ? currentUser.name : d.approverWorkflowBy,
+                  approverWorkflowAt: isDirectToQr ? nowLabel : d.approverWorkflowAt,
                   wordFileName: nextWord,
                   wordFileBase64: updatedFiles?.wordFileBase64 ?? d.wordFileBase64,
                   pdfFileName: nextPdf,
@@ -1482,9 +1808,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       timestamp: nowLabel,
                       note:
                         updatedFiles?.note?.trim() ||
-                        (isApproverSubmit
-                          ? 'Diajukan langsung oleh Approver (KADEPT/KADIV) ke tahap Review QR/Admin.'
-                          : 'Diajukan oleh KANIT ke Approver (KADEPT/KADIV) dengan berkas Word & PDF lengkap.'),
+                        `Diajukan oleh ${getRoleDisplayLabel(currentUser.role)} (${currentUser.name}) ke tahap ${destLabel}.`,
                     },
                   ],
                 }
@@ -1497,22 +1821,20 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       addToast({
         type: 'success',
-        title: isApproverSubmit ? 'Masuk Tahap Review QR / Admin' : 'Diajukan ke KADEPT / KADIV',
-        description: isApproverSubmit
-          ? 'Dokumen dari Approver langsung diteruskan ke antrean Review Departemen QR.'
-          : 'Dokumen masuk antrean Menunggu Persetujuan Approver unit terkait.',
+        title: `Diajukan ke ${destLabel}`,
+        description: `Dokumen masuk antrean ${destLabel}.`,
       });
     },
     [currentUser, state.documents, addToast]
   );
 
-  const submitApproverDecision: AppStoreValue['submitApproverDecision'] = useCallback(
+  const submitKadepDecision: AppStoreValue['submitKadepDecision'] = useCallback(
     (docId, approved, note) => {
-      if (!currentUser || currentUser.role !== 'approver') {
+      if (!currentUser || !canApproveKadep(currentUser)) {
         addToast({
           type: 'warning',
           title: 'Akses Ditolak',
-          description: 'Hanya akun Approver (KADEPT / KADIV) yang dapat memproses persetujuan tahap ini.',
+          description: 'Hanya akun Kadep yang dapat memproses tahap Persetujuan Kadep.',
         });
         return;
       }
@@ -1522,16 +1844,22 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         addToast({
           type: 'warning',
           title: 'Unit Di Luar Wewenang',
-          description: 'Approver hanya dapat menyetujui dokumen pada unit yang menjadi wewenangnya.',
+          description: 'Kadep hanya dapat memproses dokumen pada unit yang menjadi wewenangnya.',
         });
         return;
       }
 
-      const guard = validateStageTransition(
-        targetDoc,
-        approved ? 'qr_review' : 'draft',
-        currentUser
-      );
+      if (!approved && !note.trim()) {
+        addToast({
+          type: 'warning',
+          title: 'Catatan Revisi Wajib Diisi',
+          description: 'Tuliskan alasan atau catatan perbaikan sebelum mengembalikan dokumen ke Kanit.',
+        });
+        return;
+      }
+
+      const nextStage: LifecycleStage = approved ? 'kadiv_review' : getReturnTargetStage(targetDoc, 'kadep');
+      const guard = validateStageTransition(targetDoc, nextStage, currentUser);
       if (!guard.ok) {
         addToast({ type: 'warning', title: 'Transisi Ditolak', description: guard.error });
         return;
@@ -1547,24 +1875,192 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           actor: currentUser,
           action: 'approval',
           timestamp: nowLabel,
-          previousStatus: 'Menunggu Persetujuan',
-          newStatus: approved ? 'Review QR' : 'PERLU REVISI – KADEPT/KADIV',
+          previousStatus: 'Menunggu Persetujuan Kadep',
+          newStatus: approved ? 'Menunggu Persetujuan Kadiv' : 'Perlu Revisi – Kadep',
           details: approved
-            ? `Persetujuan alur kerja KADEPT/KADIV selesai (bukan tanda tangan resmi). Diteruskan ke Departemen QR. Catatan: ${note.trim() || '-'}`
-            : `Dikembalikan ke KANIT ${doc.unit} (PERLU REVISI – KADEPT/KADIV): ${note.trim() || 'Mohon lengkapi substansi prosedur.'}`,
+            ? `Kadep (${currentUser.name}) menyetujui dokumen dan meneruskan ke tahap Persetujuan Kadiv. Catatan: ${note.trim() || '-'}`
+            : `Kadep (${currentUser.name}) mengembalikan dokumen 1 tingkat ke Kanit Unit ${doc.unit}: ${note.trim()}`,
         });
 
-        const approverNotif = makeWorkflowEvent({
-          eventType: 'approver_decided',
+        const kadepNotif = makeWorkflowEvent({
+          eventType: 'kadep_decided',
           doc,
           actorName: currentUser.name,
-          badgeLabel: approved ? 'Disetujui Approver' : 'Revisi dari Approver',
+          badgeLabel: approved ? 'Disetujui Kadep' : 'Revisi dari Kadep',
           title: approved
-            ? `Approver Menyetujui: ${doc.title}`
-            : `Approver Mengembalikan Revisi: ${doc.title}`,
+            ? `Kadep Menyetujui: ${doc.title}`
+            : `Kadep Mengembalikan ke Kanit: ${doc.title}`,
           description: approved
-            ? `Persetujuan alur kerja KADEPT/KADIV selesai. ${note.trim() || 'Diteruskan ke Departemen QR.'}`
-            : `Catatan revisi: ${note.trim() || 'Mohon perbaiki substansi dokumen.'}`,
+            ? `Persetujuan Kadep selesai. Diteruskan ke tahap Persetujuan Kadiv. ${note.trim()}`
+            : `Catatan revisi Kadep: ${note.trim()}`,
+          severity: approved ? 'info' : 'warning',
+          targetAction: 'approval_queue',
+          timestamp: nowLabel,
+        });
+
+        const kadivQueueNotif = approved
+          ? makeWorkflowEvent({
+              eventType: 'submitted_to_kadiv',
+              doc,
+              actorName: currentUser.name,
+              badgeLabel: 'Menunggu Kadiv',
+              title: `Dokumen Masuk Antrean Kadiv: ${doc.title}`,
+              description: `Dokumen Unit ${doc.unit} telah disetujui Kadep (${currentUser.name}) dan menunggu persetujuan Kadiv.`,
+              severity: 'info',
+              targetAction: 'approval_queue',
+              timestamp: nowLabel,
+            })
+          : null;
+
+        return {
+          ...prev,
+          documents: prev.documents.map((d) => {
+            if (d.id !== docId) return d;
+            const commentEntry: ReviewCommentEntry = {
+              id: `rc-kadep-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              stage: 'kadep_review',
+              authorId: currentUser.id,
+              authorName: currentUser.name,
+              authorRole: currentUser.title,
+              decision: approved ? 'approved' : 'revision_requested',
+              comment:
+                note.trim() || 'Disetujui oleh Kadep dan diteruskan ke tahap Persetujuan Kadiv.',
+              timestamp: nowLabel,
+            };
+
+            if (approved) {
+              return {
+                ...d,
+                stage: 'kadiv_review',
+                workflowSubStatus: 'menunggu_kadiv',
+                kadepApprovedBy: currentUser.name,
+                kadepApprovedAt: nowLabel,
+                reviewFeedback: undefined,
+                reviewComments: [commentEntry, ...(d.reviewComments ?? [])],
+                history: [
+                  ...d.history,
+                  {
+                    stage: 'kadiv_review',
+                    actorName: currentUser.name,
+                    actorRole: currentUser.title,
+                    timestamp: nowLabel,
+                    note: `Disetujui Kadep — diteruskan ke Persetujuan Kadiv.${note.trim() ? ` Catatan: ${note.trim()}` : ''}`,
+                  },
+                ],
+              };
+            }
+            return {
+              ...d,
+              stage: 'draft',
+              workflowSubStatus: 'revisi_kadep',
+              reviewFeedback: {
+                returnedBy: 'kadep',
+                reviewerName: currentUser.name,
+                reviewerRole: currentUser.title,
+                date: nowLabel,
+                targetVersion: d.version,
+                note: note.trim(),
+              },
+              reviewComments: [commentEntry, ...(d.reviewComments ?? [])],
+              history: [
+                ...d.history,
+                {
+                  stage: 'draft',
+                  actorName: currentUser.name,
+                  actorRole: currentUser.title,
+                  timestamp: nowLabel,
+                  note: `Dikembalikan Kadep ke Kanit (Perlu Revisi): ${note.trim()}`,
+                },
+              ],
+            };
+          }),
+          auditLogs: [auditEntry, ...prev.auditLogs].slice(0, 300),
+          workflowNotifications: [
+            ...(kadivQueueNotif ? [kadivQueueNotif] : []),
+            kadepNotif,
+            ...prev.workflowNotifications,
+          ].slice(0, 80),
+        };
+      });
+
+      addToast({
+        type: approved ? 'success' : 'warning',
+        title: approved ? 'Disetujui Kadep → Diteruskan ke Kadiv' : 'Dikembalikan ke Kanit (Revisi Kadep)',
+        description: approved
+          ? 'Persetujuan Kadep tercatat. Dokumen masuk tahap Persetujuan Kadiv.'
+          : 'Catatan revisi wajib telah dikirim kembali ke Kanit unit pemilik.',
+      });
+    },
+    [currentUser, state.documents, addToast]
+  );
+
+  const submitKadivDecision: AppStoreValue['submitKadivDecision'] = useCallback(
+    (docId, approved, note) => {
+      if (!currentUser || !canApproveKadiv(currentUser)) {
+        addToast({
+          type: 'warning',
+          title: 'Akses Ditolak',
+          description: 'Hanya akun Kadiv yang dapat memproses tahap Persetujuan Kadiv.',
+        });
+        return;
+      }
+
+      const targetDoc = state.documents.find((d) => d.id === docId);
+      if (!targetDoc || !canApproveForUnit(currentUser, targetDoc.unit)) {
+        addToast({
+          type: 'warning',
+          title: 'Unit Di Luar Wewenang',
+          description: 'Kadiv hanya dapat memproses dokumen pada unit yang menjadi wewenangnya.',
+        });
+        return;
+      }
+
+      if (!approved && !note.trim()) {
+        addToast({
+          type: 'warning',
+          title: 'Catatan Revisi Wajib Diisi',
+          description: 'Tuliskan catatan revisi sebelum mengembalikan dokumen ke tahap sebelumnya.',
+        });
+        return;
+      }
+
+      const returnStage: LifecycleStage = getReturnTargetStage(targetDoc, 'kadiv');
+      const nextStage: LifecycleStage = approved ? 'qr_review' : returnStage;
+      const guard = validateStageTransition(targetDoc, nextStage, currentUser);
+      if (!guard.ok) {
+        addToast({ type: 'warning', title: 'Transisi Ditolak', description: guard.error });
+        return;
+      }
+
+      const returnTargetLabel = returnStage === 'kadep_review' ? 'Kadep' : 'Draft Unit (Penginput)';
+      const nowLabel = currentUtcTimestamp();
+      setState((prev) => {
+        const doc = prev.documents.find((d) => d.id === docId);
+        if (!doc) return prev;
+
+        const auditEntry = makeAuditEntry({
+          doc,
+          actor: currentUser,
+          action: 'approval',
+          timestamp: nowLabel,
+          previousStatus: 'Menunggu Persetujuan Kadiv',
+          newStatus: approved ? 'Review QR' : `Revisi dari Kadiv (Dikembalikan ke ${returnTargetLabel})`,
+          details: approved
+            ? `Kadiv (${currentUser.name}) menyetujui dokumen dan meneruskan ke Departemen QR. Catatan: ${note.trim() || '-'}`
+            : `Kadiv (${currentUser.name}) mengembalikan dokumen 1 tingkat ke ${returnTargetLabel}: ${note.trim()}`,
+        });
+
+        const kadivNotif = makeWorkflowEvent({
+          eventType: 'kadiv_decided',
+          doc,
+          actorName: currentUser.name,
+          badgeLabel: approved ? 'Disetujui Kadiv' : 'Revisi dari Kadiv',
+          title: approved
+            ? `Kadiv Menyetujui: ${doc.title}`
+            : `Kadiv Mengembalikan ke ${returnTargetLabel}: ${doc.title}`,
+          description: approved
+            ? `Persetujuan Kadiv selesai. Dokumen diteruskan ke Review Departemen QR. ${note.trim()}`
+            : `Catatan revisi Kadiv: ${note.trim()}`,
           severity: approved ? 'info' : 'warning',
           targetAction: 'approval_queue',
           timestamp: nowLabel,
@@ -1577,7 +2073,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               actorName: currentUser.name,
               badgeLabel: 'Masuk Review QR',
               title: `Dokumen Masuk ke Departemen QR: ${doc.title}`,
-              description: `Dokumen ${doc.docNumber} (Unit ${doc.unit}) siap ditinjau oleh Admin Departemen QR.`,
+              description: `Dokumen ${doc.docNumber} (Unit ${doc.unit}) telah disetujui Kadep & Kadiv, siap ditinjau Admin QR.`,
               severity: 'info',
               targetAction: 'approval_queue',
               timestamp: nowLabel,
@@ -1589,17 +2085,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           documents: prev.documents.map((d) => {
             if (d.id !== docId) return d;
             const commentEntry: ReviewCommentEntry = {
-              id: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              stage: 'approver_review',
+              id: `rc-kadiv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              stage: 'kadiv_review',
               authorId: currentUser.id,
               authorName: currentUser.name,
               authorRole: currentUser.title,
               decision: approved ? 'approved' : 'revision_requested',
               comment:
-                note.trim() ||
-                (approved
-                  ? 'Disetujui oleh Approver (KADEPT/KADIV) dan diteruskan ke Review Departemen QR.'
-                  : 'Dikembalikan ke KANIT untuk perbaikan substansi.'),
+                note.trim() || 'Disetujui oleh Kadiv dan diteruskan ke Review Departemen QR.',
               timestamp: nowLabel,
             };
 
@@ -1608,6 +2101,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 ...d,
                 stage: 'qr_review',
                 workflowSubStatus: 'review_qr',
+                kadivApprovedBy: currentUser.name,
+                kadivApprovedAt: nowLabel,
                 approverWorkflowApproved: true,
                 approverWorkflowBy: currentUser.name,
                 approverWorkflowAt: nowLabel,
@@ -1620,33 +2115,33 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     actorName: currentUser.name,
                     actorRole: currentUser.title,
                     timestamp: nowLabel,
-                    note: `Disetujui Approver (alur kerja) — diteruskan ke Review Departemen QR. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`,
+                    note: `Disetujui Kadiv — diteruskan ke Review Departemen QR.${note.trim() ? ` Catatan: ${note.trim()}` : ''}`,
                   },
                 ],
               };
             }
             return {
               ...d,
-              stage: 'draft',
-              workflowSubStatus: 'perlu_revisi',
+              stage: returnStage,
+              workflowSubStatus: 'revisi_kadiv',
               approverWorkflowApproved: false,
               reviewFeedback: {
-                returnedBy: 'approver',
+                returnedBy: 'kadiv',
                 reviewerName: currentUser.name,
                 reviewerRole: currentUser.title,
                 date: nowLabel,
                 targetVersion: d.version,
-                note: note.trim() || 'Perlu revisi substansi sebelum diteruskan ke Departemen QR.',
+                note: note.trim(),
               },
               reviewComments: [commentEntry, ...(d.reviewComments ?? [])],
               history: [
                 ...d.history,
                 {
-                  stage: 'draft',
+                  stage: returnStage,
                   actorName: currentUser.name,
                   actorRole: currentUser.title,
                   timestamp: nowLabel,
-                  note: `Dikembalikan ke KANIT (Perlu Revisi): ${note.trim() || 'Perlu perbaikan substansi.'}`,
+                  note: `Dikembalikan Kadiv 1 tingkat ke ${returnTargetLabel}: ${note.trim()}`,
                 },
               ],
             };
@@ -1654,7 +2149,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           auditLogs: [auditEntry, ...prev.auditLogs].slice(0, 300),
           workflowNotifications: [
             ...(enteredQrNotif ? [enteredQrNotif] : []),
-            approverNotif,
+            kadivNotif,
             ...prev.workflowNotifications,
           ].slice(0, 80),
         };
@@ -1662,29 +2157,54 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       addToast({
         type: approved ? 'success' : 'warning',
-        title: approved ? 'Disetujui & Diteruskan ke Departemen QR' : 'Dikembalikan ke KANIT (Perlu Revisi)',
+        title: approved
+          ? 'Disetujui Kadiv → Diteruskan ke Departemen QR'
+          : `Dikembalikan 1 Tingkat ke ${returnTargetLabel}`,
         description: approved
-          ? 'Persetujuan alur kerja KADEPT/KADIV tercatat. Dokumen masuk tahap Review QR.'
-          : 'Catatan revisi telah dikirim ke KANIT unit pemilik.',
+          ? 'Persetujuan Kadiv tercatat. Dokumen masuk tahap Review QR.'
+          : 'Catatan revisi telah dikirim ke tahap sebelumnya untuk ditindaklanjuti.',
       });
     },
     [currentUser, state.documents, addToast]
   );
 
+  const submitApproverDecision: AppStoreValue['submitApproverDecision'] = useCallback(
+    (docId, approved, note) => {
+      const targetDoc = state.documents.find((d) => d.id === docId);
+      if (!targetDoc) return;
+      if (targetDoc.stage === 'kadiv_review') {
+        submitKadivDecision(docId, approved, note);
+        return;
+      }
+      submitKadepDecision(docId, approved, note);
+    },
+    [state.documents, submitKadepDecision, submitKadivDecision]
+  );
+
   const approverUpdateDocument: AppStoreValue['approverUpdateDocument'] = useCallback(
     async (docId, payload) => {
-      if (!currentUser || (currentUser.role !== 'approver' && currentUser.role !== 'admin_qr')) {
-        return { ok: false, error: 'Hanya Approver (KADEPT/KADIV) unit terkait atau Admin QR yang dapat mengedit pada tahap review.' };
+      if (
+        !currentUser ||
+        !['kadep', 'kadiv', 'admin_qr'].includes(currentUser.role)
+      ) {
+        return {
+          ok: false,
+          error: 'Hanya Kadep, Kadiv unit terkait, atau Admin QR yang dapat mengedit pada tahap review.',
+        };
       }
       const target = state.documents.find((d) => d.id === docId);
       if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
-      if (currentUser.role === 'approver' && !canApproveForUnit(currentUser, target.unit)) {
+      if (
+        (currentUser.role === 'kadep' || currentUser.role === 'kadiv') &&
+        !canApproveForUnit(currentUser, target.unit)
+      ) {
         return { ok: false, error: `Anda tidak memiliki kewenangan pada Unit ${target.unit}.` };
       }
 
       const nowLabel = currentUtcTimestamp();
       const resolvedTitle = payload.title?.trim() || target.title;
       let nextSpoData = target.spoData;
+      let nextKebijakanData = target.kebijakanData;
       const rawWordName = payload.wordFileName || target.wordFileName;
       const rawPdfName = payload.pdfFileName || target.pdfFileName;
       let nextWordName = rawWordName
@@ -1706,6 +2226,30 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const [docxBlob, pdfDataUri] = await Promise.all([
             generateSpoDocxBlob(nextSpoData),
             generateSpoPdfDataUri(nextSpoData),
+          ]);
+          const docxDataUrl = await blobToBase64DataUrl(docxBlob);
+          const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
+          nextWordName = buildTitleSyncedFileName(resolvedTitle, nextWordName, '.docx');
+          nextWordBase64 = docxDataUrl;
+          nextPdfName = buildTitleSyncedFileName(resolvedTitle, nextPdfName, '.pdf');
+          nextPdfBase64 = pdfRaw;
+        } catch {
+          // Keep existing binaries if regeneration fails
+        }
+      } else if (target.kebijakanData && payload.kebijakanPatch) {
+        nextKebijakanData = {
+          ...target.kebijakanData,
+          ...payload.kebijakanPatch,
+          title: resolvedTitle,
+          // Preserve official numbering & revision history controlled exclusively by Admin QR
+          docNumber: target.kebijakanData.docNumber,
+          revisionNumber: target.kebijakanData.revisionNumber,
+          revisionHistory: target.kebijakanData.revisionHistory,
+        };
+        try {
+          const [docxBlob, pdfDataUri] = await Promise.all([
+            generateKebijakanDocxBlob(nextKebijakanData),
+            generateKebijakanPdfDataUri(nextKebijakanData),
           ]);
           const docxDataUrl = await blobToBase64DataUrl(docxBlob);
           const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
@@ -1740,12 +2284,13 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
       }
 
+      const roleLabel = getRoleDisplayLabel(currentUser.role);
       setState((prev) => {
         const doc = prev.documents.find((d) => d.id === docId);
         if (!doc) return prev;
         const noteText =
           payload.comment.trim() ||
-          `Approver (${currentUser.name}) melakukan penyuntingan & koreksi dokumen sebelum persetujuan.`;
+          `${roleLabel} (${currentUser.name}) melakukan penyuntingan & koreksi dokumen sebelum persetujuan.`;
         const commentEntry: ReviewCommentEntry = {
           id: `rc-edit-${Date.now()}`,
           stage: doc.stage,
@@ -1762,8 +2307,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           action: 'edit',
           timestamp: nowLabel,
           previousStatus: 'Menunggu Persetujuan',
-          newStatus: 'Diperbarui Approver',
-          details: `Approver (${currentUser.name}) menyunting dokumen & menambahkan catatan review: ${noteText}`,
+          newStatus: `Diperbarui ${roleLabel}`,
+          details: `${roleLabel} (${currentUser.name}) menyunting dokumen & menambahkan catatan review: ${noteText}`,
         });
 
         return {
@@ -1775,6 +2320,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   title: payload.title?.trim() || d.title,
                   description: payload.description?.trim() || d.description,
                   spoData: nextSpoData ?? d.spoData,
+                  kebijakanData: nextKebijakanData ?? d.kebijakanData,
                   wordFileName: nextWordName,
                   wordFileBase64: nextWordBase64,
                   pdfFileName: nextPdfName,
@@ -1788,7 +2334,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                     {
                       id: `frev-app-${Date.now()}`,
                       version: d.version,
-                      stageLabel: 'Koreksi / Edit oleh Approver (KADEPT/KADIV)',
+                      stageLabel: `Koreksi / Edit oleh ${roleLabel}`,
                       wordFileName: nextWordName,
                       pdfFileName: nextPdfName,
                       uploadedBy: currentUser.name,
@@ -1803,7 +2349,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       actorName: currentUser.name,
                       actorRole: currentUser.title,
                       timestamp: nowLabel,
-                      note: `Penyuntingan Approver: ${noteText}`,
+                      note: `Penyuntingan ${roleLabel}: ${noteText}`,
                     },
                   ],
                 }
@@ -1815,7 +2361,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       addToast({
         type: 'success',
-        title: 'Koreksi Approver Tersimpan',
+        title: `Koreksi ${roleLabel} Tersimpan`,
         description: 'Perubahan dokumen dan catatan review telah disimpan serta dicatat di Audit Log.',
       });
       return { ok: true };
@@ -1825,7 +2371,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const updateOfficialSpoMeta: AppStoreValue['updateOfficialSpoMeta'] = useCallback(
     async (docId, payload) => {
-      if (!currentUser || currentUser.role !== 'admin_qr') {
+      if (!currentUser || !canManageRevisionHistory(currentUser)) {
         return {
           ok: false,
           error: 'Hanya Admin Departemen QR yang berwenang menetapkan Nomor Dokumen, Nomor Revisi, dan Riwayat Perubahan resmi.',
@@ -1848,12 +2394,31 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const nowLabel = currentUtcTimestamp();
       const extractedSeq = extractSequenceFromDocNumber(cleanNumber) ?? target.sequenceNumber;
       const nextRevNum =
-        payload.revisionNumber?.trim() || target.spoData?.revisionNumber || '00';
-      const nextRevHistory = payload.revisionHistory ?? target.spoData?.revisionHistory ?? [];
+        payload.revisionNumber?.trim() ||
+        target.spoData?.revisionNumber ||
+        target.kebijakanData?.revisionNumber ||
+        '00';
+      const nextRevHistory =
+        payload.revisionHistory ??
+        target.spoData?.revisionHistory ??
+        target.kebijakanData?.revisionHistory ??
+        [];
 
       let nextSpoData: SpoDocumentData | undefined = target.spoData
         ? {
             ...target.spoData,
+            docNumber: cleanNumber,
+            revisionNumber: nextRevNum,
+            revisionHistory: nextRevHistory.map((row) => ({
+              ...row,
+              docNumber: row.docNumber.trim() || cleanNumber,
+            })),
+          }
+        : undefined;
+
+      let nextKebijakanData: KebijakanDocumentData | undefined = target.kebijakanData
+        ? {
+            ...target.kebijakanData,
             docNumber: cleanNumber,
             revisionNumber: nextRevNum,
             revisionHistory: nextRevHistory.map((row) => ({
@@ -1898,6 +2463,36 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         } catch {
           // Keep metadata updated even if binary rebuild skips
         }
+      } else if (nextKebijakanData) {
+        try {
+          const [docxBlob, pdfDataUri] = await Promise.all([
+            generateKebijakanDocxBlob(nextKebijakanData),
+            generateKebijakanPdfDataUri(nextKebijakanData),
+          ]);
+          const docxDataUrl = await blobToBase64DataUrl(docxBlob);
+          const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
+          nextWordName = buildTitleSyncedFileName(nextKebijakanData.title, target.wordFileName, '.docx');
+          nextWordBase64 = docxDataUrl;
+          nextPdfName = buildTitleSyncedFileName(nextKebijakanData.title, target.pdfFileName, '.pdf');
+          nextPdfBase64 = pdfRaw;
+
+          await putVaultFile({
+            key: buildDocFileVaultKey(docId, 'draft_word'),
+            fileName: nextWordName,
+            mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            dataUrl: docxDataUrl,
+            updatedAt: nowLabel,
+          });
+          await putVaultFile({
+            key: buildDocFileVaultKey(docId, 'draft_pdf'),
+            fileName: nextPdfName,
+            mimeType: 'application/pdf',
+            dataUrl: pdfDataUri,
+            updatedAt: nowLabel,
+          });
+        } catch {
+          // Keep metadata updated even if binary rebuild skips
+        }
       }
 
       setState((prev) => {
@@ -1922,6 +2517,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   docNumber: cleanNumber,
                   sequenceNumber: extractedSeq,
                   spoData: nextSpoData,
+                  kebijakanData: nextKebijakanData,
                   wordFileName: nextWordName,
                   wordFileBase64: nextWordBase64,
                   pdfFileName: nextPdfName,
@@ -1959,7 +2555,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!currentUser) return { ok: false, error: 'Sesi pengguna tidak aktif.' };
       const target = state.documents.find((d) => d.id === docId);
       if (!target) return { ok: false, error: 'Dokumen tidak ditemukan.' };
-      if (!canInputForUnit(currentUser, target.unit)) {
+      const isDirekturOwnDoc =
+        currentUser.role === 'direktur' && target.createdByUserId === currentUser.id;
+      if (!isDirekturOwnDoc && !canInputForUnit(currentUser, target.unit)) {
         return {
           ok: false,
           error: `Anda tidak memiliki kewenangan merevisi dokumen milik Unit ${target.unit}.`,
@@ -2005,8 +2603,13 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
       }
 
-      const resolvedTitle = payload.title?.trim() || payload.spoPatch?.title?.trim() || target.title;
+      const resolvedTitle =
+        payload.title?.trim() ||
+        payload.spoPatch?.title?.trim() ||
+        payload.kebijakanPatch?.title?.trim() ||
+        target.title;
       let nextSpoData = target.spoData;
+      let nextKebijakanData = target.kebijakanData;
       const rawWordName = payload.wordFileName?.trim() || target.wordFileName;
       const rawPdfName = payload.pdfFileName?.trim() || target.pdfFileName;
       let nextWordName = rawWordName
@@ -2024,12 +2627,41 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ...payload.spoPatch,
           title: resolvedTitle,
         };
-        // Regenerate SPO Word & PDF if user edited SPO content and did not upload custom replacements
         if (!payload.wordFileBase64 || !payload.pdfFileBase64) {
           try {
             const [docxBlob, pdfDataUri] = await Promise.all([
               generateSpoDocxBlob(nextSpoData),
               generateSpoPdfDataUri(nextSpoData),
+            ]);
+            const docxDataUrl = await blobToBase64DataUrl(docxBlob);
+            const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
+            if (!payload.wordFileBase64) {
+              nextWordName = buildTitleSyncedFileName(resolvedTitle, nextWordName, '.docx');
+              nextWordBase64 = docxDataUrl;
+            }
+            if (!payload.pdfFileBase64) {
+              nextPdfName = buildTitleSyncedFileName(resolvedTitle, nextPdfName, '.pdf');
+              nextPdfBase64 = pdfRaw;
+            }
+          } catch {
+            // Keep existing binaries if regeneration skips
+          }
+        }
+      } else if (target.kebijakanData && payload.kebijakanPatch) {
+        nextKebijakanData = {
+          ...target.kebijakanData,
+          ...payload.kebijakanPatch,
+          title: resolvedTitle,
+          // Keep Admin QR controlled numbering & revision history intact
+          docNumber: target.kebijakanData.docNumber,
+          revisionNumber: target.kebijakanData.revisionNumber,
+          revisionHistory: target.kebijakanData.revisionHistory,
+        };
+        if (!payload.wordFileBase64 || !payload.pdfFileBase64) {
+          try {
+            const [docxBlob, pdfDataUri] = await Promise.all([
+              generateKebijakanDocxBlob(nextKebijakanData),
+              generateKebijakanPdfDataUri(nextKebijakanData),
             ]);
             const docxDataUrl = await blobToBase64DataUrl(docxBlob);
             const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
@@ -2091,14 +2723,22 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
       }
 
-      const returnedByQr =
-        target.workflowSubStatus === 'revisi_qr' ||
-        target.reviewFeedback?.returnedBy === 'qr' ||
-        currentUser.role === 'approver';
+      // Determine exact resubmit destination in the 5-role hierarchy
+      const resolveResubmitTarget = (): LifecycleStage => {
+        if (target.workflowSubStatus === 'revisi_qr' || target.reviewFeedback?.returnedBy === 'qr') {
+          return 'qr_review';
+        }
+        if (target.workflowSubStatus === 'revisi_kadiv' || target.reviewFeedback?.returnedBy === 'kadiv') {
+          return 'kadiv_review';
+        }
+        if (target.workflowSubStatus === 'revisi_kadep' || target.reviewFeedback?.returnedBy === 'kadep') {
+          return 'kadep_review';
+        }
+        return getInitialSubmissionStage(currentUser);
+      };
+
       const targetStage: LifecycleStage = payload.resubmitAfterSave
-        ? returnedByQr
-          ? 'qr_review'
-          : 'approver_review'
+        ? resolveResubmitTarget()
         : target.stage;
 
       if (payload.resubmitAfterSave) {
@@ -2114,6 +2754,13 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
 
+      const targetStageLabel =
+        targetStage === 'qr_review'
+          ? 'Review Departemen QR'
+          : targetStage === 'kadiv_review'
+          ? 'Persetujuan Kadiv'
+          : 'Persetujuan Kadep';
+
       const noteText =
         payload.revisionNote.trim() ||
         `Perbaikan revisi dokumen oleh ${currentUser.name} (${currentUser.unit}).`;
@@ -2123,9 +2770,11 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (!doc) return prev;
 
         const nextSubStatus: WorkflowSubStatus = payload.resubmitAfterSave
-          ? returnedByQr
+          ? targetStage === 'qr_review'
             ? 'review_qr'
-            : 'menunggu_persetujuan'
+            : targetStage === 'kadiv_review'
+            ? 'menunggu_kadiv'
+            : 'menunggu_kadep'
           : doc.workflowSubStatus;
 
         const auditEntry = makeAuditEntry({
@@ -2133,25 +2782,33 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           actor: currentUser,
           action: payload.resubmitAfterSave ? 'status_change' : 'edit',
           timestamp: nowLabel,
-          previousStatus: doc.workflowSubStatus === 'revisi_qr' ? 'Revisi QR' : 'Perlu Revisi',
+          previousStatus:
+            doc.workflowSubStatus === 'revisi_qr'
+              ? 'Revisi QR'
+              : doc.workflowSubStatus === 'revisi_kadiv'
+              ? 'Revisi Kadiv'
+              : doc.workflowSubStatus === 'revisi_kadep'
+              ? 'Revisi Kadep'
+              : 'Perlu Revisi',
           newStatus: payload.resubmitAfterSave
-            ? returnedByQr
-              ? 'Review QR (Pengajuan Ulang)'
-              : 'Menunggu Persetujuan Approver'
-            : 'Revisi Tersimpan (Draft Unit)',
+            ? `${targetStageLabel} (Pengajuan Ulang)`
+            : 'Revisi Tersimpan',
           details: `${currentUser.name} memperbaiki dokumen (${doc.version}) — ${noteText}`,
         });
 
         const notif = payload.resubmitAfterSave
           ? makeWorkflowEvent({
-              eventType: returnedByQr ? 'entered_qr_review' : 'submitted_to_approver',
+              eventType:
+                targetStage === 'qr_review'
+                  ? 'entered_qr_review'
+                  : targetStage === 'kadiv_review'
+                  ? 'submitted_to_kadiv'
+                  : 'submitted_to_kadep',
               doc,
               actorName: currentUser.name,
-              badgeLabel: returnedByQr ? 'Revisi Diajukan ke QR' : 'Revisi Diajukan ke Approver',
+              badgeLabel: `Revisi Diajukan ke ${targetStage === 'qr_review' ? 'QR' : targetStage === 'kadiv_review' ? 'Kadiv' : 'Kadep'}`,
               title: `Revisi Dokumen Diajukan Kembali: ${payload.title?.trim() || doc.title}`,
-              description: `${currentUser.name} menyelesaikan perbaikan revisi dan mengirim ulang ke ${
-                returnedByQr ? 'Departemen QR' : 'KADEPT/KADIV Approver'
-              }.`,
+              description: `${currentUser.name} menyelesaikan perbaikan revisi dan mengirim ulang ke ${targetStageLabel}.`,
               severity: 'info',
               targetAction: 'approval_queue',
               timestamp: nowLabel,
@@ -2163,14 +2820,14 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             ? {
                 id: prevRevId,
                 version: doc.version,
-                stageLabel: 'Arsip Sebelum Revisi KANIT (Tersimpan Utuh)',
+                stageLabel: 'Arsip Sebelum Revisi (Tersimpan Utuh)',
                 wordFileName: doc.wordFileName,
                 pdfFileName: doc.pdfFileName,
                 wordVaultKey: prevWordVaultKey,
                 pdfVaultKey: prevPdfVaultKey,
                 uploadedBy: doc.createdBy,
                 uploadedAt: nowLabel,
-                note: 'Salinan arsip sebelum diperbarui oleh KANIT.',
+                note: 'Salinan arsip sebelum diperbarui.',
               }
             : null;
 
@@ -2178,8 +2835,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           id: newRevId,
           version: doc.version,
           stageLabel: payload.resubmitAfterSave
-            ? `Hasil Revisi KANIT → Diajukan ke ${returnedByQr ? 'Review QR' : 'Approver'}`
-            : 'Hasil Revisi KANIT (Disimpan)',
+            ? `Hasil Revisi → Diajukan ke ${targetStageLabel}`
+            : 'Hasil Revisi (Disimpan)',
           wordFileName: nextWordName,
           pdfFileName: nextPdfName,
           wordVaultKey: newWordVaultKey,
@@ -2200,6 +2857,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   additionalNotes:
                     payload.additionalNotes !== undefined ? payload.additionalNotes : d.additionalNotes,
                   spoData: nextSpoData ?? d.spoData,
+                  kebijakanData: nextKebijakanData ?? d.kebijakanData,
                   wordFileName: nextWordName,
                   wordFileBase64: nextWordBase64,
                   pdfFileName: nextPdfName,
@@ -2208,6 +2866,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   fileName: nextPdfName || nextWordName || d.fileName,
                   stage: targetStage,
                   workflowSubStatus: nextSubStatus,
+                  reviewFeedback: payload.resubmitAfterSave ? undefined : d.reviewFeedback,
                   fileRevisions: [
                     ...d.fileRevisions,
                     ...(archiveEntry ? [archiveEntry] : []),
@@ -2221,9 +2880,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                       actorRole: currentUser.title,
                       timestamp: nowLabel,
                       note: payload.resubmitAfterSave
-                        ? `Perbaikan revisi selesai & diajukan kembali ke ${
-                            returnedByQr ? 'Departemen QR' : 'Approver (KADEPT/KADIV)'
-                          }: ${noteText}`
+                        ? `Perbaikan revisi selesai & diajukan kembali ke ${targetStageLabel}: ${noteText}`
                         : `Perbaikan revisi disimpan oleh ${currentUser.name}: ${noteText}`,
                     },
                   ],
@@ -2243,7 +2900,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ? 'Revisi Berhasil Diajukan Kembali'
           : 'Perubahan Revisi Tersimpan',
         description: payload.resubmitAfterSave
-          ? `Dokumen dikirim kembali ke ${returnedByQr ? 'Departemen QR' : 'Approver (KADEPT/KADIV)'}. Versi berkas sebelumnya tetap tersimpan.`
+          ? `Dokumen dikirim kembali ke ${targetStageLabel}. Versi berkas sebelumnya tetap tersimpan.`
           : 'Revisi dokumen tersimpan rapi tanpa menimpa versi berkas sebelumnya.',
       });
       return { ok: true };
@@ -2270,8 +2927,16 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const prevRevId = `frev-qr-prev-${Date.now()}`;
       const newRevId = `frev-qr-edit-${Date.now() + 1}`;
       const extractedSeq = extractSequenceFromDocNumber(cleanNumber) ?? target.sequenceNumber;
-      const nextRevNum = payload.revisionNumber?.trim() || target.spoData?.revisionNumber || '00';
-      const nextRevHistory = payload.revisionHistory ?? target.spoData?.revisionHistory ?? [];
+      const nextRevNum =
+        payload.revisionNumber?.trim() ||
+        target.spoData?.revisionNumber ||
+        target.kebijakanData?.revisionNumber ||
+        '00';
+      const nextRevHistory =
+        payload.revisionHistory ??
+        target.spoData?.revisionHistory ??
+        target.kebijakanData?.revisionHistory ??
+        [];
 
       // Preserve prior active files in versioned vault slots so previous versions are NEVER overwritten
       let prevWordVaultKey: string | undefined;
@@ -2308,8 +2973,13 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
       }
 
-      const resolvedTitle = payload.title?.trim() || payload.spoPatch?.title?.trim() || target.title;
+      const resolvedTitle =
+        payload.title?.trim() ||
+        payload.spoPatch?.title?.trim() ||
+        payload.kebijakanPatch?.title?.trim() ||
+        target.title;
       let nextSpoData = target.spoData;
+      let nextKebijakanData = target.kebijakanData;
       const rawWordName = payload.wordFileName?.trim() || target.wordFileName;
       const rawPdfName = payload.pdfFileName?.trim() || target.pdfFileName;
       let nextWordName = rawWordName
@@ -2338,6 +3008,38 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             const [docxBlob, pdfDataUri] = await Promise.all([
               generateSpoDocxBlob(nextSpoData),
               generateSpoPdfDataUri(nextSpoData),
+            ]);
+            const docxDataUrl = await blobToBase64DataUrl(docxBlob);
+            const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
+            if (!payload.wordFileBase64) {
+              nextWordName = buildTitleSyncedFileName(resolvedTitle, nextWordName, '.docx');
+              nextWordBase64 = docxDataUrl;
+            }
+            if (!payload.pdfFileBase64) {
+              nextPdfName = buildTitleSyncedFileName(resolvedTitle, nextPdfName, '.pdf');
+              nextPdfBase64 = pdfRaw;
+            }
+          } catch {
+            // Keep existing files if regeneration skips
+          }
+        }
+      } else if (target.kebijakanData) {
+        nextKebijakanData = {
+          ...target.kebijakanData,
+          ...(payload.kebijakanPatch ?? {}),
+          title: resolvedTitle,
+          docNumber: cleanNumber,
+          revisionNumber: nextRevNum,
+          revisionHistory: nextRevHistory.map((row) => ({
+            ...row,
+            docNumber: row.docNumber.trim() || cleanNumber,
+          })),
+        };
+        if (!payload.wordFileBase64 || !payload.pdfFileBase64) {
+          try {
+            const [docxBlob, pdfDataUri] = await Promise.all([
+              generateKebijakanDocxBlob(nextKebijakanData),
+              generateKebijakanPdfDataUri(nextKebijakanData),
             ]);
             const docxDataUrl = await blobToBase64DataUrl(docxBlob);
             const pdfRaw = pdfDataUri.includes(',') ? pdfDataUri.split(',')[1] : pdfDataUri;
@@ -2445,7 +3147,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const newRevEntry: DocumentFileRevision = {
           id: newRevId,
           version: doc.version,
-          stageLabel: 'Koreksi / Revisi oleh Admin QR (Tahap 3)',
+          stageLabel: 'Koreksi / Revisi oleh Admin QR (Review QR)',
           wordFileName: nextWordName,
           pdfFileName: nextPdfName,
           wordVaultKey: newWordVaultKey,
@@ -2468,6 +3170,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                   additionalNotes:
                     payload.additionalNotes !== undefined ? payload.additionalNotes : d.additionalNotes,
                   spoData: nextSpoData ?? d.spoData,
+                  kebijakanData: nextKebijakanData ?? d.kebijakanData,
                   wordFileName: nextWordName,
                   wordFileBase64: nextWordBase64,
                   pdfFileName: nextPdfName,
@@ -2518,16 +3221,28 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
 
+      if (!approved && !note.trim()) {
+        addToast({
+          type: 'warning',
+          title: 'Catatan Revisi Wajib Diisi',
+          description: 'Masukkan catatan revisi yang jelas sebelum mengembalikan dokumen ke tingkat sebelumnya.',
+        });
+        return;
+      }
+
       const targetCheck = state.documents.find((d) => d.id === docId);
       if (!targetCheck) return;
       const policy = getDocumentWorkflowPolicy(targetCheck.category);
       const nextApprovedStage: LifecycleStage = policy.requiresSignedScan
         ? 'ready_to_print'
         : 'pending_verification';
+      const returnStage = getReturnTargetStage(targetCheck, 'qr');
+      const returnTargetLabel =
+        returnStage === 'kadiv_review' ? 'Kadiv (1 Tingkat di Bawah QR)' : `Pembuat Dokumen (Unit ${targetCheck.unit})`;
 
       const guard = validateStageTransition(
         targetCheck,
-        approved ? nextApprovedStage : 'draft',
+        approved ? nextApprovedStage : returnStage,
         currentUser
       );
       if (!guard.ok) {
@@ -2559,7 +3274,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             ? targetPolicy.requiresSignedScan
               ? `Review QR selesai. Status ditetapkan "Disetujui QR – Siap Dicetak" (${targetPolicy.signatureSummary}) dan dikembalikan ke pemilik dokumen Unit ${target.unit}. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`
               : `Review QR selesai untuk ${getDocumentCategoryLabel(target.category)} (tanpa tanda tangan manual). Dokumen langsung masuk tahap Finalisasi & Rilis Admin QR. ${note.trim() ? `Catatan: ${note.trim()}` : ''}`
-            : `Dikembalikan ke Unit ${target.unit} (Revisi QR): ${note.trim() || 'Perlu penyesuaian format & standar MHKN.'}`,
+            : `Dikembalikan QR 1 tingkat ke ${returnTargetLabel} (Revisi QR): ${note.trim()}`,
         });
 
         const qrDecisionNotif = makeWorkflowEvent({
@@ -2572,7 +3287,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : `QR Mengembalikan untuk Revisi: ${target.title}`,
           description: approved
             ? `Review Departemen QR lolos untuk ${target.docNumber}. ${note.trim() || ''}`
-            : `Catatan revisi QR: ${note.trim() || 'Perlu perbaikan format & standar MHKN.'}`,
+            : `Dikembalikan 1 tingkat ke ${returnTargetLabel}. Catatan revisi QR: ${note.trim()}`,
           severity: approved ? 'info' : 'warning',
           targetAction: 'approval_queue',
           timestamp: nowLabel,
@@ -2694,7 +3409,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
             return {
               ...doc,
-              stage: 'draft',
+              stage: returnStage,
               workflowSubStatus: 'revisi_qr',
               qrReviewedBy: currentUser.name,
               qrReviewedAt: nowLabel,
@@ -2704,17 +3419,17 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 reviewerRole: currentUser.title,
                 date: nowLabel,
                 targetVersion: doc.version,
-                note: note.trim() || 'Perlu perbaikan sesuai standar pengendalian dokumen QR.',
+                note: note.trim(),
               },
               reviewComments: [qrCommentEntry, ...(doc.reviewComments ?? [])],
               history: [
                 ...doc.history,
                 {
-                  stage: 'draft',
+                  stage: returnStage,
                   actorName: currentUser.name,
                   actorRole: currentUser.title,
                   timestamp: nowLabel,
-                  note: `Revisi QR — dikembalikan ke Unit ${doc.unit}: ${note.trim() || 'Perlu perbaikan format.'}`,
+                  note: `Revisi QR — dikembalikan 1 tingkat ke ${returnTargetLabel}: ${note.trim()}`,
                 },
               ],
             };
@@ -2734,12 +3449,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           ? policy.requiresSignedScan
             ? 'Disetujui QR – Siap Dicetak'
             : 'Lolos Review QR – Siap Finalisasi QR'
-          : 'Dikembalikan ke Unit (Revisi QR)',
+          : `Dikembalikan 1 Tingkat ke ${returnTargetLabel}`,
         description: approved
           ? policy.requiresSignedScan
             ? 'Hasil review siap dicetak & ditandatangani manual sesuai jenis dokumen.'
             : 'Dokumen tanpa TTD manual langsung masuk tahap Finalisasi & Rilis Admin QR.'
-          : 'Catatan koreksi QR telah dikirim kembali ke unit pemilik.',
+          : 'Catatan koreksi QR telah dikirim ke tahap sebelumnya untuk ditindaklanjuti.',
       });
     },
     [currentUser, state.documents, addToast]
@@ -4338,6 +5053,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         if (!sourcePdf && target.spoData) {
           sourcePdf = await generateSpoPdfDataUri(target.spoData);
+        } else if (!sourcePdf && target.kebijakanData) {
+          sourcePdf = await generateKebijakanPdfDataUri(target.kebijakanData);
         }
         if (!sourcePdf) {
           const error = 'Belum ada file PDF asli yang diunggah untuk dokumen ini.';
@@ -4383,7 +5100,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const createUserAccount: AppStoreValue['createUserAccount'] = useCallback(
-    (input) => {
+    async (input) => {
       if (!currentUser || currentUser.role !== 'admin_qr') {
         return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang membuat akun pengguna.' };
       }
@@ -4397,35 +5114,92 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!input.password || input.password.trim().length < 6) {
         return { ok: false, error: 'Kata sandi minimal 6 karakter.' };
       }
-      const { passwordHash, passwordSalt } = hashUserPassword(input.password);
-      const newAccount: UserAccount = {
-        ...input,
+
+      const canonicalPayload = {
+        name: input.name.trim(),
         email: normalized,
-        password: '',
-        passwordHash,
-        passwordSalt,
-        id: `usr-${Date.now()}`,
-        active: true,
-        createdAt: currentWibToday(),
+        password: input.password.trim(),
+        role: normalizeUserRole(input.role, input.positionLevel),
+        positionLevel: input.positionLevel,
+        title: input.title.trim(),
+        unit: input.unit.trim(),
+        managedUnits:
+          input.role === 'kadep' || input.role === 'kadiv'
+            ? input.managedUnits && input.managedUnits.length > 0
+              ? input.managedUnits
+              : [input.unit.trim()]
+            : undefined,
       };
-      setState((prev) => ({
-        ...prev,
-        users: [newAccount, ...prev.users],
-      }));
-      addToast({
-        type: 'success',
-        title: 'Akun Karyawan Dibuat',
-        description: `${newAccount.name} (${newAccount.title}) siap langsung login dengan sandi terenkripsi.`,
-      });
-      return { ok: true };
+
+      try {
+        const res = await fetch('/api/accounts', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+          body: JSON.stringify(canonicalPayload),
+        });
+        const payload = (await res.json()) as {
+          ok?: boolean;
+          user?: UserAccount;
+          users?: UserAccount[];
+          error?: string;
+        };
+        if (!res.ok || !payload.ok || !payload.user) {
+          return {
+            ok: false,
+            error:
+              res.status === 401
+                ? 'Sesi keamanan Admin QR telah berakhir setelah muat ulang halaman. Silakan keluar lalu login kembali sebagai Admin QR untuk menambahkan akun.'
+                : payload.error ?? 'Gagal menyimpan akun baru ke database.',
+          };
+        }
+
+        const { passwordHash, passwordSalt } = hashUserPassword(canonicalPayload.password);
+        const createdUser = normalizeCanonicalUserProfile({
+          ...payload.user,
+          password: '',
+          passwordHash,
+          passwordSalt,
+        });
+
+        setState((prev) => {
+          const nextUsers =
+            Array.isArray(payload.users) && payload.users.length > 0
+              ? mergeServerAccountsWithLocal(payload.users, [createdUser, ...prev.users])
+              : [createdUser, ...prev.users];
+          writeDedicatedAccountsStorage(nextUsers);
+          return {
+            ...prev,
+            users: nextUsers,
+          };
+        });
+
+        addToast({
+          type: 'success',
+          title: 'Akun Karyawan Dibuat',
+          description: `${createdUser.name} (${createdUser.title}) tersimpan permanen di database dan siap langsung login.`,
+        });
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          error: 'Koneksi ke server database terputus. Akun belum tersimpan, silakan coba lagi.',
+        };
+      }
     },
     [currentUser, state.users, addToast]
   );
 
   const updateUserAccount: AppStoreValue['updateUserAccount'] = useCallback(
-    (userId, patch) => {
+    async (userId, patch) => {
       if (!currentUser || currentUser.role !== 'admin_qr') {
         return { ok: false, error: 'Hanya Admin QR yang berwenang mengubah data akun.' };
+      }
+      const existing = state.users.find((u) => u.id === userId);
+      if (!existing) {
+        return { ok: false, error: 'Akun tidak ditemukan.' };
       }
       const normalizedEmail = patch.email.trim().toLowerCase();
       if (!normalizedEmail || !normalizedEmail.includes('@')) {
@@ -4441,40 +5215,90 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (userId === currentUser.id && patch.role !== 'admin_qr') {
         return { ok: false, error: 'Anda tidak dapat menurunkan peran Admin QR pada akun Anda sendiri.' };
       }
-      setState((prev) => ({
-        ...prev,
-        users: prev.users.map((u) =>
-          u.id === userId
-            ? {
-                ...u,
-                name: patch.name.trim(),
-                email: normalizedEmail,
-                role: patch.role,
-                positionLevel: patch.positionLevel,
-                title: patch.title.trim(),
-                unit: patch.unit,
-                managedUnits:
-                  patch.role === 'approver'
-                    ? patch.managedUnits && patch.managedUnits.length > 0
-                      ? patch.managedUnits
-                      : [patch.unit]
-                    : undefined,
-              }
-            : u
-        ),
-      }));
-      addToast({
-        type: 'success',
-        title: 'Data Akun Diperbarui',
-        description: `Perubahan profil & hak akses ${patch.name.trim()} telah disimpan.`,
-      });
-      return { ok: true };
+
+      const canonicalPatch = {
+        name: patch.name.trim(),
+        email: normalizedEmail,
+        role: normalizeUserRole(patch.role, patch.positionLevel),
+        positionLevel: patch.positionLevel,
+        title: patch.title.trim(),
+        unit: patch.unit.trim(),
+        managedUnits:
+          patch.role === 'kadep' || patch.role === 'kadiv'
+            ? patch.managedUnits && patch.managedUnits.length > 0
+              ? patch.managedUnits
+              : [patch.unit.trim()]
+            : undefined,
+      };
+
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(userId)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+          body: JSON.stringify(canonicalPatch),
+        });
+        const payload = (await res.json()) as {
+          ok?: boolean;
+          user?: UserAccount;
+          users?: UserAccount[];
+          error?: string;
+        };
+        if (!res.ok || !payload.ok || !payload.user) {
+          return {
+            ok: false,
+            error:
+              res.status === 401
+                ? 'Sesi keamanan Admin QR telah berakhir setelah muat ulang halaman. Silakan keluar lalu login kembali sebagai Admin QR untuk memperbarui data akun secara permanen.'
+                : payload.error ?? 'Gagal menyimpan perubahan akun ke database.',
+          };
+        }
+
+        const updatedUser = normalizeCanonicalUserProfile({
+          ...existing,
+          ...payload.user,
+          password: '',
+          passwordHash: existing.passwordHash,
+          passwordSalt: existing.passwordSalt,
+        });
+
+        setState((prev) => {
+          const nextUsers =
+            Array.isArray(payload.users) && payload.users.length > 0
+              ? mergeServerAccountsWithLocal(payload.users, prev.users)
+              : prev.users.map((u) => (u.id === userId ? updatedUser : u));
+          const updatedState = propagateUserIdentityChange(
+            {
+              ...prev,
+              users: nextUsers,
+            },
+            existing,
+            updatedUser
+          );
+          writeDedicatedAccountsStorage(updatedState.users);
+          return updatedState;
+        });
+
+        addToast({
+          type: 'success',
+          title: 'Data Akun Disinkronkan Permanen',
+          description: `Perubahan profil ${updatedUser.name} tersimpan di database dan langsung aktif pada seluruh modul.`,
+        });
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          error: 'Koneksi ke server database terputus. Perubahan akun belum tersimpan, silakan coba lagi.',
+        };
+      }
     },
     [currentUser, state.users, addToast]
   );
 
   const resetUserPassword: AppStoreValue['resetUserPassword'] = useCallback(
-    (userId, newPassword) => {
+    async (userId, newPassword) => {
       if (!currentUser || currentUser.role !== 'admin_qr') {
         return { ok: false, error: 'Hanya Admin QR yang berwenang mereset kata sandi akun.' };
       }
@@ -4483,25 +5307,56 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const target = state.users.find((u) => u.id === userId);
       if (!target) return { ok: false, error: 'Akun tidak ditemukan.' };
-      const { passwordHash, passwordSalt } = hashUserPassword(newPassword);
-      setState((prev) => ({
-        ...prev,
-        users: prev.users.map((u) =>
-          u.id === userId ? { ...u, password: '', passwordHash, passwordSalt } : u
-        ),
-      }));
-      addToast({
-        type: 'success',
-        title: 'Kata Sandi Direset',
-        description: `Kata sandi baru untuk ${target.name} telah disimpan secara aman.`,
-      });
-      return { ok: true };
+
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(userId)}/reset-password`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+          body: JSON.stringify({ newPassword: newPassword.trim() }),
+        });
+        const payload = (await res.json()) as { ok?: boolean; error?: string };
+        if (!res.ok || !payload.ok) {
+          return {
+            ok: false,
+            error:
+              res.status === 401
+                ? 'Sesi keamanan Admin QR telah berakhir. Silakan login kembali sebagai Admin QR.'
+                : payload.error ?? 'Gagal mereset kata sandi di database.',
+          };
+        }
+
+        const { passwordHash, passwordSalt } = hashUserPassword(newPassword.trim());
+        setState((prev) => {
+          const nextUsers = prev.users.map((u) =>
+            u.id === userId ? { ...u, password: '', passwordHash, passwordSalt } : u
+          );
+          writeDedicatedAccountsStorage(nextUsers);
+          return {
+            ...prev,
+            users: nextUsers,
+          };
+        });
+        addToast({
+          type: 'success',
+          title: 'Kata Sandi Direset',
+          description: `Kata sandi baru untuk ${target.name} telah disimpan permanen di database.`,
+        });
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          error: 'Koneksi ke server database terputus. Reset kata sandi gagal disimpan.',
+        };
+      }
     },
     [currentUser, state.users, addToast]
   );
 
   const deleteUserAccount: AppStoreValue['deleteUserAccount'] = useCallback(
-    (userId) => {
+    async (userId) => {
       if (!currentUser || currentUser.role !== 'admin_qr') {
         return { ok: false, error: 'Hanya Admin QR yang berwenang menghapus akun.' };
       }
@@ -4510,22 +5365,52 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
       const target = state.users.find((u) => u.id === userId);
       if (!target) return { ok: false, error: 'Akun tidak ditemukan.' };
-      setState((prev) => ({
-        ...prev,
-        users: prev.users.filter((u) => u.id !== userId),
-      }));
-      addToast({
-        type: 'info',
-        title: 'Akun Dihapus',
-        description: `Akun ${target.name} (${target.email}) telah dihapus dari sistem.`,
-      });
-      return { ok: true };
+
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(userId)}`, {
+          method: 'DELETE',
+          headers: {
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+        });
+        const payload = (await res.json()) as { ok?: boolean; users?: UserAccount[]; error?: string };
+        if (!res.ok || !payload.ok) {
+          const errorMsg =
+            res.status === 401
+              ? 'Sesi keamanan Admin QR telah berakhir. Silakan login kembali sebagai Admin QR.'
+              : payload.error ?? 'Gagal menghapus akun dari database.';
+          addToast({ type: 'error', title: 'Gagal Menghapus Akun', description: errorMsg });
+          return { ok: false, error: errorMsg };
+        }
+
+        setState((prev) => {
+          const nextUsers =
+            Array.isArray(payload.users) && payload.users.length > 0
+              ? mergeServerAccountsWithLocal(payload.users, prev.users)
+              : prev.users.filter((u) => u.id !== userId);
+          writeDedicatedAccountsStorage(nextUsers);
+          return {
+            ...prev,
+            users: nextUsers,
+          };
+        });
+        addToast({
+          type: 'info',
+          title: 'Akun Dihapus',
+          description: `Akun ${target.name} (${target.email}) telah dihapus permanen dari database.`,
+        });
+        return { ok: true };
+      } catch {
+        const errorMsg = 'Koneksi ke server database terputus. Penghapusan akun dibatalkan.';
+        addToast({ type: 'error', title: 'Gagal Menghapus Akun', description: errorMsg });
+        return { ok: false, error: errorMsg };
+      }
     },
     [currentUser, state.users, addToast]
   );
 
   const toggleUserActive = useCallback(
-    (userId: string) => {
+    async (userId: string) => {
       if (!currentUser || currentUser.role !== 'admin_qr') return;
       if (currentUser.id === userId) {
         addToast({
@@ -4535,17 +5420,56 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         });
         return;
       }
-      setState((prev) => ({
-        ...prev,
-        users: prev.users.map((u) => (u.id === userId ? { ...u, active: !u.active } : u)),
-      }));
-      addToast({
-        type: 'info',
-        title: 'Status Akun Diperbarui',
-        description: 'Perubahan hak akses login langsung berlaku.',
-      });
+      const target = state.users.find((u) => u.id === userId);
+      if (!target) return;
+      const nextActive = !target.active;
+
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(userId)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+          body: JSON.stringify({ active: nextActive }),
+        });
+        const payload = (await res.json()) as { ok?: boolean; users?: UserAccount[]; error?: string };
+        if (!res.ok || !payload.ok) {
+          addToast({
+            type: 'error',
+            title: 'Gagal Memperbarui Status Akun',
+            description:
+              res.status === 401
+                ? 'Sesi keamanan Admin QR telah berakhir. Silakan login kembali sebagai Admin QR.'
+                : payload.error ?? 'Gagal menyimpan status akun ke database.',
+          });
+          return;
+        }
+        setState((prev) => {
+          const nextUsers =
+            Array.isArray(payload.users) && payload.users.length > 0
+              ? mergeServerAccountsWithLocal(payload.users, prev.users)
+              : prev.users.map((u) => (u.id === userId ? { ...u, active: nextActive } : u));
+          writeDedicatedAccountsStorage(nextUsers);
+          return {
+            ...prev,
+            users: nextUsers,
+          };
+        });
+        addToast({
+          type: 'info',
+          title: 'Status Akun Diperbarui',
+          description: `Status akses login ${target.name} kini ${nextActive ? 'Aktif' : 'Nonaktif'} secara permanen.`,
+        });
+      } catch {
+        addToast({
+          type: 'error',
+          title: 'Gagal Memperbarui Status',
+          description: 'Koneksi ke server database terputus.',
+        });
+      }
     },
-    [currentUser, addToast]
+    [currentUser, state.users, addToast]
   );
 
   const sendReminderEmail: AppStoreValue['sendReminderEmail'] = useCallback(
@@ -4642,7 +5566,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             webAppUrl,
             action: direction,
             actorName: currentUser?.name ?? 'Admin QR',
-            actorRole: currentUser?.role ?? 'user_unit',
+            actorRole: currentUser?.role ?? 'kanit',
             actorUnit: currentUser?.unit ?? 'QR',
             data:
               direction === 'push'
@@ -4777,10 +5701,188 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [visibleDocuments, recordDocumentAccess, addToast]
   );
 
+  const addPokjaFile: AppStoreValue['addPokjaFile'] = useCallback(
+    async (input) => {
+      if (!currentUser) {
+        return { ok: false, error: 'Sesi pengguna tidak aktif.' };
+      }
+      if (!input.title.trim() || !input.fileName.trim()) {
+        return { ok: false, error: 'Judul dan nama berkas wajib diisi.' };
+      }
+      const nowLabel = currentUtcTimestamp();
+      const fileId = `pokja-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let vaultKey: string | undefined;
+
+      if (input.dataUrl) {
+        vaultKey = buildPokjaFileVaultKey(input.pokjaCode, fileId);
+        await putVaultFile({
+          key: vaultKey,
+          fileName: input.fileName.trim(),
+          mimeType: input.fileType || 'application/octet-stream',
+          dataUrl: input.dataUrl,
+          updatedAt: nowLabel,
+        });
+      }
+
+      const record: PokjaFileRecord = {
+        id: fileId,
+        pokjaCode: input.pokjaCode,
+        standardCode: input.standardCode?.trim() || undefined,
+        title: input.title.trim(),
+        fileName: input.fileName.trim(),
+        fileType: input.fileType || 'application/octet-stream',
+        fileSizeBytes: input.fileSizeBytes,
+        vaultKey,
+        linkedDocId: input.linkedDocId || undefined,
+        uploadedBy: currentUser.name,
+        uploadedByRole: currentUser.title,
+        uploadedAt: nowLabel,
+        notes: input.notes?.trim() || undefined,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        pokjaFiles: [record, ...prev.pokjaFiles],
+      }));
+
+      addToast({
+        type: 'success',
+        title: `Berkas Ditambahkan ke Pokja ${input.pokjaCode}`,
+        description: `${record.title}${record.standardCode ? ` (${record.standardCode})` : ''} tersimpan rapi.`,
+      });
+      return { ok: true };
+    },
+    [currentUser, addToast]
+  );
+
+  const deletePokjaFile: AppStoreValue['deletePokjaFile'] = useCallback(
+    async (fileId) => {
+      if (!currentUser) return { ok: false, error: 'Sesi pengguna tidak aktif.' };
+      const target = state.pokjaFiles.find((f) => f.id === fileId);
+      if (!target) return { ok: false, error: 'Berkas Pokja tidak ditemukan.' };
+      if (currentUser.role !== 'admin_qr' && target.uploadedBy !== currentUser.name) {
+        return {
+          ok: false,
+          error: 'Hanya Admin QR atau pengunggah berkas yang dapat menghapus file Pokja ini.',
+        };
+      }
+      if (target.vaultKey) {
+        await deleteVaultFile(target.vaultKey);
+      }
+      setState((prev) => ({
+        ...prev,
+        pokjaFiles: prev.pokjaFiles.filter((f) => f.id !== fileId),
+      }));
+      addToast({
+        type: 'info',
+        title: 'Berkas Pokja Dihapus',
+        description: `${target.title} telah dihapus dari folder Pokja ${target.pokjaCode}.`,
+      });
+      return { ok: true };
+    },
+    [currentUser, state.pokjaFiles, addToast]
+  );
+
+  const addMasterUnit: AppStoreValue['addMasterUnit'] = useCallback(
+    (input) => {
+      if (!currentUser || !canManageMasterUnits(currentUser)) {
+        return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang mengelola Master Data Unit.' };
+      }
+      const cleanName = input.name.trim();
+      const cleanCode = input.code.trim().toUpperCase();
+      if (!cleanName || !cleanCode) {
+        return { ok: false, error: 'Nama unit dan kode unit wajib diisi.' };
+      }
+      if (
+        state.masterUnits.some(
+          (u) => u.name.toLowerCase() === cleanName.toLowerCase()
+        )
+      ) {
+        return { ok: false, error: `Unit "${cleanName}" sudah terdaftar pada Master Data Unit.` };
+      }
+      const entry: UnitMasterEntry = {
+        id: `unit-${Date.now()}`,
+        name: cleanName,
+        code: cleanCode,
+        division: input.division?.trim() || undefined,
+        active: true,
+      };
+      setState((prev) => ({
+        ...prev,
+        masterUnits: [...prev.masterUnits, entry],
+      }));
+      addToast({
+        type: 'success',
+        title: 'Unit Baru Ditambahkan',
+        description: `${entry.name} (${entry.code}) langsung aktif di seluruh menu SiKENDI.`,
+      });
+      return { ok: true };
+    },
+    [currentUser, state.masterUnits, addToast]
+  );
+
+  const updateMasterUnit: AppStoreValue['updateMasterUnit'] = useCallback(
+    (unitId, patch) => {
+      if (!currentUser || !canManageMasterUnits(currentUser)) {
+        return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang mengubah Master Data Unit.' };
+      }
+      const cleanName = patch.name.trim();
+      const cleanCode = patch.code.trim().toUpperCase();
+      if (!cleanName || !cleanCode) {
+        return { ok: false, error: 'Nama unit dan kode unit wajib diisi.' };
+      }
+      if (
+        state.masterUnits.some(
+          (u) => u.id !== unitId && u.name.toLowerCase() === cleanName.toLowerCase()
+        )
+      ) {
+        return { ok: false, error: `Nama unit "${cleanName}" sudah digunakan.` };
+      }
+      setState((prev) => ({
+        ...prev,
+        masterUnits: prev.masterUnits.map((u) =>
+          u.id === unitId
+            ? { ...u, name: cleanName, code: cleanCode, division: patch.division?.trim() || undefined }
+            : u
+        ),
+      }));
+      addToast({
+        type: 'success',
+        title: 'Master Unit Diperbarui',
+        description: `Data unit ${cleanName} (${cleanCode}) telah disimpan.`,
+      });
+      return { ok: true };
+    },
+    [currentUser, state.masterUnits, addToast]
+  );
+
+  const toggleMasterUnitActive: AppStoreValue['toggleMasterUnitActive'] = useCallback(
+    (unitId) => {
+      if (!currentUser || !canManageMasterUnits(currentUser)) {
+        return { ok: false, error: 'Hanya Admin Departemen QR yang berwenang mengubah status Master Unit.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        masterUnits: prev.masterUnits.map((u) =>
+          u.id === unitId ? { ...u, active: !u.active } : u
+        ),
+      }));
+      addToast({
+        type: 'info',
+        title: 'Status Unit Diperbarui',
+        description: 'Status aktif/nonaktif unit pada Master Data Unit telah diperbarui.',
+      });
+      return { ok: true };
+    },
+    [currentUser, addToast]
+  );
+
   const resetDemoData = useCallback(() => {
     const fresh: PersistedState = {
       users: createSeedUsers().map((u) => sealUserAccountCredentials(u)),
       documents: createSeedDocuments(),
+      masterUnits: DEFAULT_MASTER_UNITS,
+      pokjaFiles: [],
       umands: createSeedUmands(),
       accreditation: createSeedAccreditation(),
       trainings: createSeedTrainings(),
@@ -4806,6 +5908,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     users: state.users,
     documents: state.documents,
     visibleDocuments,
+    masterUnits: state.masterUnits,
+    allUnits,
+    pokjaFiles: state.pokjaFiles,
     umands: state.umands,
     accreditation: state.accreditation,
     trainings: state.trainings,
@@ -4849,6 +5954,8 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     qrUpdateDocument,
     approverUpdateDocument,
     submitDraftToApprover,
+    submitKadepDecision,
+    submitKadivDecision,
     submitApproverDecision,
     submitQrReview,
     uploadSignedPackage,
@@ -4868,6 +5975,11 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     updateUmandRecord,
     cancelDocumentUmand,
     linkAccreditationDocument,
+    addPokjaFile,
+    deletePokjaFile,
+    addMasterUnit,
+    updateMasterUnit,
+    toggleMasterUnitActive,
     createTraining,
     updateTraining,
     toggleTrainingStatus,

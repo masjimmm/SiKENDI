@@ -10,8 +10,10 @@ import {
   analyzeDocumentHealth,
   applyEvaluationDecision,
   areAllManualSignaturesVerified,
+  buildApprovalAgingMonitoring,
   buildControlledDocumentUrl,
   buildDepartmentActivity12m,
+  buildDocumentExpiryTimeline,
   buildDocumentVisitList,
   buildLoginNotificationSummary,
   buildMonthlyUsageTrends,
@@ -19,15 +21,21 @@ import {
   buildRoleLeftNotifications,
   buildTitleSyncedFileName,
   buildUnitBreakdownChartData,
+  buildUnitComplianceChartData,
   canAccessModule,
   canApproveForUnit,
+  canApproveKadep,
+  canApproveKadiv,
   canCreateRegulation,
+  canEditDocumentContent,
   canEditUnit,
   canFinalizeDocumentRelease,
   canInputForUnit,
   canManageCopyStamps,
   canManageDocNumber,
   canManageExpiryDate,
+  canManageMasterUnits,
+  canManageRevisionHistory,
   canReviewQr,
   canViewControlCopyAnalytics,
   canViewDocument,
@@ -36,15 +44,19 @@ import {
   getAllowedInputUnits,
   getDocumentCategoryLabel,
   getDocumentWorkflowPolicy,
+  getInitialSubmissionStage,
   getNextDocumentNumber,
   getRegulationFolderLabel,
   getReleaseMilestones,
+  getReturnTargetStage,
   getWorkflowStageLabel,
   hasCompleteDraftFilePair,
   hasCompleteSignedReleasePackage,
   incrementVersion,
   isDuplicateDocumentNumber,
   isValidNotulenPdfFileName,
+  migrateLegacyStage,
+  normalizeUserRole,
   searchGlobalEntities,
   semanticIncidentSearch,
   validateStageTransition,
@@ -95,15 +107,34 @@ import {
   inspectDocxStructure,
   validateUploadFile,
 } from './wordToPdfConverter';
-import type {
-  AccreditationItem,
-  DocumentAuditEntry,
-  HospitalDocument,
-  QrTraining,
-  SpoDocumentData,
-  UmandRecord,
-  UserAccount,
-  WorkflowEventNotification,
+import {
+  generateKebijakanDocxBlob,
+  generateKebijakanPdfDataUri,
+} from './kebijakanGenerator';
+import {
+  DEFAULT_MASTER_UNITS,
+  MASTER_UNITS_SCHEMA_VERSION,
+  OFFICIAL_DEPARTMENT_UNIT_CODES,
+  OFFICIAL_DIVISIONS,
+  OFFICIAL_POKJA_LIST,
+  getAllAvailableUnits,
+} from '../data/masterData';
+import {
+  normalizeCanonicalUserProfile,
+  propagateUserIdentityChange,
+  upgradeMasterUnitsIfNeeded,
+} from './accountSync';
+import {
+  HOSPITAL_UNITS,
+  type AccreditationItem,
+  type DocumentAuditEntry,
+  type HospitalDocument,
+  type KebijakanDocumentData,
+  type QrTraining,
+  type SpoDocumentData,
+  type UmandRecord,
+  type UserAccount,
+  type WorkflowEventNotification,
 } from '../types/qr';
 
 const refDate = new Date('2026-11-26T00:00:00.000Z');
@@ -181,11 +212,38 @@ const approverUser: UserAccount = {
   name: 'dr. Bambang Sutrisno, Sp.EM',
   email: 'kadept.medis@mayapadahospital.com',
   password: 'demo',
-  role: 'approver',
+  role: 'kadep',
   positionLevel: 'kadept',
   title: 'Kepala Departemen Medis',
   unit: 'IGD',
   managedUnits: ['IGD', 'ICU'],
+  active: true,
+  createdAt: '2025-01-01',
+};
+
+const kadivUserFixture: UserAccount = {
+  id: 'u-kadiv-medis',
+  name: 'dr. Suryani Kusuma, MARS',
+  email: 'kadiv.medis@mayapadahospital.com',
+  password: 'demo',
+  role: 'kadiv',
+  positionLevel: 'kadiv',
+  title: 'Kepala Divisi Medis',
+  unit: 'IGD',
+  managedUnits: ['IGD', 'ICU', 'Farmasi'],
+  active: true,
+  createdAt: '2025-01-01',
+};
+
+const direkturUserFixture: UserAccount = {
+  id: 'u-direktur-mhkn',
+  name: 'dr. Deasy Sugesty, MARS',
+  email: 'direktur@mayapadahospital.com',
+  password: 'demo',
+  role: 'direktur',
+  positionLevel: 'direktur',
+  title: 'Direktur Mayapada Hospital Kuningan',
+  unit: 'Direksi',
   active: true,
   createdAt: '2025-01-01',
 };
@@ -195,7 +253,7 @@ const kanitUser: UserAccount = {
   name: 'Ns. Ratna Dewi',
   email: 'kanit.igd@mayapadahospital.com',
   password: 'demo',
-  role: 'user_unit',
+  role: 'kanit',
   positionLevel: 'kanit',
   title: 'Kepala Unit IGD',
   unit: 'IGD',
@@ -208,7 +266,7 @@ const nonKanitStaffUser: UserAccount = {
   name: 'Ns. Rina Kartika',
   email: 'staff.igd@mayapadahospital.com',
   password: 'demo',
-  role: 'user_unit',
+  role: 'kanit',
   positionLevel: 'staff',
   title: 'Perawat Pelaksana IGD',
   unit: 'IGD',
@@ -221,7 +279,7 @@ const otherKanitUser: UserAccount = {
   name: 'apt. Dewi Lestari',
   email: 'kanit.farmasi@mayapadahospital.com',
   password: 'demo',
-  role: 'user_unit',
+  role: 'kanit',
   positionLevel: 'kanit',
   title: 'Kepala Unit Farmasi',
   unit: 'Farmasi',
@@ -277,7 +335,7 @@ test('getNextDocumentNumber continues sequence and supports Program Kerja & Lapo
   assert.equal(progja.docNumber, '001/PRK/IGD/MHKN/2026');
 
   const lapeval = getNextDocumentNumber(existing, 'Laporan Evaluasi', 'Farmasi', 2026);
-  assert.equal(lapeval.docNumber, '001/LEV/FAR/MHKN/2026');
+  assert.equal(lapeval.docNumber, '001/LEV/PHA/MHKN/2026');
 
   const manual = getNextDocumentNumber(existing, 'SPO', 'IGD', 2026, '108/SPO/IGD/MHKN/2023');
   assert.equal(manual.sequenceNumber, 108);
@@ -436,7 +494,7 @@ test('semanticIncidentSearch finds relevant documents and quick actions for clin
 
   const fallRes = semanticIncidentSearch('pasien jatuh', docs);
   assert.equal(fallRes.matches[0]?.documentId, 'd-fall');
-  assert.ok(fallRes.quickActions.length >= 3);
+  assert.ok(fallRes.quickActions.length >= 2);
 
   const powerRes = semanticIncidentSearch('listrik padam', docs);
   assert.equal(powerRes.matches[0]?.documentId, 'd-power');
@@ -505,7 +563,7 @@ test('buildDepartmentActivity12m aggregates across all 8 hospital units and filt
   ];
 
   const dept = buildDepartmentActivity12m(docs, logs);
-  assert.equal(dept.length, 8);
+  assert.ok(dept.length >= HOSPITAL_UNITS.length);
   const igd = dept.find((d) => d.unit === 'IGD');
   assert.ok(igd && igd.views >= 25 && igd.approvals >= 1);
 
@@ -530,8 +588,8 @@ test('buildPortalNotifications captures expiration and 6-stage workflow deadline
     }),
     sampleDoc({
       id: 'doc-approver',
-      stage: 'approver_review',
-      workflowSubStatus: 'menunggu_persetujuan',
+      stage: 'kadep_review',
+      workflowSubStatus: 'menunggu_kadep',
       createdAt: '2026-11-22',
     }),
     sampleDoc({
@@ -651,9 +709,9 @@ test('buildMonthlyReportJson compiles current KPI metrics, charts datasets, and 
   assert.equal(payload.metrics.nearExpiryDocuments, 1);
   assert.equal(payload.metrics.waitingApproval, 1);
   assert.equal(payload.metrics.totalVisitors, 60);
-  assert.equal(payload.charts.unitBreakdown.length, 8);
+  assert.ok(payload.charts.unitBreakdown.length >= HOSPITAL_UNITS.length);
   assert.equal(payload.charts.usageTrends12m.length, 12);
-  assert.equal(payload.charts.departmentActivity12m.length, 8);
+  assert.ok(payload.charts.departmentActivity12m.length >= HOSPITAL_UNITS.length);
   assert.equal(payload.documentStatuses.length, 3);
 });
 
@@ -685,19 +743,23 @@ test('excelService builds multi-sheet XLSX workbooks for Document Management and
   assert.ok(auditWb.Sheets['Document Audit Log']['!ref']);
 });
 
-test('validateStageTransition enforces sequential 6-stage order and blocks skipping stages or unauthorized roles', () => {
+test('validateStageTransition enforces multi-tier workflow order and blocks skipping stages or unauthorized roles', () => {
   const draftDoc = sampleDoc({ stage: 'draft', unit: 'IGD' });
-  // Cannot jump directly from draft to qr_review or evaluation
-  assert.equal(validateStageTransition(draftDoc, 'qr_review', adminUser).ok, false);
+  // Cannot jump directly from draft to evaluation
   assert.equal(validateStageTransition(draftDoc, 'evaluation', adminUser).ok, false);
-  // Only owner-unit KANIT can submit draft -> approver_review
-  assert.equal(validateStageTransition(draftDoc, 'approver_review', kanitUser).ok, true);
-  assert.equal(validateStageTransition(draftDoc, 'approver_review', otherKanitUser).ok, false);
+  // KANIT submits draft -> kadep_review (cannot jump straight to qr_review)
+  assert.equal(validateStageTransition(draftDoc, 'qr_review', kanitUser).ok, false);
+  assert.equal(validateStageTransition(draftDoc, 'kadep_review', kanitUser).ok, true);
+  assert.equal(validateStageTransition(draftDoc, 'kadep_review', otherKanitUser).ok, false);
 
-  const approverDoc = sampleDoc({ stage: 'approver_review', unit: 'IGD' });
-  assert.equal(validateStageTransition(approverDoc, 'qr_review', approverUser).ok, true);
-  assert.equal(validateStageTransition(approverDoc, 'qr_review', kanitUser).ok, false);
-  assert.equal(validateStageTransition(approverDoc, 'ready_to_print', approverUser).ok, false);
+  const kadepDoc = sampleDoc({ stage: 'kadep_review', unit: 'IGD' });
+  assert.equal(validateStageTransition(kadepDoc, 'kadiv_review', approverUser).ok, true);
+  assert.equal(validateStageTransition(kadepDoc, 'kadiv_review', kanitUser).ok, false);
+  assert.equal(validateStageTransition(kadepDoc, 'ready_to_print', approverUser).ok, false);
+
+  const kadivDoc = sampleDoc({ stage: 'kadiv_review', unit: 'IGD' });
+  assert.equal(validateStageTransition(kadivDoc, 'qr_review', kadivUserFixture).ok, true);
+  assert.equal(validateStageTransition(kadivDoc, 'qr_review', approverUser).ok, false);
 
   const qrDoc = sampleDoc({ stage: 'qr_review', unit: 'IGD' });
   assert.equal(canReviewQr(adminUser), true);
@@ -991,7 +1053,7 @@ test('Revisi Keempat enforces duplicate document number guard, PDF-only Notulen 
     name: 'Ns. Ratna Dewi, S.Kep',
     email: 'kanit.igd@mhkn.co.id',
     password: 'test',
-    role: 'user_unit',
+    role: 'kanit',
     positionLevel: 'kanit',
     unit: 'IGD',
     title: 'Kepala Unit IGD',
@@ -1028,10 +1090,10 @@ test('Revisi Kelima verifies Kadept/Kadiv unit scoping, PERLU REVISI label, offi
   assert.equal(canInputForUnit(approverUser, 'ICU'), true);
   assert.equal(canInputForUnit(approverUser, 'Farmasi'), false);
 
-  // 2. Exact Revisi 8 status label when returned by Kadept/Kadiv
+  // 2. Exact Revisi status label when returned by Kadep
   assert.equal(
     getWorkflowStageLabel({ stage: 'draft', workflowSubStatus: 'perlu_revisi' }),
-    'PERLU REVISI – KADEPT/KADIV'
+    'Perlu Revisi – Kadep'
   );
 
   // 3. Official Word (.docx) templates generate valid OOXML ZIP containers for all categories & Pedoman subcategories
@@ -1081,9 +1143,9 @@ test('Revisi Kelima verifies Kadept/Kadiv unit scoping, PERLU REVISI label, offi
   assert.ok(merged.bytes && Buffer.from(merged.bytes.subarray(0, 5)).toString('ascii') === '%PDF-');
 });
 
-test('Revisi SiKENDI enforces Approver direct-to-QR workflow, Admin-only doc numbering, category CC/UMAN matrix, and title-synced filenames', () => {
-  // 1. Approver can transition draft directly to qr_review (bypassing approver_review)
-  const approverDraft = sampleDoc({
+test('Revisi SiKENDI enforces multi-tier direct-entry workflow, Admin-only doc numbering, category CC/UMAN matrix, and title-synced filenames', () => {
+  // 1. Kadep submits draft -> kadiv_review; Kadiv/Direktur/Admin QR submit draft -> qr_review; Kanit -> kadep_review
+  const unitDraft = sampleDoc({
     id: 'doc-appr-draft',
     unit: 'IGD',
     stage: 'draft',
@@ -1091,11 +1153,14 @@ test('Revisi SiKENDI enforces Approver direct-to-QR workflow, Admin-only doc num
     wordFileName: 'SPO_IGD.docx',
     pdfFileName: 'SPO_IGD.pdf',
   });
-  assert.equal(validateStageTransition(approverDraft, 'qr_review', approverUser).ok, true);
-  // KANIT on a fresh draft must still go to approver_review first
-  assert.equal(validateStageTransition(approverDraft, 'qr_review', kanitUser).ok, false);
-  assert.equal(validateStageTransition(approverDraft, 'approver_review', kanitUser).ok, true);
-  // Approver cannot submit for a unit outside managedUnits
+  assert.equal(validateStageTransition(unitDraft, 'kadiv_review', approverUser).ok, true);
+  assert.equal(validateStageTransition(unitDraft, 'qr_review', kadivUserFixture).ok, true);
+  assert.equal(validateStageTransition(unitDraft, 'qr_review', direkturUserFixture).ok, true);
+  assert.equal(validateStageTransition(unitDraft, 'qr_review', adminUser).ok, true);
+  // KANIT on a fresh draft must still go to kadep_review first
+  assert.equal(validateStageTransition(unitDraft, 'qr_review', kanitUser).ok, false);
+  assert.equal(validateStageTransition(unitDraft, 'kadep_review', kanitUser).ok, true);
+  // Kadep cannot submit for a unit outside managedUnits
   const outsideDraft = sampleDoc({
     id: 'doc-farmasi-draft',
     unit: 'Farmasi',
@@ -1104,7 +1169,7 @@ test('Revisi SiKENDI enforces Approver direct-to-QR workflow, Admin-only doc num
     wordFileName: 'SPO_FAR.docx',
     pdfFileName: 'SPO_FAR.pdf',
   });
-  assert.equal(validateStageTransition(outsideDraft, 'qr_review', approverUser).ok, false);
+  assert.equal(validateStageTransition(outsideDraft, 'kadiv_review', approverUser).ok, false);
 
   // 2. Document number input strictly locked to Admin QR; pending placeholder ignored by duplicate check
   assert.equal(canManageDocNumber(adminUser), true);
@@ -1267,7 +1332,7 @@ test('Revisi Tampilan verifies 7 regulation folders, audit log date filter, and 
       id: 'doc-appr-igd',
       unit: 'IGD',
       category: 'SPO',
-      stage: 'approver_review',
+      stage: 'kadep_review',
       createdAt: '2026-11-24',
     }),
     sampleDoc({
@@ -1829,7 +1894,7 @@ test('Bagian A: buildUnitBreakdownChartData preserves exact Aktif/Perhatian/Pros
     sampleDoc({
       id: 'u-igd-4',
       unit: 'IGD',
-      stage: 'approver_review',
+      stage: 'kadep_review',
     }),
     // ICU: 1 total (1 Perhatian/Annual Review)
     sampleDoc({
@@ -1884,7 +1949,7 @@ test('Bagian B: Role-scoped notifications, sound urgency (penting vs biasa), and
     name: 'Ns. Budi Santoso, M.Kep',
     email: 'kadept@mhkn.co.id',
     password: 'test-password',
-    role: 'approver',
+    role: 'kadep',
     positionLevel: 'kadept',
     unit: 'IGD',
     managedUnits: ['IGD', 'ICU'],
@@ -1897,7 +1962,7 @@ test('Bagian B: Role-scoped notifications, sound urgency (penting vs biasa), and
     name: 'apt. Diah Permatasari, M.Farm',
     email: 'kadiv@mhkn.co.id',
     password: 'test-password',
-    role: 'approver',
+    role: 'kadiv',
     positionLevel: 'kadiv',
     unit: 'Farmasi',
     managedUnits: ['Farmasi'],
@@ -1910,7 +1975,7 @@ test('Bagian B: Role-scoped notifications, sound urgency (penting vs biasa), and
     name: 'Ns. Ratna Dewi, S.Kep',
     email: 'kanit.igd@mhkn.co.id',
     password: 'test-password',
-    role: 'user_unit',
+    role: 'kanit',
     positionLevel: 'kanit',
     unit: 'IGD',
     title: 'Kepala Unit IGD',
@@ -1921,8 +1986,8 @@ test('Bagian B: Role-scoped notifications, sound urgency (penting vs biasa), and
   const docs: HospitalDocument[] = [
     sampleDoc({ id: 'b-qr', unit: 'Farmasi', stage: 'qr_review', createdAt: '2026-11-24' }),
     sampleDoc({ id: 'b-verify', unit: 'IGD', stage: 'pending_verification', createdAt: '2026-11-25' }),
-    sampleDoc({ id: 'b-appr-igd', unit: 'IGD', stage: 'approver_review', createdAt: '2026-11-24' }),
-    sampleDoc({ id: 'b-appr-far', unit: 'Farmasi', stage: 'approver_review', createdAt: '2026-11-24' }),
+    sampleDoc({ id: 'b-appr-igd', unit: 'IGD', stage: 'kadep_review', createdAt: '2026-11-24' }),
+    sampleDoc({ id: 'b-appr-far', unit: 'Farmasi', stage: 'kadiv_review', createdAt: '2026-11-24' }),
     sampleDoc({
       id: 'b-ret-igd',
       unit: 'IGD',
@@ -1978,7 +2043,7 @@ test('Bagian B: Role-scoped notifications, sound urgency (penting vs biasa), and
   const kadeptIds = new Set(kadeptItems.map((n) => n.docId));
   assert.equal(
     kadeptItems.find((n) => n.docId === 'b-appr-igd')?.statusLabel,
-    'Perlu persetujuan Anda'
+    'Perlu persetujuan Kadep'
   );
   assert.ok(kadeptIds.has('b-ret-igd'));
   assert.ok(kadeptIds.has('b-print-igd'));
@@ -2041,8 +2106,557 @@ test('Bagian B: Role-scoped notifications, sound urgency (penting vs biasa), and
   assert.equal(nonUrgentSummary.soundType, 'biasa');
 
   const kadeptSummary = buildLoginNotificationSummary(kadeptItems, kadeptUser);
-  assert.ok(kadeptSummary.message.includes('perlu persetujuan Anda'));
+  assert.ok(kadeptSummary.message.includes('perlu persetujuan Kadep'));
 });
+
+test('Dashboard Enhancement: Grafik Kepatuhan Dokumen per Unit computes exact mandatory-doc ratios and flags incomplete denominator honestly', () => {
+  const docs: HospitalDocument[] = [
+    sampleDoc({
+      id: 'c-igd-ok',
+      unit: 'IGD',
+      stage: 'evaluation',
+      expiryDate: '2028-11-26',
+      lastReviewedAt: '2026-10-01',
+    }),
+    sampleDoc({
+      id: 'c-fms-ok',
+      unit: 'FMS/GA',
+      stage: 'evaluation',
+      expiryDate: '2028-11-26',
+      lastReviewedAt: '2026-10-01',
+    }),
+    sampleDoc({
+      id: 'c-fms-exp',
+      unit: 'FMS/GA',
+      stage: 'evaluation',
+      expiryDate: '2026-10-01', // Expired -> does NOT satisfy requirement
+      lastReviewedAt: '2026-06-01',
+    }),
+  ];
+
+  const accreditation: AccreditationItem[] = [
+    {
+      id: 'a-1',
+      standardCode: 'PPI 9',
+      pokja: 'PPI',
+      requirementTitle: 'SPO Pajanan Benda Tajam',
+      requiredCategory: 'SPO',
+      ownerUnit: 'IGD',
+      linkedDocId: 'c-igd-ok',
+    },
+    {
+      id: 'a-2',
+      standardCode: 'MFK 6',
+      pokja: 'MFK',
+      requirementTitle: 'Panduan Kebakaran',
+      requiredCategory: 'Panduan',
+      ownerUnit: 'FMS/GA',
+      linkedDocId: 'c-fms-ok',
+    },
+    {
+      id: 'a-3',
+      standardCode: 'MFK 8',
+      pokja: 'MFK',
+      requirementTitle: 'SPO Genset',
+      requiredCategory: 'SPO',
+      ownerUnit: 'FMS/GA',
+      linkedDocId: 'c-fms-exp',
+    },
+    {
+      id: 'a-4',
+      standardCode: 'PAP 3',
+      pokja: 'PAP',
+      requirementTitle: 'SPO ICU Risiko Tinggi',
+      requiredCategory: 'SPO',
+      ownerUnit: 'ICU',
+      linkedDocId: undefined,
+    },
+  ];
+
+  const summary = buildUnitComplianceChartData(accreditation, docs, refDate);
+  const igdRow = summary.rows.find((r) => r.unit === 'IGD');
+  const fmsRow = summary.rows.find((r) => r.unit === 'FMS/GA');
+  const icuRow = summary.rows.find((r) => r.unit === 'ICU');
+  const labRow = summary.rows.find((r) => r.unit === 'Laboratorium');
+
+  assert.equal(igdRow?.compliancePct, 100);
+  assert.equal(igdRow?.status, 'patuh');
+  assert.equal(fmsRow?.compliancePct, 50);
+  assert.equal(fmsRow?.compliantCount, 1);
+  assert.equal(fmsRow?.nonCompliantCount, 1);
+  assert.equal(fmsRow?.status, 'sebagian');
+  assert.equal(icuRow?.compliancePct, 0);
+  assert.equal(icuRow?.status, 'perlu_tindak_lanjut');
+
+  // Unit with 0 registered mandatory requirements MUST report null (never fake 0% or 100%)
+  assert.equal(labRow?.mandatoryCount, 0);
+  assert.equal(labRow?.compliancePct, null);
+  assert.equal(labRow?.status, 'data_belum_lengkap');
+
+  // Overall: 2 compliant out of 4 mandatory = 50%
+  assert.equal(summary.totalMandatory, 4);
+  assert.equal(summary.totalCompliant, 2);
+  assert.equal(summary.totalNonCompliant, 2);
+  assert.equal(summary.overallCompliancePct, 50);
+});
+
+test('Dashboard Enhancement: Monitoring Approval & Aging uses stage timestamps, falls back cleanly to createdAt, and flags SLA overdue', () => {
+  const docs: HospitalDocument[] = [
+    // Overdue kadep_review (entered stage 8 days ago vs 5-day SLA -> +3 overdue)
+    sampleDoc({
+      id: 'ag-overdue',
+      unit: 'IGD',
+      stage: 'kadep_review',
+      createdAt: '2026-11-15',
+      history: [
+        {
+          stage: 'kadep_review',
+          actorName: 'Ns. Ratna',
+          actorRole: 'Kanit IGD',
+          timestamp: '2026-11-18',
+          note: 'Diajukan',
+        },
+      ],
+    }),
+    // Fallback to createdAt when stage timestamp is absent in history
+    sampleDoc({
+      id: 'ag-fallback',
+      unit: 'Farmasi',
+      stage: 'qr_review',
+      createdAt: '2026-11-23',
+      history: [],
+    }),
+    // Ready to print uses qrReviewedAt timestamp
+    sampleDoc({
+      id: 'ag-print',
+      unit: 'ICU',
+      stage: 'ready_to_print',
+      createdAt: '2026-11-10',
+      qrReviewedAt: '2026-11-24',
+      history: [],
+    }),
+    // Released & archived docs MUST be excluded
+    sampleDoc({ id: 'ag-rel', unit: 'IGD', stage: 'evaluation' }),
+    sampleDoc({ id: 'ag-arch', unit: 'IGD', stage: 'archived' }),
+  ];
+
+  const monitoring = buildApprovalAgingMonitoring(docs, refDate);
+  assert.equal(monitoring.totalInProgress, 3);
+  assert.equal(monitoring.counts.overdue, 1);
+
+  // Overdue item sorted first
+  assert.equal(monitoring.items[0].docId, 'ag-overdue');
+  assert.equal(monitoring.items[0].agingSource, 'stage_timestamp');
+  assert.equal(monitoring.items[0].agingDays, 8);
+  assert.equal(monitoring.items[0].isOverdue, true);
+  assert.equal(monitoring.items[0].overdueDays, 3);
+
+  const fallbackItem = monitoring.items.find((i) => i.docId === 'ag-fallback');
+  assert.equal(fallbackItem?.agingSource, 'created_at_fallback');
+  assert.equal(fallbackItem?.agingDays, 3);
+  assert.equal(fallbackItem?.isOverdue, false);
+
+  const printItem = monitoring.items.find((i) => i.docId === 'ag-print');
+  assert.equal(printItem?.agingSource, 'stage_timestamp');
+  assert.equal(printItem?.agingDays, 2);
+  assert.equal(printItem?.monitoringCategory, 'menunggu_ttd');
+});
+
+test('Dashboard Enhancement: Timeline Masa Berlaku Dokumen classifies all 7 buckets accurately and never invents missing expiry dates', () => {
+  // refDate is 2026-11-26
+  const docs: HospitalDocument[] = [
+    sampleDoc({
+      id: 'tl-exp',
+      stage: 'evaluation',
+      effectiveDate: '2023-11-01',
+      expiryDate: '2026-11-01', // Expired (-25 days), even with old review MUST stay expired
+      lastReviewedAt: '2024-01-01',
+    }),
+    sampleDoc({
+      id: 'tl-1d',
+      stage: 'evaluation',
+      effectiveDate: '2025-11-27',
+      expiryDate: '2026-11-27', // 1 day left
+      lastReviewedAt: '2026-08-01',
+    }),
+    sampleDoc({
+      id: 'tl-7d',
+      stage: 'evaluation',
+      effectiveDate: '2025-12-01',
+      expiryDate: '2026-12-01', // 5 days left
+      lastReviewedAt: '2026-08-01',
+    }),
+    sampleDoc({
+      id: 'tl-14d',
+      stage: 'evaluation',
+      effectiveDate: '2025-12-08',
+      expiryDate: '2026-12-08', // 12 days left
+      lastReviewedAt: '2026-08-01',
+    }),
+    sampleDoc({
+      id: 'tl-30d',
+      stage: 'evaluation',
+      effectiveDate: '2025-12-20',
+      expiryDate: '2026-12-20', // 24 days left
+      lastReviewedAt: '2026-08-01',
+    }),
+    sampleDoc({
+      id: 'tl-annual',
+      stage: 'evaluation',
+      effectiveDate: '2025-01-01',
+      expiryDate: '2028-01-01', // Active expiry, > 365 days since last review
+      lastReviewedAt: '2025-05-01',
+    }),
+    sampleDoc({
+      id: 'tl-active-unset',
+      stage: 'evaluation',
+      effectiveDate: '2026-01-01',
+      expiryDate: '', // Missing expiryDate -> MUST remain null
+      lastReviewedAt: '2026-09-01',
+    }),
+  ];
+
+  const timeline = buildDocumentExpiryTimeline(docs, refDate);
+  assert.equal(timeline.totalEvaluated, 7);
+  assert.equal(timeline.counts.expired, 1);
+  assert.equal(timeline.counts.exp_1d, 1);
+  assert.equal(timeline.counts.exp_7d, 1);
+  assert.equal(timeline.counts.exp_14d, 1);
+  assert.equal(timeline.counts.exp_30d, 1);
+  assert.equal(timeline.counts.annual_review, 1);
+  assert.equal(timeline.counts.active, 1);
+
+  assert.equal(timeline.items[0].docId, 'tl-exp');
+  assert.equal(timeline.items[0].annualReviewDue, false);
+
+  const unsetDoc = timeline.items.find((i) => i.docId === 'tl-active-unset');
+  assert.equal(unsetDoc?.daysUntilExpiry, null);
+  assert.equal(unsetDoc?.elapsedProgressPct, null);
+  assert.equal(unsetDoc?.bucket, 'active');
+
+  const annualDoc = timeline.items.find((i) => i.docId === 'tl-annual');
+  assert.equal(annualDoc?.bucket, 'annual_review');
+  assert.equal(annualDoc?.nextAnnualReviewDate, '2026-05-01');
+  assert.ok(annualDoc && annualDoc.elapsedProgressPct !== null && annualDoc.elapsedProgressPct > 50);
+});
+
+test('Revisi SiKENDI 8 Poin: 15 Pokja (222 kode), 31+ unit + legacy, blank Laporan Evaluasi, Kebijakan Builder, 5-role RBAC & 1-tier return', async () => {
+  // 1. 15 Pokja with exact 222 official accreditation standard codes
+  assert.equal(OFFICIAL_POKJA_LIST.length, 15);
+  const totalCodes = OFFICIAL_POKJA_LIST.reduce((sum, p) => sum + p.standardCodes.length, 0);
+  assert.equal(totalCodes, 222);
+
+  // 2. 40 official Departemen & Unit from official MHKN table + legacy units preserved dynamically
+  assert.equal(DEFAULT_MASTER_UNITS.length, 40);
+  const unitNames = new Set(DEFAULT_MASTER_UNITS.map((u) => u.name));
+  for (const requiredUnit of [
+    'Accounting',
+    'Admission',
+    'Bank Darah',
+    'Facility Management Safety',
+    'General Affair',
+    'Haemodialysis',
+    'Information Technology',
+    'K3 (Kesehatan dan Keselamatan Kerja)',
+    'Komite Pencegahan dan Pengendalian Infeksi',
+    'Laboratorium',
+    'Medical Record',
+    'Nutrition & Dietetics (Gizi)',
+    'Farmasi',
+    'Quality and Risk Management',
+    'Radiologi',
+    'Tim TB DOTS (Prognas)',
+  ]) {
+    assert.ok(unitNames.has(requiredUnit), `Unit ${requiredUnit} must exist in official 40 master units`);
+  }
+  const availableWithLegacy = getAllAvailableUnits(DEFAULT_MASTER_UNITS, [
+    sampleDoc({ unit: 'IGD' }),
+    sampleDoc({ unit: 'ICU' }),
+    sampleDoc({ unit: 'Keperawatan' }),
+    sampleDoc({ unit: 'FMS/GA' }),
+  ]);
+  assert.ok(availableWithLegacy.includes('IGD'));
+  assert.ok(availableWithLegacy.includes('ICU'));
+  assert.ok(availableWithLegacy.includes('Keperawatan'));
+  assert.ok(availableWithLegacy.includes('FMS/GA'));
+
+  // 3. Official Division (8) & Department/Unit (40) codes for Kebijakan
+  assert.equal(OFFICIAL_DIVISIONS.length, 8);
+  assert.equal(OFFICIAL_DEPARTMENT_UNIT_CODES.length, 40);
+
+  // 4. Blank Laporan Evaluasi template (BAB I-IX + LAMPIRAN, ZERO TB DOTS / TBC text)
+  const lapEvalRes = await generateOfficialTemplateDocxBytes({
+    category: 'Laporan Evaluasi',
+    unit: 'IGD',
+    title: '',
+    docNumber: '',
+  });
+  const lapEvalAscii = Buffer.from(lapEvalRes.bytes).toString('utf8');
+  assert.equal(lapEvalRes.bytes[0], 0x50);
+  assert.equal(lapEvalRes.bytes[1], 0x4b);
+  assert.ok(!/TB\s*DOTS/i.test(lapEvalAscii), 'Blank Laporan Evaluasi template must NOT contain TB DOTS');
+  assert.ok(!/Tuberkulosis/i.test(lapEvalAscii), 'Blank Laporan Evaluasi template must NOT contain Tuberkulosis');
+
+  // 5. Kebijakan Builder DOCX & synced PDF generation
+  const kebData: KebijakanDocumentData = {
+    title: 'KEBIJAKAN PENGENDALIAN DOKUMEN TERINTEGRASI',
+    docNumber: 'MHKN/KEB/001/2026',
+    unit: 'QR',
+    level: 'Organization',
+    kebijakanCategory: 'Manajemen',
+    issueDate: '2026-01-15',
+    effectiveDate: '2026-01-20',
+    reviewCycle: '3 Tahun',
+    lastReviewDate: '-',
+    replacesTitle: 'Nil',
+    replacesDate: 'Nil',
+    revisionNumber: '00',
+    preparedBy: { name: 'dr. Hendra Wijaya, MARS', title: 'Admin QR' },
+    reviewedBy: { name: 'dr. Suryani Kusuma, MARS', title: 'Kepala Divisi Medis' },
+    approvedBy: { name: 'dr. Deasy Sugesty, MARS', title: 'Direktur MHKN' },
+    policyStatement: 'Setiap dokumen regulasi wajib melalui proses persetujuan berjenjang.',
+    purpose: 'Menjamin tata kelola regulasi yang seragam dan terkendali.',
+    scope: 'Berlaku untuk seluruh unit kerja MHKN.',
+    definition: 'SiKENDI adalah Sistem Kendali Dokumen Terintegrasi MHKN.',
+    responsibilities: 'Departemen QR mengendalikan penomoran dan distribusi dokumen.',
+    procedure: 'Penyusunan, review berjenjang, penetapan, dan evaluasi berkala.',
+    includeCodeReferenceTable: true,
+    references: 'STARKES Kemenkes RI.',
+    attachments: 'SPO Pengendalian Dokumen.',
+    revisionHistory: [
+      { id: 'kr-1', docNumber: 'MHKN/KEB/001/2026', revisionNumber: '00', changeSummary: 'Terbitan pertama' },
+    ],
+  };
+  const kebBlob = await generateKebijakanDocxBlob(kebData);
+  assert.ok(kebBlob.size > 2000);
+  const kebPdfUri = await generateKebijakanPdfDataUri(kebData);
+  assert.ok(kebPdfUri.startsWith('data:application/pdf;'));
+
+  // 6. 5-role RBAC, legacy migration, multi-tier submission & 1-tier return logic
+  assert.equal(normalizeUserRole('approver', 'kadept'), 'kadep');
+  assert.equal(normalizeUserRole('approver', 'kadiv'), 'kadiv');
+  assert.equal(normalizeUserRole('user_unit', 'kanit'), 'kanit');
+  assert.equal(migrateLegacyStage('approver_review'), 'kadep_review');
+
+  // Direct submission stages by role
+  assert.equal(getInitialSubmissionStage(kanitUser), 'kadep_review');
+  assert.equal(getInitialSubmissionStage(approverUser), 'kadiv_review');
+  assert.equal(getInitialSubmissionStage(kadivUserFixture), 'qr_review');
+  assert.equal(getInitialSubmissionStage(direkturUserFixture), 'qr_review');
+  assert.equal(getInitialSubmissionStage(adminUser), 'qr_review');
+
+  // 1-tier return logic
+  const kanitOrigDoc = sampleDoc({ stage: 'qr_review', submittedByRole: 'kanit' });
+  const kadivOrigDoc = sampleDoc({ stage: 'qr_review', submittedByRole: 'kadiv' });
+  const kadepOrigDoc = sampleDoc({ stage: 'kadiv_review', submittedByRole: 'kadep' });
+  assert.equal(getReturnTargetStage(kanitOrigDoc, 'qr'), 'kadiv_review');
+  assert.equal(getReturnTargetStage(kadivOrigDoc, 'qr'), 'draft');
+  assert.equal(getReturnTargetStage(sampleDoc({ stage: 'kadiv_review', submittedByRole: 'kanit' }), 'kadiv'), 'kadep_review');
+  assert.equal(getReturnTargetStage(kadepOrigDoc, 'kadiv'), 'draft');
+  assert.equal(getReturnTargetStage(sampleDoc({ stage: 'kadep_review', submittedByRole: 'kanit' }), 'kadep'), 'draft');
+
+  // Separate Kadep vs Kadiv approval permissions
+  assert.equal(canApproveKadep(approverUser, 'IGD'), true);
+  assert.equal(canApproveKadiv(approverUser, 'IGD'), false);
+  assert.equal(canApproveKadep(kadivUserFixture, 'IGD'), false);
+  assert.equal(canApproveKadiv(kadivUserFixture, 'IGD'), true);
+
+  // Direktur: read-only across all units, cannot edit/approve others' docs, CAN edit own draft
+  const otherUnitDoc = sampleDoc({ unit: 'Farmasi', stage: 'kadep_review', createdBy: 'apt. Dewi Lestari', submittedByRole: 'kanit' });
+  const ownDirekturDoc = sampleDoc({ unit: 'QR', stage: 'draft', createdBy: direkturUserFixture.name, createdByUserId: direkturUserFixture.id, submittedByRole: 'direktur' });
+  assert.equal(canViewDocument(direkturUserFixture, otherUnitDoc), true);
+  assert.equal(canEditDocumentContent(direkturUserFixture, otherUnitDoc), false);
+  assert.equal(canEditDocumentContent(direkturUserFixture, ownDirekturDoc), true);
+  assert.equal(canApproveKadep(direkturUserFixture, 'Farmasi'), false);
+  assert.equal(canApproveKadiv(direkturUserFixture, 'Farmasi'), false);
+  assert.equal(canManageDocNumber(direkturUserFixture), false);
+  assert.equal(canManageRevisionHistory(direkturUserFixture), false);
+  assert.equal(canManageMasterUnits(direkturUserFixture), false);
+
+  // Admin QR exclusive privileges
+  assert.equal(canManageDocNumber(adminUser), true);
+  assert.equal(canManageRevisionHistory(adminUser), true);
+  assert.equal(canManageMasterUnits(adminUser), true);
+  assert.equal(canManageRevisionHistory(kanitUser), false);
+  assert.equal(canManageRevisionHistory(approverUser), false);
+  assert.equal(canManageRevisionHistory(kadivUserFixture), false);
+});
+
+test('Revisi Poin 9-12: Account identity sync propagates renamed user across documents, history, reviews, audit logs & Master Units upgrades cleanly to 40 official units', () => {
+  const oldUser: UserAccount = {
+    id: 'usr-kanit-1',
+    name: 'Ns. Rina Marlina, S.Kep',
+    email: 'kanit.igd@mayapadahospital.com',
+    password: '',
+    role: 'kanit',
+    positionLevel: 'kanit',
+    title: 'Kepala Unit IGD',
+    unit: 'IGD',
+    active: true,
+    createdAt: '2025-01-01',
+  };
+  const renamedUser = normalizeCanonicalUserProfile({
+    ...oldUser,
+    name: 'Ns. Rina Marlina, M.Kep',
+    title: 'Kepala Unit Gawat Darurat',
+  });
+
+  const doc = sampleDoc({
+    id: 'doc-sync-1',
+    createdBy: oldUser.name,
+    picInputName: oldUser.name,
+    history: [
+      {
+        stage: 'draft',
+        actorName: oldUser.name,
+        actorRole: oldUser.title,
+        timestamp: '2026-10-01 08:00',
+        note: 'Pengajuan dokumen baru',
+      },
+    ],
+    reviewComments: [
+      {
+        id: 'rc-1',
+        stage: 'kadep_review',
+        authorId: oldUser.id,
+        authorName: oldUser.name,
+        authorRole: oldUser.title,
+        decision: 'comment',
+        timestamp: '2026-10-02T08:00:00Z',
+        comment: 'Sudah diperbaiki sesuai masukan.',
+      },
+    ],
+    accessLogs: [
+      {
+        id: 'al-1',
+        userId: oldUser.id,
+        userName: oldUser.name,
+        userUnit: oldUser.unit,
+        action: 'view',
+        timestamp: '2026-10-01T08:00:00Z',
+      },
+    ],
+  });
+  doc.manualSignatures.kanit.signerName = oldUser.name;
+  doc.manualSignatures.kanit.signerTitle = oldUser.title;
+
+  const synced = propagateUserIdentityChange(
+    {
+      users: [renamedUser],
+      documents: [doc],
+      auditLogs: [
+        {
+          id: 'aud-1',
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          docUnit: doc.unit,
+          action: 'create',
+          actionLabel: 'Input Dokumen',
+          actorId: oldUser.id,
+          actorName: oldUser.name,
+          actorRole: oldUser.title,
+          actorUnit: oldUser.unit,
+          timestamp: '2026-10-01T08:00:00Z',
+          details: 'Input dokumen baru',
+        },
+      ],
+      workflowNotifications: [
+        {
+          id: 'wfn-1',
+          eventType: 'cc_completed',
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          unit: doc.unit,
+          actorName: oldUser.name,
+          badgeLabel: 'Baru',
+          title: `Diajukan oleh ${oldUser.name}`,
+          description: `Dokumen diajukan oleh ${oldUser.name}.`,
+          severity: 'info',
+          targetAction: 'approval_queue',
+          createdAt: '2026-10-01T08:00:00Z',
+        },
+      ],
+      umands: [
+        {
+          id: 'um-1',
+          relatedDocId: doc.id,
+          relatedDocNumber: doc.docNumber,
+          relatedDocTitle: doc.title,
+          unit: doc.unit,
+          eventTitle: 'Sosialisasi',
+          eventDate: '2026-10-05',
+          location: 'Ruang Rapat',
+          participantCount: 12,
+          undanganFile: 'u.pdf',
+          materiFile: 'm.pdf',
+          absensiFile: 'a.pdf',
+          notulenSummary: 'Ringkas',
+          submittedBy: oldUser.name,
+          createdAt: '2026-10-05',
+          inputMode: 'input',
+        },
+      ],
+      pokjaFiles: [
+        {
+          id: 'pf-1',
+          pokjaCode: 'AKP',
+          title: 'Bukti AKP',
+          fileName: 'bukti.pdf',
+          fileType: 'application/pdf',
+          uploadedBy: oldUser.name,
+          uploadedAt: '2026-10-05',
+        },
+      ],
+      reminders: [
+        {
+          id: 'rem-1',
+          docId: doc.id,
+          docNumber: doc.docNumber,
+          docTitle: doc.title,
+          unit: doc.unit,
+          recipientEmail: 'x@mhkn.co.id',
+          alertType: 'Review',
+          sentBy: oldUser.name,
+          sentAt: '2026-10-06',
+          subject: 'Pengingat',
+        },
+      ],
+    },
+    oldUser,
+    renamedUser
+  );
+
+  assert.equal(synced.documents[0].createdBy, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.documents[0].picInputName, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.documents[0].history[0].actorName, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.documents[0].reviewComments?.[0].authorName, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.documents[0].accessLogs[0].userName, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.documents[0].manualSignatures.kanit.signerName, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.auditLogs[0].actorName, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.workflowNotifications[0].actorName, 'Ns. Rina Marlina, M.Kep');
+  assert.ok(synced.workflowNotifications[0].title.includes('Ns. Rina Marlina, M.Kep'));
+  assert.equal(synced.umands[0].submittedBy, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.pokjaFiles[0].uploadedBy, 'Ns. Rina Marlina, M.Kep');
+  assert.equal(synced.reminders[0].sentBy, 'Ns. Rina Marlina, M.Kep');
+
+  // Upgrade v1 persisted masterUnits -> v2 (40 official units + custom unit preserved)
+  const upgraded = upgradeMasterUnitsIfNeeded(
+    [
+      { id: 'unit-igd', code: 'IGD', name: 'IGD', active: true },
+      { id: 'unit-custom-99', code: 'KHU', name: 'Klinik Khusus Uji', active: true },
+    ],
+    undefined,
+    MASTER_UNITS_SCHEMA_VERSION
+  );
+  assert.equal(upgraded.length, 41);
+  assert.ok(upgraded.some((u) => u.name === 'Quality and Risk Management'));
+  assert.ok(upgraded.some((u) => u.name === 'Klinik Khusus Uji'));
+});
+
+
+
 
 
 

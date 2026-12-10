@@ -41,41 +41,41 @@ const DATABASE_SCHEMA_SPECS: SheetSchemaSpec[] = [
   {
     sheetName: 'Users_Roles_Units',
     primaryKey: 'id (string unik)',
-    relations: 'Direferensikan oleh Master_Dokumen_Regulasi (createdBy), Alur_Persetujuan, Audit_Trail',
-    purpose: 'Master akun pengguna, 3 role (admin_qr, approver, user_unit), jabatan (KANIT/KADEPT/KADIV), dan unit kelolaan.',
+    relations: 'Direferensikan oleh Master_Dokumen_Regulasi (createdBy), Proses_Persetujuan, Audit_Trail',
+    purpose: 'Master akun pengguna, 5 peran terpisah (admin_qr, kanit, kadep, kadiv, direktur), jabatan, dan unit kelolaan.',
     columns: [
       { name: 'id', type: 'STRING (PK)', desc: 'ID unik akun (usr-...)' },
       { name: 'name', type: 'STRING', desc: 'Nama lengkap & gelar petugas' },
       { name: 'email', type: 'STRING (UNIQUE)', desc: 'Email resmi MHKN (tanpa password disimpan di Sheet)' },
-      { name: 'role', type: 'ENUM', desc: 'admin_qr | approver | user_unit' },
-      { name: 'positionLevel', type: 'ENUM', desc: 'ADMIN_QR | KANIT | KADEPT | KADIV | STAF' },
-      { name: 'unit / managedUnits', type: 'STRING / CSV', desc: 'Unit induk & daftar unit wewenang Approver' },
+      { name: 'role', type: 'ENUM', desc: 'admin_qr | kanit | kadep | kadiv | direktur' },
+      { name: 'positionLevel', type: 'ENUM', desc: 'ADMIN_QR | KANIT | KADEPT | KADIV | DIREKTUR | STAF' },
+      { name: 'unit / managedUnits', type: 'STRING / CSV', desc: 'Unit induk & daftar unit wewenang Kadep / Kadiv' },
       { name: 'active / createdAt / updatedAt', type: 'BOOLEAN / DATETIME', desc: 'Status aktif & jejak waktu' },
     ],
   },
   {
     sheetName: 'Master_Dokumen_Regulasi',
     primaryKey: 'id (string unik) + docNumber',
-    relations: 'Parent untuk Alur_Persetujuan_TTD_Manual, Hasil_Review_QR, Metadata_Berkas_Word_PDF, dan Data_ControlCopy_Portal_UMAN (FK: linkedUmandId)',
+    relations: 'Parent untuk Proses_Persetujuan_TTD_Manual, Hasil_Review_QR, Metadata_Berkas_Word_PDF, dan Data_ControlCopy_Portal_UMAN (FK: linkedUmandId)',
     purpose: 'Tabel induk seluruh regulasi rumah sakit (SPO, SK, Kebijakan, Pedoman, Panduan, Program Kerja, Laporan Evaluasi).',
     columns: [
       { name: 'id / docNumber / sequenceNumber', type: 'STRING (PK) / INT', desc: 'ID dokumen & nomor resmi MHKN' },
       { name: 'title / category / unit / version', type: 'STRING', desc: 'Judul, jenis regulasi, unit pemilik, versi (v1.0)' },
       { name: 'effectiveDate / expiryDate / lastReviewedAt', type: 'DATE (YYYY-MM-DD)', desc: 'Masa berlaku & evaluasi berkala' },
-      { name: 'stage / workflowSubStatus', type: 'ENUM', desc: 'draft → approver_review → qr_review → ready_to_print → pending_verification → evaluation | archived' },
+      { name: 'stage / workflowSubStatus', type: 'ENUM', desc: 'draft → kadep_review → kadiv_review → qr_review → ready_to_print → pending_verification → evaluation | archived' },
       { name: 'copyStampType / ccUnits / ccCompleted', type: 'ENUM / CSV / BOOL', desc: 'Jenis salinan (CC / UNCC), unit penerima, status selesai' },
       { name: 'ccAppliedAt / ccAppliedBy', type: 'DATETIME / STRING', desc: 'Tanggal & PIC pemasangan CC resmi' },
       { name: 'socialized / linkedUmandId / releasedAt / releasedBy', type: 'BOOL / FK / DATETIME', desc: 'Relasi UMAN & pengesahan rilis' },
     ],
   },
   {
-    sheetName: 'Alur_Persetujuan_TTD_Manual',
+    sheetName: 'Proses_Persetujuan_TTD_Manual',
     primaryKey: 'docId (FK → Master_Dokumen_Regulasi.id)',
     relations: '1:1 terhadap Master_Dokumen_Regulasi (docId)',
-    purpose: 'Melacak persetujuan alur kerja KADEPT/KADIV serta verifikasi 3 tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) tanpa TTD elektronik.',
+    purpose: 'Melacak proses persetujuan berjenjang (Kanit → Kadep → Kadiv → QR) serta verifikasi 3 tanda tangan manual (KANIT, KADEPT/KADIV, DIREKTUR) tanpa TTD elektronik.',
     columns: [
       { name: 'docId / docNumber / unit', type: 'STRING (PK/FK)', desc: 'Kunci dokumen induk & unit pemilik' },
-      { name: 'approverWorkflowApproved / By / At', type: 'BOOL / STRING / DATETIME', desc: 'Persetujuan alur kerja KADEPT/KADIV' },
+      { name: 'approverWorkflowApproved / By / At', type: 'BOOL / STRING / DATETIME', desc: 'Persetujuan berjenjang Kadep & Kadiv' },
       { name: 'kanitSignerName / kanitStatus / kanitVerifiedAt', type: 'STRING / ENUM / DATETIME', desc: 'TTD Manual 1: Kepala Unit (KANIT)' },
       { name: 'kadeptSignerName / kadeptStatus / kadeptVerifiedAt', type: 'STRING / ENUM / DATETIME', desc: 'TTD Manual 2: KADEPT / KADIV' },
       { name: 'direkturSignerName / direkturStatus / direkturVerifiedAt', type: 'STRING / ENUM / DATETIME', desc: 'TTD Manual 3: Direktur RS' },
@@ -85,11 +85,11 @@ const DATABASE_SCHEMA_SPECS: SheetSchemaSpec[] = [
     sheetName: 'Hasil_Review_QR',
     primaryKey: 'docId (FK → Master_Dokumen_Regulasi.id)',
     relations: '1:1 terhadap Master_Dokumen_Regulasi (docId)',
-    purpose: 'Menyimpan keputusan review Departemen QR, catatan koreksi/revisi, serta riwayat pengembalian otomatis ke unit.',
+    purpose: 'Menyimpan keputusan review Departemen QR, catatan koreksi/revisi, serta riwayat pengembalian 1 tingkat ke bawah.',
     columns: [
       { name: 'docId / docNumber / unit / version', type: 'STRING (PK/FK)', desc: 'Identitas dokumen & versi review' },
       { name: 'qrReviewedBy / qrReviewedAt / qrReviewNote', type: 'STRING / DATETIME / TEXT', desc: 'PIC Admin QR, waktu, & catatan review' },
-      { name: 'returnedBy / feedbackReviewer / feedbackDate / feedbackNote', type: 'ENUM / STRING / TEXT', desc: 'Sumber revisi (approver | qr) & arahan perbaikan' },
+      { name: 'returnedBy / feedbackReviewer / feedbackDate / feedbackNote', type: 'ENUM / STRING / TEXT', desc: 'Sumber revisi (kadep | kadiv | qr) & arahan perbaikan' },
     ],
   },
   {
@@ -177,7 +177,7 @@ export const DatabaseSyncView: React.FC = () => {
         sheet: 'Users_Roles_Units',
         label: 'Pengguna, Peran & Unit',
         count: users.length,
-        detail: 'Admin QR, Approver (KADEPT/KADIV + Unit Kelolaan), & User Unit',
+        detail: 'Admin QR, Kanit, Kadep, Kadiv (+ Unit Kelolaan), & Direktur (Read-Only)',
       },
       {
         sheet: 'Master_Dokumen_Regulasi',
@@ -186,7 +186,7 @@ export const DatabaseSyncView: React.FC = () => {
         detail: 'SPO, SK, Kebijakan, Pedoman, Panduan, Program Kerja, Laporan Evaluasi',
       },
       {
-        sheet: 'Alur_Persetujuan_TTD_Manual',
+        sheet: 'Proses_Persetujuan_TTD_Manual',
         label: 'Status 3 TTD Manual',
         count: documents.length * 3,
         detail: 'KANIT, KADEPT/KADIV, dan DIREKTUR (Verifikasi Scan PDF)',
@@ -354,7 +354,7 @@ export const DatabaseSyncView: React.FC = () => {
       <PageHeroBanner
         eyebrow="Integrasi Google Apps Script & Google Sheets · Admin QR"
         icon={<Database className="w-3.5 h-3.5 text-emerald-200" />}
-        title="Sinkronisasi Database QR Portal"
+        title="Sinkronisasi Database SiKENDI"
         subtitle="Sinkronkan 7 tabel utama (Pengguna, Master Regulasi, 3 TTD Manual, Review QR, Metadata Word/PDF, Control Copy & Portal UMAN, serta Audit Trail) ke Google Sheets dan Google Drive tanpa duplikasi data."
         pills={[
           { label: 'Tabel Sinkron', value: '7 Sheet' },
